@@ -1,6 +1,79 @@
+mod control;
 mod hyperframes;
 mod store;
+mod worker;
 
-fn main() {
-    println!("pusherd {}", env!("CARGO_PKG_VERSION"));
+use hyperframes::HyperFramesRenderer;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("PUSHER_DATA_DIR") {
+        return d.into();
+    }
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("pusher")
+}
+
+fn main() -> ExitCode {
+    let dir = data_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("pusherd: cannot create {}: {e}", dir.display());
+        return ExitCode::FAILURE;
+    }
+    let cli = std::env::var_os("PUSHER_HF_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "tools/hyperframes/node_modules/.bin/hyperframes".into());
+
+    let store = match store::Store::open(&dir.join("pusher.db")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("pusherd: cannot open job store: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match store.recover_interrupted() {
+        Ok(n) if n > 0 => println!("pusherd: requeued {n} interrupted job(s)"),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("pusherd: recovery failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let store = Arc::new(Mutex::new(store));
+
+    let socket = dir.join("pusherd.sock");
+    let listener = match control::bind(&socket) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("pusherd: already running ({})", socket.display());
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("pusherd: cannot bind {}: {e}", socket.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    {
+        let store = store.clone();
+        std::thread::spawn(move || control::serve(listener, store));
+    }
+
+    println!("pusherd {} ready, data in {}", env!("CARGO_PKG_VERSION"), dir.display());
+    let renderer = HyperFramesRenderer::new(cli);
+    loop {
+        match worker::run_next(&store, &renderer) {
+            Ok(Some(id)) => println!("pusherd: job {id} finished"),
+            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+            Err(e) => {
+                eprintln!("pusherd: store error: {e}");
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
 }

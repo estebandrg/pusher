@@ -79,8 +79,11 @@ pub struct HyperFramesRenderer {
 
 impl HyperFramesRenderer {
     pub fn new(cli: impl Into<PathBuf>) -> Self {
+        let cli = cli.into();
+        // Commands run with the project as cwd, so a relative CLI path would not resolve.
+        let cli = std::path::absolute(&cli).unwrap_or(cli);
         Self {
-            cli: cli.into(),
+            cli,
             ffprobe: PathBuf::from("ffprobe"),
         }
     }
@@ -155,6 +158,13 @@ mod tests {
             parse_check("not json"),
             Err(RenderError::Command { .. })
         ));
+    }
+
+    #[test]
+    fn relative_cli_path_is_made_absolute_because_commands_run_in_the_project_dir() {
+        let r = HyperFramesRenderer::new("tools/hyperframes/node_modules/.bin/hyperframes");
+        assert!(r.cli.is_absolute());
+        assert!(r.cli.ends_with("tools/hyperframes/node_modules/.bin/hyperframes"));
     }
 
     #[test]
