@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1920" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #0b0610;
+        --ink: #ffffff;
+        --pink: #ff4fa3;
+        --font-display: sans-serif;
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 1080px;
+        height: 1920px;
+        overflow: hidden;
+        background: var(--ground);
+      }
+      #root {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        font-family: var(--font-display);
+        background: radial-gradient(ellipse at 50% 30%, rgba(255, 79, 163, 0.28), transparent 60%), var(--ground);
+      }
+      #hook {
+        position: absolute;
+        left: 120px;
+        top: 620px;
+        width: 760px;
+        color: var(--ink);
+        font-size: 96px;
+        font-weight: 800;
+        line-height: 1.05;
+        letter-spacing: -0.03em;
+      }
+      #hook span {
+        color: var(--pink);
+      }
+      #sub {
+        position: absolute;
+        left: 120px;
+        top: 960px;
+        width: 760px;
+        color: rgba(255, 255, 255, 0.78);
+        font-size: 44px;
+        font-weight: 500;
+      }
+      #bar {
+        position: absolute;
+        left: 120px;
+        top: 900px;
+        width: 240px;
+        height: 12px;
+        border-radius: 6px;
+        background: var(--pink);
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="6"
+      data-width="1080"
+      data-height="1920"
+    >
+      <h1 id="hook" class="clip" data-start="0" data-duration="6" data-track-index="0">
+        Pusher <span>spike</span> render
+      </h1>
+      <div id="bar" class="clip" data-start="0" data-duration="6" data-track-index="1"></div>
+      <p id="sub" class="clip" data-start="0.6" data-duration="5.4" data-track-index="2">
+        Vertical 1080x1920 from the daemon.
+      </p>
+    </div>
+    <script>
+      const tl = gsap.timeline({ paused: true });
+      tl.fromTo("#hook", { y: 24 }, { y: 0, duration: 0.5, ease: "power3.out" }, 0);
+      tl.fromTo("#bar", { scaleX: 0.3, transformOrigin: "left center" }, { scaleX: 1, duration: 0.7, ease: "power2.out" }, 0);
+      tl.fromTo("#sub", { opacity: 0 }, { opacity: 1, duration: 0.5, ease: "power2.out" }, 0.6);
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>
