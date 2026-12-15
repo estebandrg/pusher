@@ -18,7 +18,7 @@ Milestone 1 = a render job works end to end, headless, from the daemon. No GUI, 
 - [x] T2 (S1, S6) Cargo workspace: `pusher-core` (types), `pusherd` (daemon bin). Route: inline. Commit: 25ea0c1 (T1 spike and docs: e9fec30). Evidence: `cargo test --workspace` passes, `cargo run -p pusherd` prints `pusherd 0.1.0`.
 - [x] T3 (S3, S4) `Renderer` trait + `HyperFramesRenderer` adapter: lint, check --json, render, ffprobe verify. Route: inline. Commit: 2830475. Evidence: 5 unit tests + 2 e2e (`cargo test -p pusherd -- --ignored --test-threads=1`) pass against pinned CLI 0.10.46; user chose pinned install in tools/hyperframes (b874776).
 - [x] T4 (S1, S2) Job store on disk (SQLite) with job states and restart-safe recovery. Route: inline. Commit: 9352d5f. Evidence: 5 store tests incl. kill-mid-render + reopen recovery; WAL + synchronous=FULL. Known gap: unreadable quality/state values in the DB fall back to looks/failed instead of erroring.
-- T5 (S1, S5) Daemon loop that takes a render job from the store and runs it; local control channel stub. Route: inline. Commit: -
+- [x] T5 (S1, S5) Daemon loop that takes a render job from the store and runs it; local control channel stub. Route: inline. Commit: 2a44a24. Evidence: 20 unit tests; real smoke of the binary: ping, duplicate instance refused, relative paths rejected, kill -9 mid-render then restart requeues and finishes (ready, 1080x1920 6s), socket mode 600. Smoke found and fixed a bug: relative CLI path broke because commands run with cwd=project_dir.
 
 ## Log
 
