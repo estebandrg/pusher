@@ -12,6 +12,25 @@ pub enum JobState {
 }
 
 impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Rendering => "rendering",
+            JobState::Ready => "ready",
+            JobState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => JobState::Queued,
+            "rendering" => JobState::Rendering,
+            "ready" => JobState::Ready,
+            "failed" => JobState::Failed,
+            _ => return None,
+        })
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, JobState::Ready | JobState::Failed)
     }
@@ -27,5 +46,13 @@ mod tests {
         assert!(!JobState::Rendering.is_terminal());
         assert!(JobState::Ready.is_terminal());
         assert!(JobState::Failed.is_terminal());
+    }
+
+    #[test]
+    fn state_strings_round_trip() {
+        for s in [JobState::Queued, JobState::Rendering, JobState::Ready, JobState::Failed] {
+            assert_eq!(JobState::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(JobState::parse("nope"), None);
     }
 }

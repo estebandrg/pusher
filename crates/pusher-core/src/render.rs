@@ -20,7 +20,18 @@ impl Quality {
     }
 }
 
-#[derive(Debug, Clone)]
+impl Quality {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "draft" => Quality::Draft,
+            "looks" => Quality::Looks,
+            "delivery" => Quality::Delivery,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderJob {
     /// Directory of the HyperFrames project (contains `index.html`).
     pub project_dir: PathBuf,

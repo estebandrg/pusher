@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 pusher-core = { path = "../pusher-core" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde_json = "1"
