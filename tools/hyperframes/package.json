@@ -1,0 +1,8 @@
+{
+  "name": "pusher-hyperframes-cli",
+  "private": true,
+  "description": "Pinned HyperFrames CLI used by pusherd",
+  "dependencies": {
+    "hyperframes": "0.10.46"
+  }
+}
