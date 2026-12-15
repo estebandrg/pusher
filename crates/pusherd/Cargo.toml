@@ -1,0 +1,9 @@
+[package]
+name = "pusherd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pusher-core = { path = "../pusher-core" }
