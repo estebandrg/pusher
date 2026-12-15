@@ -16,7 +16,7 @@ Milestone 1 = a render job works end to end, headless, from the daemon. No GUI, 
 
 - [x] T1 (S3, S4) Spike: render a sample vertical video with HyperFrames by hand; record time, RAM, JSON output shape. Route: inline. Commit: - (no git repo yet). Evidence: spike/sample/out.mp4, ffprobe 1080x1920 h264 yuv420p 30fps 6.000s; decoded frames 0s and 3s inspected.
 - [x] T2 (S1, S6) Cargo workspace: `pusher-core` (types), `pusherd` (daemon bin). Route: inline. Commit: 25ea0c1 (T1 spike and docs: e9fec30). Evidence: `cargo test --workspace` passes, `cargo run -p pusherd` prints `pusherd 0.1.0`.
-- T3 (S3, S4) `Renderer` trait + `HyperFramesRenderer` adapter: lint, check --json, render, ffprobe verify. Route: inline. Commit: -
+- [x] T3 (S3, S4) `Renderer` trait + `HyperFramesRenderer` adapter: lint, check --json, render, ffprobe verify. Route: inline. Commit: 2830475. Evidence: 5 unit tests + 2 e2e (`cargo test -p pusherd -- --ignored --test-threads=1`) pass against pinned CLI 0.10.46; user chose pinned install in tools/hyperframes (b874776).
 - T4 (S1, S2) Job store on disk (SQLite) with job states and restart-safe recovery. Route: inline. Commit: -
 - T5 (S1, S5) Daemon loop that takes a render job from the store and runs it; local control channel stub. Route: inline. Commit: -
 
