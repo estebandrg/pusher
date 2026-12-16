@@ -1,0 +1,14 @@
+{
+  "title": "Pusher chat stage",
+  "brief": "A frameless local chat workspace with an original spooling-film pixel signature and a bottom-aligned media composer.",
+  "feature": "odd/tasks/chat-stage.md",
+  "artboards": [
+    {
+      "file": "01-stage.html",
+      "title": "Reel signature",
+      "tradeoff": "The expressive opening lockup gives way immediately to the working transcript; a one-shot ink entrance adds character without delaying the composer.",
+      "width": 1200,
+      "height": 760
+    }
+  ]
+}
