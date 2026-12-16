@@ -1,0 +1,28 @@
+{
+  "title": "Pusher Studio Identity",
+  "brief": "Selected Framecut direction and two explorations for the native Pusher chat entrance and app mark.",
+  "feature": "odd/tasks/studio-identity.md",
+  "artboards": [
+    {
+      "file": "01-framecut.html",
+      "title": "Framecut",
+      "tradeoff": "Selected direction: the cutout P reads at 24 px and a single crop resolve confirms chat entry; the square frame needs enough breathing room.",
+      "width": 1280,
+      "height": 820
+    },
+    {
+      "file": "02-cue-track.html",
+      "title": "Cue Track",
+      "tradeoff": "Exploration: a single cue sweep marks the transition; the waveform reads as sound before it reads as Pusher.",
+      "width": 1280,
+      "height": 1050
+    },
+    {
+      "file": "03-contact-sheet.html",
+      "title": "Contact Sheet",
+      "tradeoff": "Exploration: the contact sheet explains the edit at a glance; its perforated frame loses more detail at icon scale.",
+      "width": 1280,
+      "height": 820
+    }
+  ]
+}
