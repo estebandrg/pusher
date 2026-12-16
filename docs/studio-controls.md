@@ -1,6 +1,6 @@
 # Work in the Pusher studio
 
-Start typing in a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. The mode control describes the local session; sending a note does not publish a video.
+Start typing in a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
 
 ## Arrange the workspace
 
@@ -11,7 +11,7 @@ Start typing in a new chat. The pixel-art Pusher signature stays on the empty st
 
 ## Find a chat and tune the surface
 
-Search by session title in **Chats**. Clearing the query restores the full list without sending a message. Open the gear for **Appearance**: transparency affects the window surface rather than dimming text, and blur requests a native compositor effect. Blur is a switch, not an adjustable radius; whether it appears depends on the desktop compositor.
+Search by session title in **Chats**, or paste a title into the search field. Clearing the query restores the full list without sending a message. Open the gear for **Appearance**: transparency affects the window surface rather than dimming text, and blur requests a native compositor effect. Blur is a switch, not an adjustable radius; whether it appears depends on the desktop compositor.
 
 ## Plan a channel upload
 
