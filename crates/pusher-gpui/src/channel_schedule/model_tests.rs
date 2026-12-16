@@ -9,7 +9,9 @@ impl Fixture {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("pusher-schedule-{}-{stamp}", std::process::id()));
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pusher-schedule-{}-{stamp}-{seq}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
@@ -102,7 +104,15 @@ fn does_not_replace_external_invalid_file_or_unowned_staging_file() {
     assert_eq!(fs::read(&path).unwrap(), b"malformed");
     let staging = fixture.0.join(".channel-schedule.json.pending");
     fs::write(&staging, b"in use").unwrap();
-    assert!(save(&path, Some(b"malformed"), b"{}").is_err());
+    let error = save(&path, Some(b"malformed"), b"{}").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(error.to_string(), format!("A save is pending or was interrupted at {}. Close all Pusher instances, move that pending file aside as a backup, then reopen Pusher.", staging.display()));
     assert_eq!(fs::read(&path).unwrap(), b"malformed");
     assert_eq!(fs::read(&staging).unwrap(), b"in use");
+    let backup = fixture.0.join("pending.backup");
+    fs::rename(&staging, &backup).unwrap();
+    save(&path, Some(b"malformed"), b"{}").unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"in use");
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    assert!(!staging.exists());
 }
