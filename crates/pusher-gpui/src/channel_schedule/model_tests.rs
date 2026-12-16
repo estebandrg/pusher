@@ -59,6 +59,22 @@ fn timeline_branches_by_channel_and_preserves_ties() {
 }
 
 #[test]
+fn pulse_counts_local_dates_and_orders_waiting_without_deduplicating_slots() {
+    let slot = |date, time| Slot::new("A", "Edit", date, time).unwrap();
+    let mut slots = [slot("2026-12-31", "23:58"), slot("2027-01-01", "00:01"),
+        slot("2026-12-31", "23:58"), slot("2027-01-01", "09:00"),
+        slot("2027-01-01", "00:00"), slot("2027-01-01", "00:00")];
+    slots[0].confirmed_day = Some("2026-12-31".into());
+    slots[1].confirmed_day = Some("2027-01-01".into());
+    slots[2].confirmed_day = Some("2027-01-01".into());
+    assert_eq!(pulse(Some(&slots), "2026-12-31"), Some(Pulse { uploaded_today: 1, waiting: 3, next: Some(4) }));
+    assert_eq!(pulse(Some(&slots), "2027-01-01"), Some(Pulse { uploaded_today: 2, waiting: 3, next: Some(4) }));
+    assert_eq!(pulse(Some(&slots), "2027-01-02"), Some(Pulse { uploaded_today: 0, waiting: 3, next: Some(4) }));
+    assert_eq!(pulse(Some(&[]), "2027-01-01"), Some(Pulse { uploaded_today: 0, waiting: 0, next: None }));
+    assert_eq!(pulse(None, "2027-01-01"), None);
+}
+
+#[test]
 fn creates_and_updates_only_matching_snapshot() {
     let fixture = Fixture::new();
     let path = fixture.path();

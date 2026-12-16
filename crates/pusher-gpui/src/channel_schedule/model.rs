@@ -11,9 +11,37 @@ pub(crate) struct Slot {
     pub title: String,
     pub date: String,
     pub time: String,
+    pub confirmed_day: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pulse {
+    pub uploaded_today: usize,
+    pub waiting: usize,
+    pub next: Option<usize>,
+}
+
+pub(crate) fn pulse(slots: Option<&[Slot]>, today: &str) -> Option<Pulse> {
+    let slots = slots?;
+    let mut summary = Pulse { uploaded_today: 0, waiting: 0, next: None };
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(day) = &slot.confirmed_day {
+            summary.uploaded_today += usize::from(day == today);
+        } else {
+            summary.waiting += 1;
+            if summary.next.is_none_or(|next: usize| slot.schedule_key() < slots[next].schedule_key()) {
+                summary.next = Some(index);
+            }
+        }
+    }
+    Some(summary)
 }
 
 impl Slot {
+    fn schedule_key(&self) -> (&str, &str) {
+        (&self.date, &self.time)
+    }
+
     pub(crate) fn new(channel: &str, title: &str, date: &str, time: &str) -> Result<Self, &'static str> {
         let (channel, title, date, time) = (channel.trim(), title.trim(), date.trim(), time.trim());
         let name = |s: &str, max| !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control);
@@ -29,7 +57,7 @@ impl Slot {
         if !valid_time(time) {
             return Err("Enter a local wall time (HH:MM, 00:00–23:59).");
         }
-        Ok(Self { channel: channel.into(), title: title.into(), date: date.into(), time: time.into() })
+        Ok(Self { channel: channel.into(), title: title.into(), date: date.into(), time: time.into(), confirmed_day: None })
     }
 }
 
@@ -37,7 +65,7 @@ fn number(bytes: &[u8]) -> Option<u32> {
     bytes.iter().try_fold(0, |acc, b| b.is_ascii_digit().then(|| acc * 10 + u32::from(*b - b'0')))
 }
 
-fn valid_date(date: &str) -> bool {
+pub(crate) fn valid_date(date: &str) -> bool {
     let [y @ .., b'-', m0, m1, b'-', d0, d1] = date.as_bytes() else { return false; };
     if y.len() != 4 {
         return false;
@@ -61,6 +89,7 @@ fn valid_time(time: &str) -> bool {
 }
 
 pub(crate) struct Row<'a> {
+    pub index: usize,
     pub slot: &'a Slot,
     pub lane: usize,
 }
@@ -71,17 +100,17 @@ pub(crate) struct Lane {
 }
 
 pub(crate) fn timeline(slots: &[Slot]) -> (Vec<Lane>, Vec<Row<'_>>) {
-    let mut chronological: Vec<_> = slots.iter().collect();
-    chronological.sort_by_key(|s| (&s.date, &s.time));
+    let mut chronological: Vec<_> = slots.iter().enumerate().collect();
+    chronological.sort_by_key(|(_, slot)| slot.schedule_key());
     let mut channels = HashMap::new();
     let mut lanes = Vec::new();
-    let rows = chronological.into_iter().enumerate().map(|(row, slot)| {
+    let rows = chronological.into_iter().enumerate().map(|(row, (index, slot))| {
         let lane = *channels.entry(slot.channel.as_str()).or_insert_with(|| {
             lanes.push(Lane { first: row, last: row });
             lanes.len() - 1
         });
         lanes[lane].last = row;
-        Row { slot, lane }
+        Row { index, slot, lane }
     }).collect();
     (lanes, rows)
 }
@@ -128,7 +157,10 @@ pub(crate) fn save(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Re
     }
     let mut file = options.open(&staging_path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
-            io::Error::new(error.kind(), "another save is pending or was interrupted")
+            io::Error::new(error.kind(), format!(
+                "A save is pending or was interrupted at {}. Close all Pusher instances, move that pending file aside as a backup, then reopen Pusher.",
+                staging_path.display(),
+            ))
         } else {
             error
         }
@@ -138,7 +170,7 @@ pub(crate) fn save(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Re
     drop(file);
     written?;
     if read(path)?.as_deref() != expected {
-        return Err(io::Error::other("plan changed on disk; reopen Pusher before saving"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "plan changed on disk; reopen Pusher before saving"));
     }
     if expected.is_none() {
         fs::hard_link(&staging_path, path)?;
