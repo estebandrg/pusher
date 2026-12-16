@@ -3,6 +3,9 @@ use render_paths::RenderPaths;
 mod appearance;
 mod assets;
 mod channel_schedule;
+mod decisions;
+mod engram;
+mod outbox;
 mod chat_search;
 mod client;
 mod data;
@@ -48,11 +51,12 @@ pub enum Page {
     Posts,
     Accounts,
     Workspace,
+    Decisions,
 }
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 4] = [Page::Calendar, Page::Posts, Page::Accounts, Page::Workspace];
+const RAIL: [Page; 5] = [Page::Calendar, Page::Posts, Page::Accounts, Page::Workspace, Page::Decisions];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -62,6 +66,7 @@ impl Page {
             Page::Posts => "Posts",
             Page::Accounts => "Accounts",
             Page::Workspace => "Workspace",
+            Page::Decisions => "Decisions",
         }
     }
 
@@ -72,6 +77,7 @@ impl Page {
             Page::Posts => "clapperboard",
             Page::Accounts => "users",
             Page::Workspace => "layers",
+            Page::Decisions => "decisions",
         }
     }
 
@@ -164,6 +170,7 @@ pub struct PusherApp {
     settings_close_focus: FocusHandle,
     appearance_save_failed: bool,
     channel_schedule: channel_schedule::ChannelSchedule,
+    decisions: decisions::Decisions,
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
@@ -198,6 +205,7 @@ impl PusherApp {
         let messages = Self::load_messages(&store, current, now);
         let appearance_path = client.data_dir().join("appearance.conf");
         let channel_schedule = channel_schedule::ChannelSchedule::load(client.data_dir().join("channel-schedule.json"), cx);
+        let decisions = decisions::Decisions::new(cx, &client.data_dir());
         let mut app = Self {
             page: Page::Chat,
             page_since: now,
@@ -219,6 +227,7 @@ impl PusherApp {
             settings_close_focus: cx.focus_handle().tab_stop(true),
             appearance_save_failed: false,
             channel_schedule,
+            decisions,
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
@@ -277,6 +286,7 @@ impl PusherApp {
         })
         .detach();
 
+        Self::start_decisions_tick(cx);
         app.notices.shrink_to_fit();
         app
     }
@@ -427,6 +437,7 @@ impl PusherApp {
         if let Some(i) = page.rail_index() {
             self.nav.retarget(i as f32, now);
         }
+        self.decisions_page_opened(page, cx);
         cx.notify();
     }
 
@@ -1503,6 +1514,7 @@ impl Render for PusherApp {
             Page::Posts => self.posts_view(&frame, cx),
             Page::Accounts => self.accounts_view(&frame, cx),
             Page::Workspace => self.workspace_view(&frame, cx),
+            Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
         };
 
         if self.motion_active(now) {
