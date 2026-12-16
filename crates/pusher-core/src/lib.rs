@@ -1,5 +1,6 @@
 //! Shared types for the Pusher daemon and its clients (the GPUI app later).
 
+pub mod models;
 pub mod render;
 pub mod slots;
 
