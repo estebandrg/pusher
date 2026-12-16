@@ -3,6 +3,7 @@ use render_paths::RenderPaths;
 mod appearance;
 mod assets;
 mod channel_schedule;
+mod daemon_launch;
 mod decisions;
 mod engram;
 mod outbox;
@@ -171,6 +172,7 @@ pub struct PusherApp {
     appearance_save_failed: bool,
     channel_schedule: channel_schedule::ChannelSchedule,
     decisions: decisions::Decisions,
+    daemon_starting: bool,
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
@@ -228,6 +230,7 @@ impl PusherApp {
             appearance_save_failed: false,
             channel_schedule,
             decisions,
+            daemon_starting: false,
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
@@ -1286,6 +1289,12 @@ impl PusherApp {
                                     .child(label)
                             })),
                     )
+                    .children((!self.daemon_online).then(|| {
+                        Self::control("tb-start-daemon", if self.daemon_starting { "Starting…" } else { "Start pusherd" })
+                            .aria_label("Start the local pusherd daemon")
+                            .opacity(if self.daemon_starting { 0.6 } else { 1.0 })
+                            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.start_daemon(cx)))
+                    }))
                     .child(self.icon_button("tb-refresh", "refresh-cw", false, now, cx, |this, cx| {
                         this.refreshed_at = Instant::now();
                         this.refresh_media(cx);
@@ -1326,6 +1335,45 @@ impl PusherApp {
             .text_size(px(12.0))
             .cursor_pointer()
             .child(label)
+    }
+
+    /// Launch pusherd detached; the existing 4 s ping notices when it answers.
+    fn start_daemon(&mut self, cx: &mut Context<Self>) {
+        if self.daemon_starting || self.daemon_online {
+            return;
+        }
+        self.daemon_starting = true;
+        let dir = self.client.data_dir();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    daemon_launch::start(&dir)?;
+                    // The daemon needs a moment to open its socket.
+                    for _ in 0..40 {
+                        if client.ping() {
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Err("pusherd started but did not answer in 10 s; see pusherd.log in the data directory.".to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.daemon_starting = false;
+                match outcome {
+                    Ok(()) => {
+                        app.daemon_online = true;
+                        app.push_notice("plug", tokens::MINT, "pusherd started", "The local daemon is running.".into());
+                    }
+                    Err(reason) => app.push_notice("triangle-alert", tokens::PEACH, "Could not start pusherd", reason),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn apply_appearance(&mut self, settings: appearance::Appearance, cx: &mut Context<Self>) {
