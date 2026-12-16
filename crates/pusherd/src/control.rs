@@ -1,10 +1,17 @@
 //! Local control channel: a Unix socket speaking one text command per line.
 //! Commands: `ping`, `enqueue <project_dir> <output>`, `status <id>`.
 //! Paths cannot contain spaces (stub protocol).
+//!
+//! Slot commands take ONE JSON object per line, so paths may contain spaces:
+//! `slot.add`, `slot.list`, `slot.get`, `slot.cancel`, `slot.reschedule`,
+//! `slot.run_now`, `slot.mark_published`, `rules.check`. Replies are
+//! `ok <json>` or `error: <reason>`. See docs/daemon-protocol.md.
 
 use crate::store::Store;
 use pusher_core::render::{Quality, RenderJob};
-use std::io::{self, BufRead, BufReader, Write};
+use pusher_core::slots::{self, NewSlot, Rule, Slot, SlotState};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -14,7 +21,119 @@ fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A request line is a command and at most this much JSON.
+const MAX_LINE: usize = 16 * 1024;
+/// The rules the owner has stated. Always on; the vocabulary grows in `slots::Rule`.
+const RULES: [Rule; 1] = [Rule::NeverSameHourTwiceInRow];
+
+fn slot_json(s: &Slot) -> Value {
+    json!({
+        "id": s.id, "account": s.account, "at": s.at, "local_hour": s.local_hour, "title": s.title,
+        "project_dir": s.project_dir, "output": s.output, "state": s.state.as_str(),
+        "reason": s.reason, "job_id": s.job_id,
+    })
+}
+
+/// Reads `key` as a string/integer, refusing unknown fields so typos are errors.
+fn fields<'a>(obj: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
+    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(format!("unknown field {k:?}")),
+        None => Ok(obj),
+    }
+}
+
+fn int(obj: &serde_json::Map<String, Value>, key: &str) -> Result<i64, String> {
+    obj.get(key).and_then(Value::as_i64).ok_or_else(|| format!("{key} must be an integer"))
+}
+
+fn text<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    obj.get(key).and_then(Value::as_str).ok_or_else(|| format!("{key} must be a string"))
+}
+
+fn new_slot(obj: &serde_json::Map<String, Value>) -> Result<NewSlot, String> {
+    let fields = fields(obj, &["account", "at", "local_hour", "title", "project_dir", "output"])?;
+    let hour = int(fields, "local_hour")?;
+    let slot = NewSlot {
+        account: text(fields, "account")?.to_owned(),
+        at: int(fields, "at")?,
+        local_hour: u8::try_from(hour).map_err(|_| "local_hour must be 0-23".to_owned())?,
+        title: text(fields, "title")?.to_owned(),
+        project_dir: text(fields, "project_dir")?.into(),
+        output: text(fields, "output")?.into(),
+    };
+    slot.validate()?;
+    Ok(slot)
+}
+
+fn slot_command(store: &Mutex<Store>, name: &str, body: &str) -> Result<Value, String> {
+    let value: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(body).map_err(|e| format!("invalid JSON: {e}"))? };
+    let obj = value.as_object().ok_or("expected a JSON object")?;
+    let store = lock(store);
+    let id_of = |obj: &serde_json::Map<String, Value>| int(obj, "id");
+    match name {
+        "slot.add" | "rules.check" => {
+            let candidate = new_slot(obj)?;
+            let existing = store.list_slots().map_err(|e| e.to_string())?;
+            slots::check_rules(&RULES, &existing, &candidate).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
+            if name == "rules.check" {
+                return Ok(json!({"accepted": true}));
+            }
+            let id = store.add_slot(&candidate).map_err(|e| e.to_string())?;
+            Ok(json!({"id": id}))
+        }
+        "slot.list" => {
+            fields(obj, &["from", "to"])?;
+            let (from, to) = (obj.get("from").and_then(Value::as_i64), obj.get("to").and_then(Value::as_i64));
+            let list = store.list_slots().map_err(|e| e.to_string())?;
+            let shown: Vec<Value> = list.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(slot_json).collect();
+            Ok(json!({"slots": shown}))
+        }
+        "slot.get" => {
+            fields(obj, &["id"])?;
+            match store.get_slot(id_of(obj)?).map_err(|e| e.to_string())? {
+                Some(s) => Ok(slot_json(&s)),
+                None => Err("There is no such slot.".into()),
+            }
+        }
+        "slot.cancel" | "slot.discard" => {
+            fields(obj, &["id"])?;
+            store.transition_slot(id_of(obj)?, SlotState::Cancelled, Some("Cancelled by the owner.")).map(|()| json!({}))
+        }
+        "slot.mark_published" => {
+            // Manual confirmation only: Pusher has no publisher yet and never claims one.
+            fields(obj, &["id"])?;
+            store.transition_slot(id_of(obj)?, SlotState::Published, Some("Confirmed by the owner.")).map(|()| json!({}))
+        }
+        "slot.reschedule" | "slot.run_now" => {
+            fields(obj, &["id", "at", "local_hour"])?;
+            let id = id_of(obj)?;
+            let (at, hour) = (int(obj, "at")?, u8::try_from(int(obj, "local_hour")?).map_err(|_| "local_hour must be 0-23".to_owned())?);
+            if hour > 23 {
+                return Err("local_hour must be 0-23".into());
+            }
+            // The rule applies to the new time too, against the other slots.
+            let current = store.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
+            let others: Vec<Slot> = store.list_slots().map_err(|e| e.to_string())?.into_iter().filter(|s| s.id != id).collect();
+            let candidate = NewSlot { at, local_hour: hour, account: current.account, title: current.title, project_dir: current.project_dir, output: current.output };
+            slots::check_rules(&RULES, &others, &candidate).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
+            store.reschedule_slot(id, at, hour).map(|()| json!({}))
+        }
+        _ => Err("unknown command".into()),
+    }
+}
+
 pub fn handle(store: &Mutex<Store>, line: &str) -> String {
+    if line.len() > MAX_LINE {
+        return "error: request too large".into();
+    }
+    if let Some((name, body)) = line.trim_start().split_once(char::is_whitespace).or(Some((line.trim(), ""))) {
+        if name.starts_with("slot.") || name.starts_with("rules.") {
+            return match slot_command(store, name, body) {
+                Ok(v) => format!("ok {v}"),
+                Err(e) => format!("error: {e}"),
+            };
+        }
+    }
     let mut it = line.split_whitespace();
     match it.next() {
         Some("ping") => "pong".into(),
@@ -69,10 +188,21 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
 
 fn serve_connection(stream: UnixStream, store: &Mutex<Store>) -> io::Result<()> {
     let mut out = stream.try_clone()?;
-    for line in BufReader::new(stream).lines() {
-        writeln!(out, "{}", handle(store, &line?))?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        // Never buffer more than one request's worth, whatever a client sends.
+        let mut raw = Vec::new();
+        let n = (&mut reader).take(MAX_LINE as u64 + 2).read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if !raw.ends_with(b"\n") && raw.len() > MAX_LINE {
+            writeln!(out, "error: request too large")?;
+            return Ok(()); // the stream is no longer in step; drop it
+        }
+        let line = String::from_utf8_lossy(&raw);
+        writeln!(out, "{}", handle(store, line.trim_end_matches(['\n', '\r'])))?;
     }
-    Ok(())
 }
 
 /// Serves connections forever; one thread per connection.
@@ -162,5 +292,92 @@ mod tests {
             assert_eq!(line.trim_end(), want);
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn cmd(s: &Mutex<Store>, name: &str, body: Value) -> String {
+        handle(s, &format!("{name} {body}"))
+    }
+
+    fn add(at: i64, hour: u8) -> Value {
+        json!({"account": "@a", "at": at, "local_hour": hour, "title": "Night cut", "project_dir": "/my projects/a b", "output": "/my out/a b.mp4"})
+    }
+
+    #[test]
+    fn slot_commands_take_paths_with_spaces_and_list_them_back() {
+        let s = store();
+        assert_eq!(cmd(&s, "slot.add", add(1_000, 18)), "ok {\"id\":1}");
+        let listed = cmd(&s, "slot.list", json!({}));
+        let body: Value = serde_json::from_str(listed.strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(body["slots"][0]["project_dir"], "/my projects/a b");
+        assert_eq!(body["slots"][0]["state"], "planned");
+        let got = cmd(&s, "slot.get", json!({"id": 1}));
+        assert!(got.starts_with("ok {") && got.contains("Night cut"));
+        // Key order is not part of the protocol (another crate may enable serde_json's
+        // preserve_order), so compare the document, not its text.
+        let plain: Value = serde_json::from_str(handle(&s, "slot.list").strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(plain["slots"][0]["output"], "/my out/a b.mp4");
+        assert_eq!(plain["slots"][0]["job_id"], Value::Null);
+        // A window filter.
+        let none = cmd(&s, "slot.list", json!({"from": 2000}));
+        assert_eq!(none, "ok {\"slots\":[]}");
+    }
+
+    #[test]
+    fn the_owner_rule_rejects_with_a_reason_and_stores_nothing() {
+        let s = store();
+        cmd(&s, "slot.add", add(100_000, 18));
+        let verdict = cmd(&s, "rules.check", add(190_000, 18));
+        assert!(verdict.starts_with("error: rule never_same_hour_twice_in_row:"), "{verdict}");
+        assert!(verdict.contains("18:00"));
+        assert!(cmd(&s, "slot.add", add(190_000, 18)).starts_with("error: rule "));
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1, "a rejected plan stores nothing");
+        assert_eq!(cmd(&s, "rules.check", add(190_000, 19)), "ok {\"accepted\":true}");
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1, "a dry run stores nothing");
+        assert_eq!(cmd(&s, "slot.add", add(190_000, 19)), "ok {\"id\":2}");
+    }
+
+    #[test]
+    fn bad_requests_get_clear_errors_and_change_nothing() {
+        let s = store();
+        for (name, body, expect) in [
+            ("slot.add", "not json".to_string(), "invalid JSON"),
+            ("slot.add", add(1, 25).to_string(), "local hour"),
+            ("slot.add", json!({"account": "@a", "at": 1, "local_hour": 1, "title": "t", "project_dir": "rel", "output": "/o"}).to_string(), "absolute"),
+            ("slot.add", json!({"account": "@a", "at": 1, "local_hour": 1, "title": "t", "project_dir": "/p", "output": "/o", "extra": 1}).to_string(), "unknown field"),
+            ("slot.get", json!({"id": 99}).to_string(), "no such slot"),
+            ("slot.cancel", json!({"id": 99}).to_string(), "no such slot"),
+            ("slot.nope", "{}".to_string(), "unknown command"),
+            ("slot.add", "[]".to_string(), "expected a JSON object"),
+        ] {
+            let reply = handle(&s, &format!("{name} {body}"));
+            assert!(reply.starts_with("error: ") && reply.contains(expect), "{name}: {reply}");
+        }
+        assert!(lock(&s).list_slots().unwrap().is_empty());
+        assert_eq!(handle(&s, &format!("slot.add {}", "x".repeat(20_000))), "error: request too large");
+    }
+
+    #[test]
+    fn cancel_publish_and_reschedule_follow_the_state_machine() {
+        let s = store();
+        cmd(&s, "slot.add", add(50_000, 9));
+        // Planned cannot be published; the reason says why.
+        assert!(cmd(&s, "slot.mark_published", json!({"id": 1})).contains("planned slot cannot become published"));
+        // Reschedule keeps the owner rule: same account, other slot at 10:00 next.
+        cmd(&s, "slot.add", add(140_000, 10));
+        assert!(cmd(&s, "slot.reschedule", json!({"id": 1, "at": 130_000, "local_hour": 10})).starts_with("error: rule "));
+        assert_eq!(cmd(&s, "slot.reschedule", json!({"id": 1, "at": 60_000, "local_hour": 11})), "ok {}");
+        assert_eq!(cmd(&s, "slot.cancel", json!({"id": 1})), "ok {}");
+        assert!(cmd(&s, "slot.reschedule", json!({"id": 1, "at": 1, "local_hour": 1})).contains("cancelled slot cannot be rescheduled"));
+        assert!(cmd(&s, "slot.cancel", json!({"id": 1})).starts_with("error: "));
+    }
+
+    #[test]
+    fn the_original_commands_are_unchanged() {
+        let s = store();
+        assert_eq!(handle(&s, "ping"), "pong");
+        assert_eq!(handle(&s, "enqueue /p/a /o/a.mp4"), "ok 1");
+        assert_eq!(handle(&s, "status 1"), "queued");
+        assert_eq!(handle(&s, "enqueue relative /o"), "error: paths must be absolute");
+        assert_eq!(handle(&s, "bogus"), "error: unknown command");
     }
 }

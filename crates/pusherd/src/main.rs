@@ -1,5 +1,6 @@
 mod control;
 mod hyperframes;
+mod scheduler;
 mod store;
 mod worker;
 
@@ -67,6 +68,14 @@ fn main() -> ExitCode {
     println!("pusherd {} ready, data in {}", env!("CARGO_PKG_VERSION"), dir.display());
     let renderer = HyperFramesRenderer::new(cli);
     loop {
+        match scheduler::tick(&store, scheduler::unix_now(), pusher_core::slots::DEFAULT_LEAD_SECS) {
+            Ok(p) if p.started + p.missed + p.synced > 0 => println!(
+                "pusherd: slots: {} started, {} missed, {} updated",
+                p.started, p.missed, p.synced
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("pusherd: scheduler error: {e}"),
+        }
         match worker::run_next(&store, &renderer) {
             Ok(Some(id)) => println!("pusherd: job {id} finished"),
             Ok(None) => std::thread::sleep(Duration::from_secs(1)),

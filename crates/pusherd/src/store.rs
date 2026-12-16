@@ -3,6 +3,7 @@
 use pusher_core::{
     JobState,
     render::{Quality, RenderJob},
+    slots::{NewSlot, Slot, SlotState},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -25,6 +26,21 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, id);
+-- Slots are added to an existing database; the jobs table above is untouched.
+CREATE TABLE IF NOT EXISTS slots (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account     TEXT NOT NULL,
+    at          INTEGER NOT NULL,
+    local_hour  INTEGER NOT NULL,
+    title       TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    output      TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    reason      TEXT,
+    job_id      INTEGER REFERENCES jobs(id),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS slots_at ON slots(at, id);
 ";
 
 impl Store {
@@ -124,6 +140,106 @@ impl Store {
                 Ok((JobState::parse(&s).unwrap_or(JobState::Failed), r.get(1)?))
             })
             .optional()
+    }
+
+    // ---------------------------------------------------------------- slots --
+
+    pub fn add_slot(&self, slot: &NewSlot) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO slots (account, at, local_hour, title, project_dir, output, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned')",
+            params![
+                slot.account.trim(),
+                slot.at,
+                slot.local_hour,
+                slot.title.trim(),
+                slot.project_dir.to_string_lossy(),
+                slot.output.to_string_lossy()
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn slot_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Slot> {
+        let state: String = r.get(7)?;
+        Ok(Slot {
+            id: r.get(0)?,
+            account: r.get(1)?,
+            at: r.get(2)?,
+            local_hour: r.get(3)?,
+            title: r.get(4)?,
+            project_dir: r.get::<_, String>(5)?.into(),
+            output: r.get::<_, String>(6)?.into(),
+            // An unreadable state must never look healthy.
+            state: SlotState::parse(&state).unwrap_or(SlotState::Failed),
+            reason: r.get(8)?,
+            job_id: r.get(9)?,
+        })
+    }
+
+    const SLOT_COLUMNS: &'static str = "id, account, at, local_hour, title, project_dir, output, state, reason, job_id";
+
+    pub fn list_slots(&self) -> rusqlite::Result<Vec<Slot>> {
+        let sql = format!("SELECT {} FROM slots ORDER BY at, id", Self::SLOT_COLUMNS);
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_map([], Self::slot_from)?.collect()
+    }
+
+    pub fn get_slot(&self, id: i64) -> rusqlite::Result<Option<Slot>> {
+        let sql = format!("SELECT {} FROM slots WHERE id = ?1", Self::SLOT_COLUMNS);
+        self.conn.query_row(&sql, [id], Self::slot_from).optional()
+    }
+
+    /// Move a slot along a legal edge only. Returns the reason it cannot, so the
+    /// caller can show it; a stale request never corrupts the calendar.
+    pub fn transition_slot(&self, id: i64, to: SlotState, reason: Option<&str>) -> Result<(), String> {
+        let slot = self.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
+        if !slot.state.can_move_to(to) {
+            return Err(format!("A {} slot cannot become {}.", slot.state.as_str(), to.as_str()));
+        }
+        self.conn
+            .execute("UPDATE slots SET state = ?2, reason = ?3 WHERE id = ?1 AND state = ?4", params![id, to.as_str(), reason, slot.state.as_str()])
+            .map_err(|e| e.to_string())
+            .and_then(|n| if n == 1 { Ok(()) } else { Err("The slot changed meanwhile; try again.".into()) })
+    }
+
+    /// Change when a slot goes out. Only a slot that has not been rendered or sent.
+    pub fn reschedule_slot(&self, id: i64, at: i64, local_hour: u8) -> Result<(), String> {
+        let slot = self.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
+        if !matches!(slot.state, SlotState::Planned | SlotState::Missed | SlotState::Failed) {
+            return Err(format!("A {} slot cannot be rescheduled.", slot.state.as_str()));
+        }
+        // A missed or failed slot goes back to planned so the scheduler can pick it up.
+        self.conn
+            .execute(
+                "UPDATE slots SET at = ?2, local_hour = ?3, state = 'planned', reason = NULL, job_id = NULL WHERE id = ?1",
+                params![id, at, local_hour],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Enqueue the slot's render and mark it `creating` in ONE transaction, so a
+    /// crash in between can neither lose the job nor render the slot twice.
+    pub fn start_slot_render(&mut self, id: i64) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let slot: Slot = {
+            let sql = format!("SELECT {} FROM slots WHERE id = ?1", Self::SLOT_COLUMNS);
+            tx.query_row(&sql, [id], Self::slot_from).optional().map_err(|e| e.to_string())?.ok_or("There is no such slot.")?
+        };
+        if !slot.state.can_move_to(SlotState::Creating) {
+            return Err(format!("A {} slot cannot start rendering.", slot.state.as_str()));
+        }
+        tx.execute(
+            "INSERT INTO jobs (project_dir, output, quality, width, height, state) VALUES (?1, ?2, 'looks', 1080, 1920, 'queued')",
+            params![slot.project_dir.to_string_lossy(), slot.output.to_string_lossy()],
+        )
+        .map_err(|e| e.to_string())?;
+        let job = tx.last_insert_rowid();
+        tx.execute("UPDATE slots SET state = 'creating', reason = NULL, job_id = ?2 WHERE id = ?1", params![id, job])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(job)
     }
 }
 
