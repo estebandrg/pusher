@@ -13,6 +13,44 @@ const MAX_NOTES: usize = 4_000;
 const MAX_MEDIA: usize = 50;
 
 type Shared = Arc<Mutex<Store>>;
+
+static DATA_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Where `oauth/<id>.json` lives. Set once by the daemon at start.
+pub fn set_data_dir(dir: std::path::PathBuf) {
+    *DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+fn oauth_file(id: i64) -> Result<std::path::PathBuf, String> {
+    let dir = DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("The data directory is not set.")?;
+    Ok(dir.join("oauth").join(format!("{id}.json")))
+}
+
+/// Write credentials with owner-only permissions, never world-readable even briefly.
+fn write_private(path: &std::path::Path, body: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().ok_or("bad path")?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(body.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn account_json(a: &crate::store::Account) -> Value {
+    // Whether credentials exist, never what they are.
+    let has = oauth_file(a.id).map(|p| p.is_file()).unwrap_or(false);
+    json!({"id": a.id, "handle": a.handle, "network": a.network, "note": a.note, "hue": a.hue, "auth_state": a.auth_state, "has_credentials": has})
+}
+
+fn short_secret(o: &serde_json::Map<String, Value>, k: &str) -> Result<String, String> {
+    let v = o.get(k).and_then(Value::as_str).ok_or_else(|| format!("{k} must be a string"))?.trim();
+    if v.is_empty() || v.chars().count() > 200 || v.chars().any(char::is_control) {
+        return Err(format!("{k} must be 1-200 characters on one line."));
+    }
+    Ok(v.to_owned())
+}
 type Runner = Arc<dyn ModelRunner>;
 
 fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
@@ -244,9 +282,10 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 13] = [
+    const OURS: [&str; 20] = [
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
+        "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -292,6 +331,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 models::valid_model(&model)?;
                 let a = Assignment { role: Role::Planner, provider, model };
                 let job = lock(store).create_ai_job("test_model", None, clock()).map_err(|e| e.to_string())?;
+                let _ = lock(store).describe_ai_job(job, "connection_test", a.provider.as_str(), &a.model, "Connection test");
                 let (store, runner) = (store.clone(), runner.clone());
                 let _ = lock(&store).set_ai_job(job, "running", None, clock());
                 spawn(move || run_model_test(&store, runner.as_ref(), &a, job, crate::scheduler::unix_now));
@@ -325,7 +365,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "template.analyze" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
-                assignment_for(store, Role::TemplateAnalyst)?;
+                let a = assignment_for(store, Role::TemplateAnalyst)?;
                 let job = {
                     let s = lock(store);
                     let t = s.get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
@@ -334,6 +374,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     }
                     s.set_template_state(id, "analyzing", None, None, clock())?;
                     let job = s.create_ai_job("analyze_template", Some(id), clock()).map_err(|e| e.to_string())?;
+                    let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Analysing “{}”", t.name));
                     s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
                     job
                 };
@@ -348,7 +389,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if !(1..=MAX_VARIANTS).contains(&count) {
                     return Err(format!("count must be 1-{MAX_VARIANTS}."));
                 }
-                assignment_for(store, Role::VariantWriter)?;
+                let a = assignment_for(store, Role::VariantWriter)?;
                 let job = {
                     let s = lock(store);
                     let t = s.get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
@@ -356,6 +397,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                         return Err("Analyse the template first.".into());
                     }
                     let job = s.create_ai_job("generate_variants", Some(id), clock()).map_err(|e| e.to_string())?;
+                    let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Writing {count} variant(s) of “{}”", t.name));
                     s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
                     job
                 };
@@ -391,6 +433,56 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 lock(store).get_ai_job(int(o, "id")?).map_err(|e| e.to_string())?
                     .map(|j| json!({"id": j.id, "kind": j.kind, "ref_id": j.ref_id, "state": j.state, "error": j.error}))
                     .ok_or_else(|| "There is no such job.".into())
+            }
+            "account.add" => {
+                only(o, &["handle", "note", "hue"])?;
+                let id = lock(store).add_account(text(o, "handle")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0), clock())?;
+                Ok(json!({"id": id}))
+            }
+            "account.list" => {
+                only(o, &[])?;
+                let list = lock(store).list_accounts().map_err(|e| e.to_string())?;
+                Ok(json!({"accounts": list.iter().map(account_json).collect::<Vec<_>>()}))
+            }
+            "account.update" => {
+                only(o, &["id", "note", "hue"])?;
+                lock(store).update_account(int(o, "id")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0)).map(|()| json!({}))
+            }
+            "account.remove" => {
+                only(o, &["id"])?;
+                let id = int(o, "id")?;
+                lock(store).remove_account(id)?;
+                if let Ok(p) = oauth_file(id) {
+                    let _ = std::fs::remove_file(p);
+                }
+                Ok(json!({}))
+            }
+            "account.set_oauth" => {
+                only(o, &["id", "client_key", "client_secret"])?;
+                let id = int(o, "id")?;
+                let (key, secret) = (short_secret(o, "client_key")?, short_secret(o, "client_secret")?);
+                lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                write_private(&oauth_file(id)?, &json!({"client_key": key, "client_secret": secret}).to_string())?;
+                lock(store).set_auth_state(id, "configured").map(|()| json!({}))
+            }
+            "account.clear_oauth" => {
+                only(o, &["id"])?;
+                let id = int(o, "id")?;
+                let _ = std::fs::remove_file(oauth_file(id)?);
+                lock(store).set_auth_state(id, "not_configured").map(|()| json!({}))
+            }
+            "board.get" => {
+                only(o, &[])?;
+                let jobs = lock(store).board_jobs(80).map_err(|e| e.to_string())?;
+                let one = |j: &crate::store::BoardJob| json!({"id": j.id, "kind": j.kind, "state": j.state, "error": j.error, "provider": j.provider, "model": j.model, "label": j.label, "created_at": j.created_at, "updated_at": j.updated_at});
+                let mut columns: Vec<Value> = Role::ALL.iter().map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
+                    let mine: Vec<&crate::store::BoardJob> = jobs.iter().filter(|j| j.role.as_deref() == Some(role)).collect();
+                    let (active, rest): (Vec<_>, Vec<_>) = mine.into_iter().partition(|j| j.state == "queued" || j.state == "running");
+                    json!({"role": role, "active": active.into_iter().map(one).collect::<Vec<_>>(), "recent": rest.into_iter().take(4).map(one).collect::<Vec<_>>()})
+                }).collect();
+                // Jobs from before roles were recorded belong to no column; do not invent one.
+                columns.retain(|c| c["role"] != "connection_test" || !c["active"].as_array().unwrap().is_empty() || !c["recent"].as_array().unwrap().is_empty());
+                Ok(json!({"now": clock(), "columns": columns}))
             }
             _ => Err("unknown command".into()),
         }
@@ -614,5 +706,63 @@ mod tests {
         let _ = id;
         let runner: Runner = fake;
         assert!(command(&s, &runner, "ping", "").is_none(), "other commands are not ours");
+    }
+
+    #[test]
+    fn accounts_are_registered_listed_and_their_credentials_are_never_returned() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pusher-accounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_data_dir(dir.clone());
+        let s = store();
+        let fake = Fake::new(vec![]);
+        let id = call(&s, &fake, "account.add", json!({"handle": "Cuenta.Uno", "note": "main", "hue": 2})).unwrap()["id"].as_i64().unwrap();
+        assert!(call(&s, &fake, "account.add", json!({"handle": "@cuenta.uno"})).unwrap_err().contains("already registered"));
+        assert!(call(&s, &fake, "account.add", json!({"handle": "a b"})).is_err());
+        let listed = call(&s, &fake, "account.list", json!({})).unwrap();
+        assert_eq!((listed["accounts"][0]["handle"].as_str(), listed["accounts"][0]["has_credentials"].as_bool(), listed["accounts"][0]["auth_state"].as_str()), (Some("@Cuenta.Uno"), Some(false), Some("not_configured")));
+        assert!(call(&s, &fake, "account.set_oauth", json!({"id": id, "client_key": "", "client_secret": "x"})).is_err());
+        call(&s, &fake, "account.set_oauth", json!({"id": id, "client_key": "KEY-123", "client_secret": "SECRET-456"})).unwrap();
+        let file = dir.join("oauth").join(format!("{id}.json"));
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "credentials are owner-only");
+        assert_eq!(std::fs::metadata(dir.join("oauth")).unwrap().permissions().mode() & 0o777, 0o700);
+        let after = call(&s, &fake, "account.list", json!({})).unwrap();
+        assert_eq!((after["accounts"][0]["has_credentials"].as_bool(), after["accounts"][0]["auth_state"].as_str()), (Some(true), Some("configured")));
+        let everything = after.to_string() + &call(&s, &fake, "account.update", json!({"id": id, "note": "n", "hue": 1})).unwrap().to_string();
+        assert!(!everything.contains("KEY-123") && !everything.contains("SECRET-456"), "no read ever returns a credential");
+        call(&s, &fake, "account.clear_oauth", json!({"id": id})).unwrap();
+        assert!(!file.exists());
+        assert_eq!(call(&s, &fake, "account.list", json!({})).unwrap()["accounts"][0]["auth_state"], "not_configured");
+        call(&s, &fake, "account.remove", json!({"id": id})).unwrap();
+        assert!(call(&s, &fake, "account.list", json!({})).unwrap()["accounts"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_board_groups_jobs_by_role_with_what_they_work_on() {
+        let s = store();
+        assign(&s, Role::TemplateAnalyst, Provider::Claude, "haiku");
+        let id = template(&s);
+        let fake = Fake::new(vec![]);
+        let board = call(&s, &fake, "board.get", json!({})).unwrap();
+        let cols = board["columns"].as_array().unwrap();
+        assert_eq!(cols.iter().map(|c| c["role"].as_str().unwrap()).collect::<Vec<_>>(), ["template_analyst", "variant_writer", "planner"], "no empty test column");
+        // A job in flight appears under its role with its target and model.
+        {
+            let st = lock(&s);
+            let job = st.create_ai_job("analyze_template", Some(id), 100).unwrap();
+            st.describe_ai_job(job, "template_analyst", "claude", "haiku", "Analysing “Night montage”").unwrap();
+            st.set_ai_job(job, "running", None, 101).unwrap();
+            let old = st.create_ai_job("generate_variants", Some(id), 50).unwrap();
+            st.describe_ai_job(old, "variant_writer", "opencode", "x", "Writing 2 variant(s)").unwrap();
+            st.set_ai_job(old, "failed", Some("timeout"), 60).unwrap();
+            st.create_ai_job("analyze_template", Some(id), 10).unwrap(); // from before roles were recorded
+        }
+        let board = call(&s, &fake, "board.get", json!({})).unwrap();
+        let analyst = &board["columns"][0];
+        assert_eq!((analyst["active"][0]["label"].as_str(), analyst["active"][0]["model"].as_str(), analyst["active"][0]["state"].as_str()), (Some("Analysing “Night montage”"), Some("haiku"), Some("running")));
+        let writer = &board["columns"][1];
+        assert_eq!((writer["active"].as_array().unwrap().len(), writer["recent"][0]["error"].as_str()), (0, Some("timeout")));
+        assert_eq!(board["columns"].as_array().unwrap().len(), 3);
     }
 }

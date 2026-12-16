@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS ai_jobs (
 );
 ";
 
+/// Columns added after the first release. Existing databases gain them in place.
+pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let have: Vec<String> = conn.prepare("PRAGMA table_info(ai_jobs)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    for (name, ty) in [("role", "TEXT"), ("provider", "TEXT"), ("model", "TEXT"), ("label", "TEXT")] {
+        if !have.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE ai_jobs ADD COLUMN {name} {ty}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
 pub const VARIANT_STATUSES: [&str; 7] = ["draft", "approved", "discarded", "rendering", "ready", "scheduled", "published"];
 
@@ -86,6 +97,21 @@ pub struct Variant {
     pub status: String,
     pub slot_id: Option<i64>,
     pub created_at: i64,
+}
+
+/// An AI job with what the board shows: who runs it, on what, since when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardJob {
+    pub id: i64,
+    pub kind: String,
+    pub state: String,
+    pub error: Option<String>,
+    pub role: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub label: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +318,23 @@ impl Store {
     pub fn set_ai_job(&self, id: i64, state: &str, error: Option<&str>, now: i64) -> rusqlite::Result<()> {
         self.conn.execute("UPDATE ai_jobs SET state = ?2, error = ?3, updated_at = ?4 WHERE id = ?1", params![id, state, error, now])?;
         Ok(())
+    }
+
+    /// Say which role and model run a job and what it works on.
+    pub fn describe_ai_job(&self, id: i64, role: &str, provider: &str, model: &str, label: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE ai_jobs SET role = ?2, provider = ?3, model = ?4, label = ?5 WHERE id = ?1", params![id, role, provider, model, label])?;
+        Ok(())
+    }
+
+    /// The newest jobs, for the board.
+    pub fn board_jobs(&self, limit: i64) -> rusqlite::Result<Vec<BoardJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, state, error, role, provider, model, label, created_at, updated_at FROM ai_jobs ORDER BY id DESC LIMIT ?1",
+        )?;
+        stmt.query_map([limit], |r| {
+            Ok(BoardJob { id: r.get(0)?, kind: r.get(1)?, state: r.get(2)?, error: r.get(3)?, role: r.get(4)?, provider: r.get(5)?, model: r.get(6)?, label: r.get(7)?, created_at: r.get(8)?, updated_at: r.get(9)? })
+        })?
+        .collect()
     }
 
     pub fn get_ai_job(&self, id: i64) -> rusqlite::Result<Option<AiJob>> {

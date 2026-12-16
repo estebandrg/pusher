@@ -19,3 +19,9 @@ T5 S2 — Variant -> render project -> slot -> publish (manual confirmation), th
 L1 Dale metele. (after: “Si, vamos a hacer la integracion nosotros manualmente. sin PI de por medio.”)
 L2 Spike (mem 291): claude -p --output-format json --json-schema returns structured_output + usage/cost; opencode run --format json returns JSON lines with text and step_finish tokens; no schema flag. Neither shows remaining subscription quota.
 L3 Known limit to keep honest: template analysis starts from names, notes and file metadata; real frame/audio analysis (ffmpeg frames + a vision-capable model) is a later slice. Variants are text briefs until T5 renders them.
+L4 Follow-up from the owner: (a) clicking the Media tab of Flow crashes the app (not reproducible without a real click; app relaunched with RUST_BACKTRACE and a log), (b) a nice place to add TikTok accounts, (c) a whiteboard in Flow showing how each role works and on what, (d) image and video preview, (e) Models redesigned as rows like the Gentle Shell agents list, with consumption charts per provider.
+L5 Decision (owner): accounts = local registry + a per-account OAuth readiness card (client key/secret, authorization state). Publishing for real still needs the owner's TikTok app and its audit; secrets are stored with mode 600 and never shown after saving.
+T6 S1-S2 — accounts: daemon table + commands, GUI Accounts page with add/edit and OAuth readiness.
+T7 S1-S2 — whiteboard: daemon `board.get` (active AI jobs by role with target and model), GUI Flow board.
+T8 S1 — previews: image display and ffmpeg-extracted video frame thumbnails.
+T9 S3-S4 — Models rows + usage charts per provider.

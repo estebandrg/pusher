@@ -83,7 +83,11 @@ pub(crate) struct Studio {
 impl Studio {
     pub(crate) fn new(cx: &mut Context<PusherApp>) -> Self {
         Self {
-            tab: Tab::Templates,
+            tab: match std::env::var("PUSHER_FLOW_TAB").ok().as_deref() {
+                Some("media") => Tab::Media,
+                Some("variants") => Tab::Variants,
+                _ => Tab::Templates,
+            },
             load: Load::Idle,
             loaded_at: None,
             templates: vec![],
@@ -132,6 +136,24 @@ fn tone_hue(t: Tone) -> u32 {
 // ---------------------------------------------------------------- actions --
 
 impl PusherApp {
+    /// Test hook: PUSHER_FLOW_SWITCH=media|variants|templates switches the Flow
+    /// tab a few seconds after start, as a click would, to exercise the redraw.
+    pub(crate) fn studio_demo_switch(cx: &mut Context<Self>) {
+        let Some(target) = std::env::var("PUSHER_FLOW_SWITCH").ok() else { return };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.studio.tab = match target.as_str() {
+                    "media" => Tab::Media,
+                    "variants" => Tab::Variants,
+                    _ => Tab::Templates,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn studio_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
         if matches!(page, Page::Studio | Page::Models) {
             let s = &self.studio;

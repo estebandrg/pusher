@@ -315,6 +315,10 @@ impl PusherApp {
         if let Some(page) = start {
             app.go(page, cx);
         }
+        Self::studio_demo_switch(cx);
+        if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
+            app.toggle_media(cx);
+        }
         app.notices.shrink_to_fit();
         app
     }

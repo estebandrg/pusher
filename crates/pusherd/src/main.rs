@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(|| "tools/hyperframes/node_modules/.bin/hyperframes".into());
 
+    flow::set_data_dir(dir.clone());
     let store = match store::Store::open(&dir.join("pusher.db")) {
         Ok(s) => s,
         Err(e) => {
