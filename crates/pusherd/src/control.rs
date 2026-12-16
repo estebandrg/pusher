@@ -186,7 +186,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn serve_connection(stream: UnixStream, store: &Mutex<Store>) -> io::Result<()> {
+fn serve_connection(stream: UnixStream, store: &Arc<Mutex<Store>>, runner: &Arc<dyn pusher_core::models::ModelRunner>) -> io::Result<()> {
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     loop {
@@ -201,16 +201,28 @@ fn serve_connection(stream: UnixStream, store: &Mutex<Store>) -> io::Result<()> 
             return Ok(()); // the stream is no longer in step; drop it
         }
         let line = String::from_utf8_lossy(&raw);
-        writeln!(out, "{}", handle(store, line.trim_end_matches(['\n', '\r'])))?;
+        let line = line.trim_end_matches(['\n', '\r']);
+        // Model/content-flow commands may start work on a thread.
+        let (name, body) = line.trim_start().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
+        let reply = match crate::flow::command(store, runner, name, body) {
+            Some(Ok(v)) => format!("ok {v}"),
+            Some(Err(e)) => format!("error: {e}"),
+            None => handle(store, line),
+        };
+        writeln!(out, "{reply}")?;
     }
 }
 
 /// Serves connections forever; one thread per connection.
 pub fn serve(listener: UnixListener, store: Arc<Mutex<Store>>) {
+    serve_with(listener, store, Arc::new(crate::runner::CliRunner));
+}
+
+pub fn serve_with(listener: UnixListener, store: Arc<Mutex<Store>>, runner: Arc<dyn pusher_core::models::ModelRunner>) {
     for stream in listener.incoming().flatten() {
-        let store = store.clone();
+        let (store, runner) = (store.clone(), runner.clone());
         std::thread::spawn(move || {
-            let _ = serve_connection(stream, &store);
+            let _ = serve_connection(stream, &store, &runner);
         });
     }
 }

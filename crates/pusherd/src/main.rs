@@ -1,4 +1,5 @@
 mod control;
+mod flow;
 mod hyperframes;
 mod runner;
 mod scheduler;
@@ -46,6 +47,11 @@ fn main() -> ExitCode {
             eprintln!("pusherd: recovery failed: {e}");
             return ExitCode::FAILURE;
         }
+    }
+    match store.recover_ai(scheduler::unix_now()) {
+        Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted AI job(s) as failed"),
+        Ok(_) => {}
+        Err(e) => eprintln!("pusherd: AI recovery failed: {e}"),
     }
     let store = Arc::new(Mutex::new(store));
 
