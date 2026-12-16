@@ -15,14 +15,19 @@ const ART: [(&str, u32); 4] = [
     ("brand/stage-ink.svg", 0xffe6e7),
 ];
 
-pub(super) fn face_button(id: &'static str) -> Stateful<Div> {
+/// A face button with no hover style: GPUI allows one hover style per element,
+/// so a caller that paints its own hover state starts from this base.
+pub(super) fn face_button_base(id: &'static str) -> Stateful<Div> {
     div().id(id).tab_index(0)
         .flex_none().flex().items_center().justify_center().gap_1()
         .h(px(36.0)).min_w(px(36.0)).px_2()
         .rounded_lg().border_1().border_color(gpui::transparent_black())
         .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-        .hover(|s| s.bg(hex_a(tokens::TEXT, 0x12)))
         .active(|s| s.opacity(0.78)).cursor_pointer()
+}
+
+pub(super) fn face_button(id: &'static str) -> Stateful<Div> {
+    face_button_base(id).hover(|s| s.bg(hex_a(tokens::TEXT, 0x12)))
 }
 
 pub(super) fn paperclip() -> gpui::Svg {

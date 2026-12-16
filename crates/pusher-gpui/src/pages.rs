@@ -128,7 +128,7 @@ impl PusherApp {
             .child(chat_stage::paperclip())
             .child(div().text_size(px(12.0)).child("Media"));
 
-        let send = chat_stage::face_button("chat-send")
+        let send = chat_stage::face_button_base("chat-send")
             .aria_label("Send note")
             .size(px(36.0)).rounded_full()
             .bg(rgb(if can_send { 0xff9db9 } else { 0x49313c }))
