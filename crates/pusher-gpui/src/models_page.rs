@@ -1,0 +1,208 @@
+//! The Models page: one row per job role (like Gentle Shell's agents list),
+//! each opening into provider and model choices, then consumption charts.
+
+use super::*;
+use crate::flow_model::*;
+
+const CHART_H: f32 = 120.0;
+const CHART_DAYS: i64 = 14;
+
+fn provider_hue(provider: &str) -> u32 {
+    match provider {
+        "claude" => tokens::ACCENT,
+        "opencode" => tokens::SKY_BLUE,
+        _ => tokens::LILAC,
+    }
+}
+
+fn describe(role: &str) -> &'static str {
+    match role {
+        "template_analyst" => "reads a template and writes its style and rules",
+        "variant_writer" => "writes video variants from an analysed template",
+        "planner" => "plans schedules from your requests (not used yet)",
+        _ => "",
+    }
+}
+
+fn caption(text: &str) -> Div {
+    div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(muted(0.55)).child(text.to_uppercase())
+}
+
+fn mono(text: String) -> Div {
+    div().font_family("monospace").child(text)
+}
+
+impl PusherApp {
+    pub(crate) fn models_view(&self, _frame: &Frame, _narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.studio;
+        let body = self.studio_gate(cx).unwrap_or_else(|| {
+            let rows: Vec<AnyElement> = s.roles.iter().enumerate().take(3).flat_map(|(i, (role, label))| {
+                let mut out = vec![self.models_line(i, role, label, cx).into_any_element()];
+                if s.open_role == Some(i) {
+                    out.push(self.models_editor(i, role, cx).into_any_element());
+                }
+                out
+            }).collect();
+            div().id("models-body").flex().flex_col().flex_1().min_h_0().gap(px(14.0)).overflow_y_scroll()
+                .child(div().flex().flex_col().gap(px(2.0))
+                    .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).child(caption("Roles")).child(div().text_size(px(12.0)).text_color(muted(0.5)).child(format!("{}", s.roles.len().min(3)))))
+                    .children(rows))
+                .child(self.models_charts(cx))
+                .into_any_element()
+        });
+        div().id("models-page").flex().flex_col().flex_1().min_h_0().min_w_0().p(px(12.0)).gap(px(10.0))
+            .child(div().flex().flex_none().items_center().gap(px(8.0))
+                .child(ui::icon("cpu", 20.0, rgb(tokens::ACCENT)))
+                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Models"))
+                .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Each job runs through your own claude or opencode CLI"))
+                .child(div().flex_1())
+                .child(button("models-reload", "Reload", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))))
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The compact row: role and what it does, the model, its activity.
+    fn models_line(&self, i: usize, role: &str, label: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let s = &self.studio;
+        let saved = s.assignments.iter().find(|a| a.role == role);
+        let mine: Vec<&UsageView> = s.usage.iter().filter(|u| u.role == role).collect();
+        let (calls, tokens_total): (i64, i64) = mine.iter().fold((0, 0), |a, u| (a.0 + u.calls, a.1 + u.input + u.output + u.cache));
+        let cost: Option<f64> = mine.iter().filter_map(|u| u.cost_usd).fold(None, |a, c| Some(a.unwrap_or(0.0) + c));
+        let open = s.open_role == Some(i);
+        let line = div().id(SharedString::from(format!("model-row-{i}"))).flex().items_center().gap(px(14.0)).px(px(10.0)).py(px(10.0))
+            .rounded_md().cursor_pointer().bg(if open { rgb(tokens::ROW_ACTIVE) } else { hex_a(tokens::TEXT, 0x00) })
+            .hover(|st| st.bg(hex_a(tokens::TEXT, 0x0a)))
+            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                let was = app.studio.open_role;
+                app.studio.open_role = if was == Some(i) { None } else { Some(i) };
+                if let Some(p) = app.studio.model_provider.get(i).cloned() {
+                    app.studio_suggest(p, cx);
+                }
+                cx.notify();
+            }));
+        line
+            .child(div().flex().flex_col().w(px(230.0)).flex_none().min_w_0()
+                .child(mono(label.to_lowercase().replace(' ', "-")).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD))
+                .child(div().text_size(px(12.0)).text_color(muted(0.5)).truncate().child(describe(role))))
+            .child(div().flex().flex_1().min_w_0().items_center().gap(px(8.0))
+                .child(match saved {
+                    Some(a) => mono(format!("{}/{}", a.provider, a.model)).truncate().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(provider_hue(&a.provider))),
+                    None => mono("not assigned".into()).text_size(px(14.0)).text_color(rgb(tokens::PEACH)),
+                })
+                .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT))))
+            .child(div().w(px(150.0)).flex_none().text_size(px(12.5)).text_color(muted(0.7)).child(if calls > 0 { format!("{calls} calls · {}", fmt_tokens(tokens_total)) } else { "no calls yet".into() }))
+            .child(div().w(px(90.0)).flex_none().text_size(px(12.5)).text_color(muted(0.7)).child(if calls > 0 { fmt_cost(cost) } else { "—".into() }))
+    }
+
+    /// Provider, model and test for one role.
+    fn models_editor(&self, i: usize, role: &str, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let provider = s.model_provider[i].clone();
+        let saved = s.assignments.iter().find(|a| a.role == role);
+        let installed = |p: &str| s.providers.iter().find(|x| x.name == p).is_none_or(|x| x.installed);
+        let chips: Vec<_> = s.providers.iter().map(|p| {
+            let (name, pick) = (p.name.clone(), p.name.clone());
+            chip_button(SharedString::from(format!("prov-{i}-{name}")), format!("{name}{}", if p.installed { "" } else { " · not installed" }), provider == name, provider_hue(&name))
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    app.studio.model_provider[i] = pick.clone();
+                    app.studio.model_dirty[i] = true;
+                    app.studio_suggest(pick.clone(), cx);
+                    cx.notify();
+                }))
+        }).collect();
+        let list = s.suggestions.get(&provider).cloned().unwrap_or_else(|| if provider == "claude" { vec!["haiku".into(), "sonnet".into(), "opus".into()] } else { vec![] });
+        let hints: Vec<_> = filter_suggestions(&list, &s.model_text[i], 10).into_iter().map(|m| {
+            let (m, pick) = (m.to_owned(), m.to_owned());
+            chip_button(SharedString::from(format!("sug-{i}-{m}")), m.clone(), s.model_text[i] == m, tokens::LILAC).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.studio.model_text[i] = pick.clone();
+                app.studio.model_dirty[i] = true;
+                cx.notify();
+            }))
+        }).collect();
+        let text = s.model_text[i].clone();
+        let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
+        let (role_save, p2) = (role.to_owned(), provider.clone());
+        let empty = text.trim().is_empty();
+        div().flex().flex_col().gap(px(10.0)).mx(px(10.0)).mb(px(8.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x33)).bg(rgb(tokens::FIELD))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Provider")).children(chips))
+            .child(self.studio_field(Field::Model(i), SharedString::from(format!("model-{i}")), "Model", &text, if provider == "claude" { "haiku, sonnet, opus or a full model id" } else { "provider/model, e.g. opencode/deepseek-v4.1-flash-free" }, false, cx))
+            .child(div().flex().flex_wrap().gap(px(6.0)).children(hints).children((provider != "claude" && !s.suggestions.contains_key(&provider)).then(|| {
+                button(SharedString::from(format!("sug-load-{i}")), "Load model list", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.studio_suggest(p2.clone(), cx)))
+            })))
+            .child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                .child(button(SharedString::from(format!("model-save-{i}")), "Save", true).opacity(if empty || unchanged { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    let model = app.studio.model_text[i].trim().to_owned();
+                    if model.is_empty() { return; }
+                    app.studio.model_dirty[i] = false;
+                    let body = json!({ "role": role_save, "provider": app.studio.model_provider[i], "model": model });
+                    app.studio_command("models.set", body, "Save", Some(i), cx);
+                })))
+                .child(button(SharedString::from(format!("model-test-{i}")), "Test connection", false).opacity(if empty { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    let model = app.studio.model_text[i].trim().to_owned();
+                    if model.is_empty() { return; }
+                    let body = json!({ "provider": app.studio.model_provider[i], "model": model });
+                    app.studio_command("models.test", body, "Connection test", Some(i), cx);
+                })))
+                .children(provider_missing(&provider, installed(&provider)).map(|w| note(Tone::Bad, w)))
+                .children(s.model_status[i].clone().map(|(t, m)| note(t, &m))))
+    }
+
+    fn models_charts(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let period = |id: &'static str, label: &'static str, days: i64, cx: &mut Context<Self>| {
+            chip_button(id.into(), label.to_owned(), s.usage_days == days, tokens::ACCENT).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.studio.usage_days = days;
+                app.studio_reload(cx);
+            }))
+        };
+        let totals = provider_totals(&s.usage);
+        let cards: Vec<_> = totals.iter().map(|t| {
+            let hue = provider_hue(&t.provider);
+            div().flex().flex_col().flex_1().min_w(px(170.0)).gap(px(4.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(hue, 0x44)).bg(hex_a(hue, 0x0d))
+                .child(div().flex().items_center().gap(px(6.0)).child(div().size(px(8.0)).rounded_full().bg(rgb(hue))).child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(t.provider.clone())))
+                .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(fmt_tokens(t.tokens)))
+                .child(div().text_size(px(11.5)).text_color(muted(0.6)).child("tokens"))
+                .child(div().text_size(px(12.0)).text_color(muted(0.8)).child(format!("{} calls{} · {}", t.calls, if t.failures > 0 { format!(" ({} failed)", t.failures) } else { String::new() }, fmt_cost(t.cost_usd))))
+        }).collect();
+
+        let offset = i64::from(jiff::Zoned::now().offset().seconds());
+        let today = (crate::studio::now_secs() + offset) / 86_400;
+        let (bars, max) = daily_bars(&s.daily, today, CHART_DAYS);
+        let providers: Vec<String> = totals.iter().map(|t| t.provider.clone()).collect();
+        let columns: Vec<_> = bars.iter().map(|b| {
+            let mut col = div().flex().flex_col().flex_1().min_w_0().h(px(CHART_H)).justify_end().gap(px(1.0));
+            for (provider, tokens_n) in &b.parts {
+                col = col.child(div().w_full().h(px(bar_height(*tokens_n, max, CHART_H))).rounded_sm().bg(rgb(provider_hue(provider))));
+            }
+            col
+        }).collect();
+        let first = bars.first().map(|b| short_day(b.day)).unwrap_or_default();
+        let mid = bars.get(bars.len() / 2).map(|b| short_day(b.day)).unwrap_or_default();
+        let last = bars.last().map(|b| short_day(b.day)).unwrap_or_default();
+
+        let model_max = s.usage.iter().map(|u| u.input + u.output + u.cache).max().unwrap_or(0);
+        let model_rows: Vec<_> = s.usage.iter().map(|u| {
+            let n = u.input + u.output + u.cache;
+            let frac = if model_max > 0 { n as f32 / model_max as f32 } else { 0.0 };
+            div().flex().items_center().gap(px(10.0))
+                .child(mono(format!("{}/{}", u.provider, u.model)).w(px(250.0)).flex_none().truncate().text_size(px(12.5)))
+                .child(div().flex_1().h(px(10.0)).rounded_full().bg(hex_a(tokens::TEXT, 0x10)).child(div().h_full().w(gpui::relative(frac.max(0.01))).rounded_full().bg(rgb(provider_hue(&u.provider)))))
+                .child(div().w(px(150.0)).flex_none().text_size(px(12.0)).text_color(muted(0.7)).child(format!("{} · {}", fmt_tokens(n), fmt_cost(u.cost_usd))))
+        }).collect();
+
+        div().flex().flex_col().gap(px(10.0))
+            .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).child(caption("Consumption")).child(period("usage-7", "7 days", 7, cx)).child(period("usage-30", "30 days", 30, cx)))
+            .child(div().flex().flex_wrap().gap(px(10.0)).children(cards))
+            .children(totals.is_empty().then(|| div().px(px(10.0)).text_size(px(12.5)).text_color(muted(0.6)).child("No model calls in this period. Test a connection or analyse a template to see consumption.")))
+            .child(ui::panel().flex().flex_col().gap(px(8.0)).p(px(12.0))
+                .child(div().flex().items_center().gap(px(10.0)).child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child("Tokens per day"))
+                    .children(providers.iter().map(|p| div().flex().items_center().gap(px(4.0)).child(div().size(px(8.0)).rounded_full().bg(rgb(provider_hue(p)))).child(div().text_size(px(11.5)).text_color(muted(0.7)).child(p.clone())))))
+                .child(div().flex().items_end().gap(px(3.0)).h(px(CHART_H)).children(columns))
+                .child(div().flex().justify_between().text_size(px(10.5)).text_color(muted(0.5)).child(first).child(mid).child(last))
+                .children((max == 0).then(|| div().text_size(px(12.0)).text_color(muted(0.55)).child("Nothing in the last 14 days."))))
+            .children((!model_rows.is_empty()).then(|| ui::panel().flex().flex_col().gap(px(8.0)).p(px(12.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child("By model"))
+                .children(model_rows)))
+            .child(div().px(px(10.0)).text_size(px(11.5)).text_color(muted(0.5)).child("Costs are what each CLI reports; on a subscription they are an estimate, not a bill. Remaining quota is not shown because the CLIs do not report it."))
+    }
+}

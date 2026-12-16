@@ -129,6 +129,98 @@ pub fn parse_roles(reply: &Value) -> Vec<(String, String)> {
     reply["roles"].as_array().into_iter().flatten().map(|r| (text(r, "role"), text(r, "label"))).collect()
 }
 
+// ---------------------------------------------------------------- charts --
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyRow {
+    pub day: i64,
+    pub provider: String,
+    pub tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+pub fn parse_daily(reply: &Value) -> Vec<DailyRow> {
+    reply["rows"].as_array().into_iter().flatten().filter_map(|r| {
+        Some(DailyRow {
+            day: r.get("day")?.as_i64()?,
+            provider: text(r, "provider"),
+            tokens: r.get("tokens").and_then(Value::as_i64).unwrap_or(0),
+            cost_usd: r.get("cost_usd").and_then(Value::as_f64),
+        })
+    }).collect()
+}
+
+/// One column of the daily chart: tokens per provider, stacked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayBar {
+    pub day: i64,
+    pub parts: Vec<(String, i64)>,
+    pub total: i64,
+}
+
+/// The last `days` days ending at `today` (a day index), empty days included so
+/// the chart keeps a steady time axis. Also returns the tallest column.
+pub fn daily_bars(rows: &[DailyRow], today: i64, days: i64) -> (Vec<DayBar>, i64) {
+    let bars: Vec<DayBar> = (today - days + 1..=today).map(|day| {
+        let parts: Vec<(String, i64)> = rows.iter().filter(|r| r.day == day && r.tokens > 0).map(|r| (r.provider.clone(), r.tokens)).collect();
+        DayBar { day, total: parts.iter().map(|p| p.1).sum(), parts }
+    }).collect();
+    let max = bars.iter().map(|b| b.total).max().unwrap_or(0);
+    (bars, max)
+}
+
+/// Pixel height of a segment, at least 2 px when there is anything to show.
+pub fn bar_height(value: i64, max: i64, full: f32) -> f32 {
+    if value <= 0 || max <= 0 {
+        0.0
+    } else {
+        (value as f32 / max as f32 * full).max(2.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderTotal {
+    pub provider: String,
+    pub calls: i64,
+    pub failures: i64,
+    pub tokens: i64,
+    /// `None` unless at least one call reported a cost.
+    pub cost_usd: Option<f64>,
+}
+
+/// Per-provider totals from the per-model usage rows, biggest first.
+pub fn provider_totals(rows: &[UsageView]) -> Vec<ProviderTotal> {
+    let mut out: Vec<ProviderTotal> = Vec::new();
+    for r in rows {
+        let idx = match out.iter().position(|t| t.provider == r.provider) {
+            Some(i) => i,
+            None => {
+                out.push(ProviderTotal { provider: r.provider.clone(), calls: 0, failures: 0, tokens: 0, cost_usd: None });
+                out.len() - 1
+            }
+        };
+        let t = &mut out[idx];
+        t.calls += r.calls;
+        t.failures += r.failures;
+        t.tokens += r.input + r.output + r.cache;
+        if let Some(c) = r.cost_usd {
+            t.cost_usd = Some(t.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+    out.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.provider.cmp(&b.provider)));
+    out
+}
+
+/// `2026-12-16` from a day index counted in days since 1970-01-01.
+pub fn day_label(day: i64) -> String {
+    jiff::Timestamp::from_second(day * 86_400).map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date().to_string()).unwrap_or_default()
+}
+
+/// `12-16`, for axis ticks.
+pub fn short_day(day: i64) -> String {
+    day_label(day).get(5..).unwrap_or("").to_owned()
+}
+
 // ------------------------------------------------------------- workflow --
 
 pub const STAGES: [&str; 5] = ["Draft", "Analysed", "Variants", "Scheduled", "Published"];
@@ -339,5 +431,41 @@ mod tests {
         assert_eq!(s[4].1, "• guessed");
         assert!(analysis_sections(&json!({})).is_empty());
         assert_eq!(base_name("/m/neon street.png"), "neon street.png");
+    }
+
+    fn usage(provider: &str, model: &str, calls: i64, tokens: i64, cost: Option<f64>) -> UsageView {
+        UsageView { role: "r".into(), provider: provider.into(), model: model.into(), calls, failures: 0, input: tokens, output: 0, cache: 0, cost_usd: cost, duration_ms: 0 }
+    }
+
+    #[test]
+    fn the_daily_chart_keeps_a_steady_axis_and_stacks_providers() {
+        let rows = parse_daily(&json!({"rows": [
+            {"day": 20_438, "provider": "claude", "tokens": 100, "cost_usd": 0.1},
+            {"day": 20_438, "provider": "opencode", "tokens": 300, "cost_usd": null},
+            {"day": 20_440, "provider": "claude", "tokens": 50},
+            {"provider": "x"}]}));
+        assert_eq!(rows.len(), 3, "a row without a day is skipped");
+        let (bars, max) = daily_bars(&rows, 20_440, 3);
+        assert_eq!(bars.iter().map(|b| (b.day, b.total)).collect::<Vec<_>>(), [(20_438, 400), (20_439, 0), (20_440, 50)]);
+        assert_eq!((max, bars[0].parts.len()), (400, 2));
+        assert_eq!(daily_bars(&[], 5, 4).1, 0);
+        assert_eq!([bar_height(0, 10, 100.0), bar_height(1, 1000, 100.0), bar_height(5, 10, 100.0), bar_height(3, 0, 100.0)], [0.0, 2.0, 50.0, 0.0]);
+    }
+
+    #[test]
+    fn providers_are_totalled_with_cost_only_when_something_reported_one() {
+        let rows = [usage("claude", "haiku", 2, 100, Some(0.01)), usage("opencode", "a", 1, 900, None), usage("claude", "sonnet", 1, 50, None), usage("opencode", "b", 4, 100, Some(0.0))];
+        let t = provider_totals(&rows);
+        assert_eq!(t.iter().map(|p| (p.provider.as_str(), p.calls, p.tokens)).collect::<Vec<_>>(), [("opencode", 5, 1000), ("claude", 3, 150)]);
+        assert_eq!((t[0].cost_usd, t[1].cost_usd), (Some(0.0), Some(0.01)));
+        assert_eq!(provider_totals(&[usage("opencode", "a", 1, 5, None)])[0].cost_usd, None, "not reported stays not reported");
+        assert!(provider_totals(&[]).is_empty());
+    }
+
+    #[test]
+    fn day_indexes_read_as_dates() {
+        assert_eq!(day_label(0), "1970-01-01");
+        assert_eq!(day_label(20_438), "2025-12-16");
+        assert_eq!(short_day(20_438), "12-16");
     }
 }

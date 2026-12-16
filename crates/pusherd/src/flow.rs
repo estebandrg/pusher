@@ -282,10 +282,10 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 20] = [
+    const OURS: [&str; 21] = [
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
-        "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get",
+        "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -427,6 +427,13 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     "role": r.role, "provider": r.provider, "model": r.model, "calls": r.calls, "failures": r.failures,
                     "input_tokens": r.input, "output_tokens": r.output, "cache_read_tokens": r.cache_read, "cache_write_tokens": r.cache_write,
                     "cost_usd": r.cost_usd, "duration_ms": r.duration_ms})).collect::<Vec<_>>()}))
+            }
+            "usage.daily" => {
+                only(o, &["since", "offset"])?;
+                let since = o.get("since").and_then(Value::as_i64).unwrap_or_else(|| clock() - 14 * 86_400);
+                let offset = o.get("offset").and_then(Value::as_i64).unwrap_or(0).clamp(-14 * 3600, 14 * 3600);
+                let rows = lock(store).usage_daily(since, offset).map_err(|e| e.to_string())?;
+                Ok(json!({"offset": offset, "rows": rows.iter().map(|(d, p, tokens, cost)| json!({"day": d, "provider": p, "tokens": tokens, "cost_usd": cost})).collect::<Vec<_>>()}))
             }
             "ai.job" => {
                 only(o, &["id"])?;

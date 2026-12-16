@@ -45,7 +45,7 @@ enum Load {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tone {
+pub(crate) enum Tone {
     Info,
     Good,
     Bad,
@@ -62,6 +62,8 @@ pub(crate) struct Studio {
     assignments: Vec<AssignmentView>,
     usage: Vec<UsageView>,
     usage_days: i64,
+    daily: Vec<DailyRow>,
+    open_role: Option<usize>,
     selected: Option<i64>,
     form_open: bool,
     name: String,
@@ -97,6 +99,8 @@ impl Studio {
             assignments: vec![],
             usage: vec![],
             usage_days: 30,
+            daily: vec![],
+            open_role: std::env::var("PUSHER_MODELS_OPEN").ok().and_then(|v| v.parse().ok()),
             selected: None,
             form_open: false,
             name: String::new(),
@@ -176,19 +180,22 @@ impl PusherApp {
                     let templates = client.call("template.list", &json!({}), SHORT)?;
                     let variants = client.call("variants.list", &json!({}), SHORT)?;
                     let usage = client.call("usage.summary", &json!({ "since": since }), SHORT)?;
-                    Ok::<_, String>((models, templates, variants, usage))
+                    let offset = i64::from(jiff::Zoned::now().offset().seconds());
+                    let daily = client.call("usage.daily", &json!({ "since": crate::studio::now_secs() - 14 * 86_400, "offset": offset }), SHORT)?;
+                    Ok::<_, String>((models, templates, variants, usage, daily))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.studio;
                 match result {
-                    Ok((models, templates, variants, usage)) => {
+                    Ok((models, templates, variants, usage, daily)) => {
                         s.roles = parse_roles(&models);
                         s.providers = parse_providers(&models);
                         s.assignments = parse_assignments(&models);
                         s.templates = parse_templates(&templates);
                         s.variants = parse_variants(&variants);
                         s.usage = parse_usage(&usage);
+                        s.daily = parse_daily(&daily);
                         for (i, (role, _)) in s.roles.iter().enumerate().take(3) {
                             if let (Some(a), false) = (s.assignments.iter().find(|a| &a.role == role), s.model_dirty[i]) {
                                 s.model_text[i] = a.model.clone();
@@ -384,11 +391,11 @@ pub(crate) fn now_secs() -> i64 {
 
 // ------------------------------------------------------------------ views --
 
-fn pill(label: &str, hue: u32) -> Div {
+pub(crate) fn pill(label: &str, hue: u32) -> Div {
     div().flex_none().px(px(8.0)).py(px(2.0)).rounded_full().bg(hex_a(hue, 0x26)).text_size(px(11.0)).text_color(rgb(hue)).child(label.to_owned())
 }
 
-fn chip_button(id: SharedString, label: String, active: bool, hue: u32) -> Stateful<Div> {
+pub(crate) fn chip_button(id: SharedString, label: String, active: bool, hue: u32) -> Stateful<Div> {
     div()
         .id(id)
         .tab_index(0)
@@ -416,7 +423,7 @@ fn section(title: &str, body: String) -> Div {
         .child(div().text_size(px(13.0)).child(body))
 }
 
-fn note(tone: Tone, text: &str) -> Div {
+pub(crate) fn note(tone: Tone, text: &str) -> Div {
     div().text_size(px(12.0)).text_color(rgb(tone_hue(tone))).child(text.to_owned())
 }
 
@@ -740,116 +747,12 @@ impl PusherApp {
             .children(rows)
             .into_any_element()
     }
-
-    // ------------------------------------------------------------ models --
-
-    pub(crate) fn models_view(&self, _frame: &Frame, _narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let header = div().flex().flex_none().items_center().gap(px(8.0))
-            .child(ui::icon("cpu", 20.0, rgb(tokens::ACCENT)))
-            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Models"))
-            .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Each job runs through your own claude or opencode CLI"))
-            .child(div().flex_1())
-            .child(button("models-reload", "Reload", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx))));
-        let body = self.studio_gate(cx).unwrap_or_else(|| {
-            let rows: Vec<_> = s.roles.iter().enumerate().take(3).map(|(i, (role, label))| self.models_row(i, role, label, cx)).collect();
-            div().id("models-body").flex().flex_col().flex_1().min_h_0().gap(px(12.0)).overflow_y_scroll()
-                .children(rows)
-                .child(self.models_usage(cx))
-                .into_any_element()
-        });
-        div().id("models-page").flex().flex_col().flex_1().min_h_0().min_w_0().p(px(12.0)).gap(px(8.0)).child(header).child(body).into_any_element()
-    }
-
-    fn models_row(&self, i: usize, role: &str, label: &str, cx: &mut Context<Self>) -> Div {
-        let s = &self.studio;
-        let provider = s.model_provider[i].clone();
-        let saved = s.assignments.iter().find(|a| a.role == role);
-        let installed = |p: &str| s.providers.iter().find(|x| x.name == p).is_none_or(|x| x.installed);
-        let chips: Vec<_> = s.providers.iter().map(|p| {
-            let name = p.name.clone();
-            let pick = name.clone();
-            chip_button(SharedString::from(format!("prov-{i}-{name}")), format!("{name}{}", if p.installed { "" } else { " · not installed" }), provider == name, tokens::SKY_BLUE)
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    app.studio.model_provider[i] = pick.clone();
-                    app.studio.model_dirty[i] = true;
-                    app.studio_suggest(pick.clone(), cx);
-                    cx.notify();
-                }))
-        }).collect();
-        let list = s.suggestions.get(&provider).cloned().unwrap_or_else(|| if provider == "claude" { vec!["haiku".into(), "sonnet".into(), "opus".into()] } else { vec![] });
-        let hints: Vec<_> = filter_suggestions(&list, &s.model_text[i], 8).into_iter().map(|m| {
-            let m = m.to_owned();
-            let pick = m.clone();
-            chip_button(SharedString::from(format!("sug-{i}-{m}")), m.clone(), s.model_text[i] == m, tokens::LILAC).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                app.studio.model_text[i] = pick.clone();
-                app.studio.model_dirty[i] = true;
-                cx.notify();
-            }))
-        }).collect();
-        let (text, p2) = (s.model_text[i].clone(), provider.clone());
-        let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
-        let role_id = role.to_owned();
-        let role_id2 = role.to_owned();
-        let text2 = text.clone();
-        ui::panel().flex().flex_col().gap(px(8.0)).p(px(12.0))
-            .child(div().flex().items_center().gap(px(8.0))
-                .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                .child(match saved {
-                    Some(a) => pill(&format!("{} · {}", a.provider, a.model), tokens::MINT),
-                    None => pill("not assigned", tokens::PEACH),
-                }))
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(chips))
-            .child(self.studio_field(Field::Model(i), SharedString::from(format!("model-{i}")), "Model", &text, if provider == "claude" { "haiku, sonnet, opus or a full model id" } else { "provider/model, e.g. opencode/deepseek-v4.1-flash-free" }, false, cx))
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(hints).children((provider != "claude" && !s.suggestions.contains_key(&provider)).then(|| {
-                button(SharedString::from(format!("sug-load-{i}")), "Load model list", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.studio_suggest(p2.clone(), cx)))
-            })))
-            .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                .child(button(SharedString::from(format!("model-save-{i}")), "Save", true).opacity(if text.trim().is_empty() || unchanged { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    let model = app.studio.model_text[i].trim().to_owned();
-                    if model.is_empty() { return; }
-                    app.studio.model_dirty[i] = false;
-                    let body = json!({ "role": role_id, "provider": app.studio.model_provider[i], "model": model });
-                    app.studio_command("models.set", body, "Save", Some(i), cx);
-                })))
-                .child(button(SharedString::from(format!("model-test-{i}")), "Test connection", false).opacity(if text2.trim().is_empty() { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    let model = app.studio.model_text[i].trim().to_owned();
-                    if model.is_empty() { return; }
-                    let body = json!({ "provider": app.studio.model_provider[i], "model": model });
-                    let _ = &role_id2;
-                    app.studio_command("models.test", body, "Connection test", Some(i), cx);
-                })))
-                .children(provider_missing(&provider, installed(&provider)).map(|w| note(Tone::Bad, w)))
-                .children(s.model_status[i].clone().map(|(t, m)| note(t, &m))))
-    }
-
-    fn models_usage(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let period = |id: &'static str, label: &'static str, days: i64, cx: &mut Context<Self>| {
-            chip_button(id.into(), label.to_owned(), s.usage_days == days, tokens::ACCENT).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                app.studio.usage_days = days;
-                app.studio_reload(cx);
-            }))
-        };
-        let rows: Vec<_> = s.usage.iter().map(|u| {
-            div().flex().flex_col().gap(px(2.0)).px(px(10.0)).py(px(7.0)).rounded_md().bg(rgb(tokens::FIELD))
-                .child(div().flex().items_center().gap(px(6.0)).child(type_chip(&u.provider)).child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).child(format!("{} · {}", u.model, role_label(&u.role)))))
-                .child(div().text_size(px(11.5)).text_color(muted(0.7)).child(format!(
-                    "{} calls{} · in {} · out {} · cache {} · cost {} · {}",
-                    u.calls,
-                    if u.failures > 0 { format!(" ({} failed)", u.failures) } else { String::new() },
-                    fmt_tokens(u.input), fmt_tokens(u.output), fmt_tokens(u.cache), fmt_cost(u.cost_usd), fmt_duration(u.duration_ms))))
-        }).collect();
-        ui::panel().flex().flex_col().gap(px(8.0)).p(px(12.0))
-            .child(div().flex().items_center().gap(px(8.0)).child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child("Usage")).child(period("usage-7", "7 days", 7, cx)).child(period("usage-30", "30 days", 30, cx)))
-            .children(rows.is_empty().then(|| div().text_size(px(12.5)).text_color(muted(0.65)).child("No model calls in this period.")))
-            .children(rows)
-            .child(div().text_size(px(11.5)).text_color(muted(0.55)).child("Costs are what each CLI reports; on a subscription they are an estimate, not a bill. Remaining quota is not shown because the CLIs do not report it."))
-            .into_any_element()
-    }
 }
 
-fn role_label(role: &str) -> String {
+#[path = "models_page.rs"]
+mod models_page;
+
+pub(crate) fn role_label(role: &str) -> String {
     match role {
         "template_analyst" => "Template analyst".into(),
         "variant_writer" => "Variant writer".into(),
@@ -859,7 +762,7 @@ fn role_label(role: &str) -> String {
     }
 }
 
-fn provider_missing(provider: &str, installed: bool) -> Option<&'static str> {
+pub(crate) fn provider_missing(provider: &str, installed: bool) -> Option<&'static str> {
     (!installed).then_some(match provider {
         "claude" => "The claude CLI was not found on PATH.",
         _ => "The opencode CLI was not found on PATH.",

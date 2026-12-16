@@ -212,6 +212,16 @@ impl Store {
         .collect()
     }
 
+    /// Tokens and cost per local day and provider. `offset` is the owner's
+    /// UTC offset in seconds, so a day ends at their midnight, not at UTC's.
+    pub fn usage_daily(&self, since: i64, offset: i64) -> rusqlite::Result<Vec<(i64, String, i64, Option<f64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT (at + ?2) / 86400, provider, SUM(input + output + cache_read + cache_write), SUM(cost_usd)
+             FROM model_usage WHERE at >= ?1 GROUP BY (at + ?2) / 86400, provider ORDER BY 1, 2",
+        )?;
+        stmt.query_map(params![since, offset], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+    }
+
     // ------------------------------------------------------------ templates --
 
     pub fn create_template(&self, name: &str, notes: &str, media: &[String], now: i64) -> rusqlite::Result<i64> {
@@ -451,5 +461,20 @@ mod tests {
         assert!(s.get_ai_job(job).unwrap().unwrap().error.unwrap().contains("Interrupted"));
         assert_eq!(s.get_ai_job(done).unwrap().unwrap().state, "done");
         assert_eq!(s.get_template(t).unwrap().unwrap().status, "failed");
+    }
+
+    #[test]
+    fn daily_usage_splits_at_the_owners_midnight_and_groups_by_provider() {
+        let s = Store::open_in_memory().unwrap();
+        let u = |tokens: u64, cost: Option<f64>| Usage { input_tokens: tokens, cost_usd: cost, ..Usage::default() };
+        let day = 86_400;
+        // 23:30 and 00:30 UTC are the same local day at UTC-3 only for the first.
+        s.record_usage(&entry("r", "m", &u(10, Some(0.5)), None, day * 10 + 23 * 3600 + 1800)).unwrap();
+        s.record_usage(&entry("r", "m", &u(20, None), None, day * 11 + 1800)).unwrap();
+        let utc = s.usage_daily(0, 0).unwrap();
+        assert_eq!(utc.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(10, 10), (11, 20)]);
+        let local = s.usage_daily(0, -3 * 3600).unwrap();
+        assert_eq!(local.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(10, 30)], "both calls are the same day at UTC-3");
+        assert_eq!(local[0].3, Some(0.5), "a missing cost does not zero the known one");
     }
 }
