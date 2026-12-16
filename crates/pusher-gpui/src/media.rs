@@ -29,6 +29,22 @@ fn media_type(path: &Path) -> Option<(Kind, String)> {
     Some((kind, extension))
 }
 
+/// Match all query words against the basename or the medium's type.
+/// Type aliases never include parent directory names.
+pub fn matches_query(path: &Path, query: &str) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let aliases = match media_type(path) {
+        Some((Kind::Image, _)) => "image images imagen imágenes foto fotos photo photos",
+        Some((Kind::Video, _)) => "video videos vídeo vídeos",
+        Some((Kind::Audio, _)) => "audio audios music música sonido",
+        None => "",
+    };
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        name.contains(&word) || aliases.split_whitespace().any(|alias| alias == word)
+    })
+}
+
 /// Return supported regular files, sorted by path. A new library is empty.
 pub fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
@@ -211,6 +227,17 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn search_combines_filename_and_media_kind() {
+        let path = Path::new("Costa Sur.JPG");
+        assert!(matches_query(path, " foto   SUR "));
+        assert!(matches_query(path, "jpg costa"));
+        assert!(matches_query(path, ""));
+        assert!(!matches_query(path, "video costa"));
+        assert!(matches_query(Path::new("Beat.FLAC"), "audio beat"));
+        assert!(matches_query(Path::new("Final.MOV"), "video final"));
     }
 
     #[test]
