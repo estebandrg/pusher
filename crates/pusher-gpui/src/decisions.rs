@@ -175,7 +175,7 @@ fn push_line(field: &mut String, text: &str, max: usize) {
 
 // ----------------------------------------------------------- small views --
 
-fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
     let (bg, border) = if primary {
         (hex_a(tokens::ACCENT, 0x2e), hex_a(tokens::ACCENT, 0x80))
     } else {
@@ -206,7 +206,7 @@ fn rgb_border() -> gpui::Rgba {
     rgb(tokens::PANEL_BORDER)
 }
 
-fn type_chip(kind: &str) -> Div {
+pub(crate) fn type_chip(kind: &str) -> Div {
     let hue = kind_hue(kind);
     div()
         .flex_none()

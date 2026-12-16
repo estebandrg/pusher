@@ -1,0 +1,343 @@
+//! View models and small rules for the Flow and Models pages. Pure: no GPUI,
+//! no I/O, so every rule here has a unit test.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateView {
+    pub id: i64,
+    pub name: String,
+    pub notes: String,
+    pub media: Vec<String>,
+    pub status: String,
+    pub analysis: Option<Value>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantView {
+    pub id: i64,
+    pub template_id: i64,
+    pub title: String,
+    pub hook: String,
+    pub beats: Vec<String>,
+    pub caption: String,
+    pub media: Vec<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageView {
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub calls: i64,
+    pub failures: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cache: i64,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderView {
+    pub name: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignmentView {
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+}
+
+fn text(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
+}
+
+fn strings(v: &Value, k: &str) -> Vec<String> {
+    v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+pub fn parse_templates(reply: &Value) -> Vec<TemplateView> {
+    reply["templates"].as_array().into_iter().flatten().filter_map(|t| {
+        Some(TemplateView {
+            id: t.get("id")?.as_i64()?,
+            name: text(t, "name"),
+            notes: text(t, "notes"),
+            media: strings(t, "media"),
+            status: text(t, "status"),
+            analysis: t.get("analysis").filter(|a| !a.is_null()).cloned(),
+            error: t.get("error").and_then(Value::as_str).map(str::to_owned),
+        })
+    }).collect()
+}
+
+pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
+    reply["variants"].as_array().into_iter().flatten().filter_map(|v| {
+        let brief = v.get("brief").cloned().unwrap_or(Value::Null);
+        Some(VariantView {
+            id: v.get("id")?.as_i64()?,
+            template_id: v.get("template_id")?.as_i64()?,
+            title: text(v, "title"),
+            hook: text(&brief, "hook"),
+            beats: strings(&brief, "beats"),
+            caption: text(&brief, "caption"),
+            media: strings(&brief, "media"),
+            status: text(v, "status"),
+        })
+    }).collect()
+}
+
+pub fn parse_usage(reply: &Value) -> Vec<UsageView> {
+    reply["rows"].as_array().into_iter().flatten().map(|r| {
+        let n = |k: &str| r.get(k).and_then(Value::as_i64).unwrap_or(0);
+        UsageView {
+            role: text(r, "role"),
+            provider: text(r, "provider"),
+            model: text(r, "model"),
+            calls: n("calls"),
+            failures: n("failures"),
+            input: n("input_tokens"),
+            output: n("output_tokens"),
+            cache: n("cache_read_tokens") + n("cache_write_tokens"),
+            cost_usd: r.get("cost_usd").and_then(Value::as_f64),
+            duration_ms: n("duration_ms"),
+        }
+    }).collect()
+}
+
+pub fn parse_providers(reply: &Value) -> Vec<ProviderView> {
+    reply["providers"].as_array().into_iter().flatten().map(|p| ProviderView {
+        name: text(p, "provider"),
+        installed: p.get("installed").and_then(Value::as_bool).unwrap_or(false),
+    }).collect()
+}
+
+pub fn parse_assignments(reply: &Value) -> Vec<AssignmentView> {
+    reply["assignments"].as_array().into_iter().flatten().map(|a| AssignmentView {
+        role: text(a, "role"),
+        provider: text(a, "provider"),
+        model: text(a, "model"),
+    }).collect()
+}
+
+/// `(role id, label)` in the order the daemon lists them.
+pub fn parse_roles(reply: &Value) -> Vec<(String, String)> {
+    reply["roles"].as_array().into_iter().flatten().map(|r| (text(r, "role"), text(r, "label"))).collect()
+}
+
+// ------------------------------------------------------------- workflow --
+
+pub const STAGES: [&str; 5] = ["Draft", "Analysed", "Variants", "Scheduled", "Published"];
+
+/// Stages that exist today. The rest are shown dimmed as "next".
+pub const LIVE_STAGES: usize = 3;
+
+/// How far a template has got: 0 draft, 1 analysed, 2 has variants.
+pub fn stage(template: &TemplateView, variants: &[VariantView]) -> usize {
+    if variants.iter().any(|v| v.template_id == template.id && v.status != "discarded") {
+        2
+    } else if template.analysis.is_some() && template.status != "analyzing" {
+        1
+    } else {
+        0
+    }
+}
+
+/// Why the Analyse button cannot be used, or `None` when it can.
+pub fn analyse_blocker(online: bool, assigned: bool, status: &str) -> Option<&'static str> {
+    if !online {
+        return Some("pusherd is not running. Use Start pusherd.");
+    }
+    if !assigned {
+        return Some("Assign a model to Template analyst in Models.");
+    }
+    if status == "analyzing" {
+        return Some("Analysing…");
+    }
+    None
+}
+
+pub fn variants_blocker(online: bool, assigned: bool, analysed: bool) -> Option<&'static str> {
+    if !online {
+        return Some("pusherd is not running. Use Start pusherd.");
+    }
+    if !analysed {
+        return Some("Analyse the template first.");
+    }
+    if !assigned {
+        return Some("Assign a model to Variant writer in Models.");
+    }
+    None
+}
+
+pub fn template_chip(status: &str) -> (&'static str, u32) {
+    use crate::tokens::{ACCENT_STRONG, MINT, PEACH, SKY_BLUE};
+    match status {
+        "analyzing" => ("analysing", PEACH),
+        "analyzed" => ("analysed", MINT),
+        "failed" => ("failed", ACCENT_STRONG),
+        _ => ("draft", SKY_BLUE),
+    }
+}
+
+// ------------------------------------------------------------ formatting --
+
+pub fn fmt_tokens(n: i64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
+/// A missing cost is "not reported", never zero: a free model reports 0.
+pub fn fmt_cost(cost: Option<f64>) -> String {
+    match cost {
+        None => "not reported".into(),
+        Some(c) if c == 0.0 => "$0.00".into(),
+        Some(c) if c < 0.01 => "<$0.01".into(),
+        Some(c) => format!("${c:.2}"),
+    }
+}
+
+pub fn fmt_duration(ms: i64) -> String {
+    match ms {
+        ms if ms < 1000 => format!("{ms} ms"),
+        ms if ms < 60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        ms => format!("{}m {:02}s", ms / 60_000, (ms % 60_000) / 1000),
+    }
+}
+
+/// Suggestions that contain what the owner typed, best matches first.
+pub fn filter_suggestions<'a>(all: &'a [String], query: &str, limit: usize) -> Vec<&'a str> {
+    let q = query.trim().to_lowercase();
+    let mut hits: Vec<&str> = all.iter().map(String::as_str).filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).collect();
+    hits.sort_by_key(|m| (!m.to_lowercase().starts_with(&q), m.len()));
+    hits.truncate(limit);
+    hits
+}
+
+/// A file name for display; the full path is not shown.
+pub fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Section title and text of an analysis, in reading order. Empty fields are skipped.
+pub fn analysis_sections(a: &Value) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (key, title) in [("summary", "Summary"), ("style", "Style"), ("pacing", "Pacing"), ("audio", "Audio")] {
+        let t = text(a, key);
+        if !t.trim().is_empty() {
+            out.push((title, t));
+        }
+    }
+    let beats: Vec<String> = a["structure"].as_array().into_iter().flatten().map(|b| {
+        let secs = b.get("seconds").and_then(Value::as_f64).map(|s| format!(" (~{s:.0}s)")).unwrap_or_default();
+        format!("{}{secs}: {}", text(b, "beat"), text(b, "description"))
+    }).collect();
+    if !beats.is_empty() {
+        out.push(("Structure", beats.join("\n")));
+    }
+    for (key, title) in [("rules", "Rules"), ("assumptions", "Assumptions the model made")] {
+        let items = strings(a, key);
+        if !items.is_empty() {
+            out.push((title, items.iter().map(|i| format!("• {i}")).collect::<Vec<_>>().join("\n")));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn template(id: i64, status: &str, analysed: bool) -> TemplateView {
+        TemplateView { id, name: "T".into(), notes: String::new(), media: vec![], status: status.into(), analysis: analysed.then(|| json!({})), error: None }
+    }
+
+    fn variant(template_id: i64, status: &str) -> VariantView {
+        VariantView { id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+    }
+
+    #[test]
+    fn replies_parse_and_skip_rows_without_an_id() {
+        let t = parse_templates(&json!({"templates": [
+            {"id": 2, "name": "Night", "notes": "n", "media": ["/m/a b.mp4"], "status": "analyzed", "analysis": {"summary": "s"}, "error": null},
+            {"name": "no id"}]}));
+        assert_eq!((t.len(), t[0].id, t[0].media[0].as_str(), t[0].analysis.is_some(), t[0].error.clone()), (1, 2, "/m/a b.mp4", true, None));
+        let v = parse_variants(&json!({"variants": [{"id": 5, "template_id": 2, "title": "One", "status": "draft",
+            "brief": {"hook": "h", "beats": ["a", "b"], "caption": "c", "media": ["/m/a b.mp4"]}}]}));
+        assert_eq!((v[0].hook.as_str(), v[0].beats.len(), v[0].media.len(), v[0].caption.as_str()), ("h", 2, 1, "c"));
+        assert!(parse_variants(&json!({})).is_empty() && parse_templates(&json!({"templates": 3})).is_empty());
+        let u = parse_usage(&json!({"rows": [{"role": "r", "provider": "claude", "model": "haiku", "calls": 2, "failures": 1,
+            "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 3, "cache_write_tokens": 4, "cost_usd": null, "duration_ms": 900}]}));
+        assert_eq!((u[0].cache, u[0].cost_usd, u[0].failures), (7, None, 1));
+        let p = parse_providers(&json!({"providers": [{"provider": "claude", "installed": true}, {"provider": "opencode"}]}));
+        assert_eq!((p[0].installed, p[1].installed), (true, false));
+        assert_eq!(parse_assignments(&json!({"assignments": [{"role": "planner", "provider": "claude", "model": "haiku"}]}))[0].model, "haiku");
+        assert_eq!(parse_roles(&json!({"roles": [{"role": "planner", "label": "Planner"}]})), [("planner".into(), "Planner".into())]);
+    }
+
+    #[test]
+    fn a_template_moves_through_the_stages_and_discarded_variants_do_not_count() {
+        let draft = template(1, "draft", false);
+        assert_eq!(stage(&draft, &[]), 0);
+        assert_eq!(stage(&template(1, "analyzing", true), &[]), 0, "an analysis being redone is not final");
+        let analysed = template(1, "analyzed", true);
+        assert_eq!(stage(&analysed, &[]), 1);
+        assert_eq!(stage(&analysed, &[variant(2, "draft")]), 1, "another template's variants are not ours");
+        assert_eq!(stage(&analysed, &[variant(1, "discarded")]), 1);
+        assert_eq!(stage(&analysed, &[variant(1, "discarded"), variant(1, "approved")]), 2);
+        assert_eq!(STAGES.len(), 5);
+        assert!(LIVE_STAGES < STAGES.len(), "scheduled and published are still to come");
+    }
+
+    #[test]
+    fn disabled_buttons_always_say_why_and_in_the_order_the_owner_can_fix_them() {
+        assert!(analyse_blocker(false, false, "draft").unwrap().contains("Start pusherd"));
+        assert!(analyse_blocker(true, false, "draft").unwrap().contains("Template analyst"));
+        assert_eq!(analyse_blocker(true, true, "analyzing"), Some("Analysing…"));
+        assert_eq!(analyse_blocker(true, true, "failed"), None, "a failed analysis can be retried");
+        assert!(variants_blocker(true, true, false).unwrap().contains("Analyse the template first"));
+        assert!(variants_blocker(true, false, true).unwrap().contains("Variant writer"));
+        assert_eq!(variants_blocker(true, true, true), None);
+    }
+
+    #[test]
+    fn numbers_are_shown_honestly() {
+        assert_eq!([fmt_tokens(950), fmt_tokens(1500), fmt_tokens(34_345), fmt_tokens(2_500_000)], ["950", "1.5k", "34k", "2.5M"]);
+        assert_eq!(fmt_cost(None), "not reported");
+        assert_eq!(fmt_cost(Some(0.0)), "$0.00");
+        assert_eq!(fmt_cost(Some(0.0042)), "<$0.01");
+        assert_eq!(fmt_cost(Some(1.234)), "$1.23");
+        assert_eq!([fmt_duration(450), fmt_duration(20_400), fmt_duration(125_000)], ["450 ms", "20.4 s", "2m 05s"]);
+    }
+
+    #[test]
+    fn suggestions_filter_case_insensitively_prefix_first_and_are_capped() {
+        let all: Vec<String> = ["opencode/deepseek-v4.1-flash-free", "moonshotai/kimi-k3", "opencode/big-pickle", "opencode/flint-v1.1-free"].map(String::from).into();
+        assert_eq!(filter_suggestions(&all, "KIMI", 8), ["moonshotai/kimi-k3"]);
+        assert_eq!(filter_suggestions(&all, "opencode/", 2).len(), 2);
+        assert_eq!(filter_suggestions(&all, "opencode/", 8)[0], "opencode/big-pickle", "shorter prefix matches first");
+        assert_eq!(filter_suggestions(&all, "", 8).len(), 4);
+        assert!(filter_suggestions(&all, "zzz", 8).is_empty());
+    }
+
+    #[test]
+    fn an_analysis_reads_in_order_and_skips_empty_fields() {
+        let a = json!({"summary": "Fast", "style": "", "pacing": "quick", "structure": [{"beat": "hook", "seconds": 2.4, "description": "claim"}],
+                       "rules": ["no text"], "assumptions": ["guessed"]});
+        let s = analysis_sections(&a);
+        assert_eq!(s.iter().map(|x| x.0).collect::<Vec<_>>(), ["Summary", "Pacing", "Structure", "Rules", "Assumptions the model made"]);
+        assert_eq!(s[2].1, "hook (~2s): claim");
+        assert_eq!(s[4].1, "• guessed");
+        assert!(analysis_sections(&json!({})).is_empty());
+        assert_eq!(base_name("/m/neon street.png"), "neon street.png");
+    }
+}

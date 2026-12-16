@@ -31,6 +31,10 @@ impl MediaDrawer {
         }
     }
 
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
     pub fn library(&self) -> PathBuf {
         self.library.clone()
     }
@@ -47,6 +51,17 @@ impl MediaDrawer {
 
     pub fn references(&self) -> String {
         self.selected.iter().map(|path| label(path)).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// The icon and hue that tell a file's kind apart.
+pub fn kind_of(path: &Path) -> (&'static str, u32) {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" => ("image", tokens::LILAC),
+        "mp3" | "wav" | "ogg" | "aac" | "m4a" | "opus" | "flac" => ("music", tokens::SKY_BLUE),
+        "mp4" | "mov" | "webm" | "m4v" => ("video", tokens::ACCENT),
+        _ => ("file", tokens::PEACH),
     }
 }
 

@@ -6,7 +6,9 @@ mod channel_schedule;
 mod daemon_launch;
 mod decisions;
 mod engram;
+mod flow_model;
 mod outbox;
+mod studio;
 mod chat_search;
 mod client;
 mod data;
@@ -53,11 +55,13 @@ pub enum Page {
     Accounts,
     Workspace,
     Decisions,
+    Studio,
+    Models,
 }
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 5] = [Page::Calendar, Page::Posts, Page::Accounts, Page::Workspace, Page::Decisions];
+const RAIL: [Page; 7] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -68,6 +72,8 @@ impl Page {
             Page::Accounts => "Accounts",
             Page::Workspace => "Workspace",
             Page::Decisions => "Decisions",
+            Page::Studio => "Flow",
+            Page::Models => "Models",
         }
     }
 
@@ -79,6 +85,8 @@ impl Page {
             Page::Accounts => "users",
             Page::Workspace => "layers",
             Page::Decisions => "decisions",
+            Page::Studio => "flow",
+            Page::Models => "cpu",
         }
     }
 
@@ -172,6 +180,7 @@ pub struct PusherApp {
     appearance_save_failed: bool,
     channel_schedule: channel_schedule::ChannelSchedule,
     decisions: decisions::Decisions,
+    studio: studio::Studio,
     daemon_starting: bool,
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
@@ -208,6 +217,7 @@ impl PusherApp {
         let appearance_path = client.data_dir().join("appearance.conf");
         let channel_schedule = channel_schedule::ChannelSchedule::load(client.data_dir().join("channel-schedule.json"), cx);
         let decisions = decisions::Decisions::new(cx, &client.data_dir());
+        let studio = studio::Studio::new(cx);
         let mut app = Self {
             page: Page::Chat,
             page_since: now,
@@ -230,6 +240,7 @@ impl PusherApp {
             appearance_save_failed: false,
             channel_schedule,
             decisions,
+            studio,
             daemon_starting: false,
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
@@ -290,6 +301,20 @@ impl PusherApp {
         .detach();
 
         Self::start_decisions_tick(cx);
+        // For checking a page without clicking: PUSHER_START_PAGE=flow|models|decisions|calendar|posts|accounts|workspace.
+        let start = match std::env::var("PUSHER_START_PAGE").ok().as_deref() {
+            Some("flow") => Some(Page::Studio),
+            Some("models") => Some(Page::Models),
+            Some("decisions") => Some(Page::Decisions),
+            Some("calendar") => Some(Page::Calendar),
+            Some("posts") => Some(Page::Posts),
+            Some("accounts") => Some(Page::Accounts),
+            Some("workspace") => Some(Page::Workspace),
+            _ => None,
+        };
+        if let Some(page) = start {
+            app.go(page, cx);
+        }
         app.notices.shrink_to_fit();
         app
     }
@@ -441,6 +466,7 @@ impl PusherApp {
             self.nav.retarget(i as f32, now);
         }
         self.decisions_page_opened(page, cx);
+        self.studio_page_opened(page, cx);
         cx.notify();
     }
 
@@ -1338,7 +1364,7 @@ impl PusherApp {
     }
 
     /// Launch pusherd detached; the existing 4 s ping notices when it answers.
-    fn start_daemon(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_daemon(&mut self, cx: &mut Context<Self>) {
         if self.daemon_starting || self.daemon_online {
             return;
         }
@@ -1563,6 +1589,8 @@ impl Render for PusherApp {
             Page::Accounts => self.accounts_view(&frame, cx),
             Page::Workspace => self.workspace_view(&frame, cx),
             Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
+            Page::Studio => self.studio_view(&frame, layout.composer < 700.0, cx),
+            Page::Models => self.models_view(&frame, layout.composer < 700.0, cx),
         };
 
         if self.motion_active(now) {

@@ -36,9 +36,14 @@ impl DaemonClient {
     }
 
     pub fn request(&self, line: &str) -> Result<String, String> {
+        self.request_timeout(line, IO_TIMEOUT)
+    }
+
+    /// A model CLI listing can take seconds; the default timeout is for pings.
+    pub fn request_timeout(&self, line: &str, timeout: Duration) -> Result<String, String> {
         let mut stream =
             UnixStream::connect(&self.socket_path).map_err(|e| format!("connect: {e}"))?;
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         stream
             .write_all(format!("{line}\n").as_bytes())
@@ -57,6 +62,13 @@ impl DaemonClient {
         }
     }
 
+    /// A daemon command that takes one JSON object: `ok <json>` becomes the
+    /// value, `error: <reason>` becomes the error, anything else is unreadable.
+    pub fn call(&self, name: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+        let reply = self.request_timeout(&format!("{name} {body}"), timeout)?;
+        parse_reply(&reply)
+    }
+
     pub fn ping(&self) -> bool {
         matches!(self.request("ping"), Ok(reply) if reply == "pong")
     }
@@ -67,5 +79,29 @@ impl DaemonClient {
 
     pub fn status(&self, id: i64) -> Result<String, String> {
         self.request(&format!("status {id}"))
+    }
+}
+
+/// `ok <json>` -> the JSON; `error: <reason>` -> the reason.
+pub fn parse_reply(reply: &str) -> Result<serde_json::Value, String> {
+    if let Some(body) = reply.strip_prefix("ok ") {
+        return serde_json::from_str(body).map_err(|e| format!("unreadable reply: {e}"));
+    }
+    match reply.strip_prefix("error: ") {
+        Some(reason) => Err(reason.to_owned()),
+        None => Err(format!("unexpected reply: {}", reply.chars().take(120).collect::<String>())),
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn replies_become_values_or_readable_errors() {
+        assert_eq!(parse_reply("ok {\"job\":7}").unwrap()["job"], 7);
+        assert_eq!(parse_reply("error: No model is assigned.").unwrap_err(), "No model is assigned.");
+        assert!(parse_reply("ok {broken").unwrap_err().contains("unreadable"));
+        assert!(parse_reply("pong").unwrap_err().contains("unexpected reply"));
     }
 }
