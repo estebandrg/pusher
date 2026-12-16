@@ -1,0 +1,412 @@
+//! Tables for the content flow: model assignments and usage, templates,
+//! variants and AI jobs. Added next to the existing `jobs` and `slots` tables;
+//! nothing existing is changed.
+
+use super::Store;
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS model_assignments (
+    role     TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    model    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_usage (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          INTEGER NOT NULL,
+    role        TEXT NOT NULL,
+    provider    TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    ref_kind    TEXT,
+    ref_id      INTEGER,
+    input       INTEGER NOT NULL DEFAULT 0,
+    output      INTEGER NOT NULL DEFAULT 0,
+    cache_read  INTEGER NOT NULL DEFAULT 0,
+    cache_write INTEGER NOT NULL DEFAULT 0,
+    cost_usd    REAL,
+    duration_ms INTEGER,
+    ok          INTEGER NOT NULL,
+    error       TEXT
+);
+CREATE INDEX IF NOT EXISTS model_usage_at ON model_usage(at);
+CREATE TABLE IF NOT EXISTS templates (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    notes      TEXT NOT NULL DEFAULT '',
+    media      TEXT NOT NULL DEFAULT '[]',
+    status     TEXT NOT NULL,
+    analysis   TEXT,
+    error      TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS variants (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_id INTEGER NOT NULL REFERENCES templates(id),
+    title       TEXT NOT NULL,
+    brief       TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    slot_id     INTEGER REFERENCES slots(id),
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS variants_template ON variants(template_id, id);
+CREATE TABLE IF NOT EXISTS ai_jobs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,
+    ref_id     INTEGER,
+    state      TEXT NOT NULL,
+    error      TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
+pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
+pub const VARIANT_STATUSES: [&str; 7] = ["draft", "approved", "discarded", "rendering", "ready", "scheduled", "published"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template {
+    pub id: i64,
+    pub name: String,
+    pub notes: String,
+    pub media: Vec<String>,
+    pub status: String,
+    pub analysis: Option<Value>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variant {
+    pub id: i64,
+    pub template_id: i64,
+    pub title: String,
+    pub brief: Value,
+    pub status: String,
+    pub slot_id: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiJob {
+    pub id: i64,
+    pub kind: String,
+    pub ref_id: Option<i64>,
+    pub state: String,
+    pub error: Option<String>,
+}
+
+/// One row of the usage report: a model on a role over a period.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRow {
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub calls: i64,
+    pub failures: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    /// `None` when no call in the period reported a cost.
+    pub cost_usd: Option<f64>,
+    pub duration_ms: i64,
+}
+
+pub struct UsageEntry<'a> {
+    pub at: i64,
+    pub role: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub ref_kind: Option<&'a str>,
+    pub ref_id: Option<i64>,
+    pub usage: &'a pusher_core::models::Usage,
+    pub error: Option<&'a str>,
+}
+
+impl Store {
+    // ---------------------------------------------------------- assignments --
+
+    pub fn set_assignment(&self, a: &pusher_core::models::Assignment) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO model_assignments (role, provider, model) VALUES (?1, ?2, ?3)
+             ON CONFLICT(role) DO UPDATE SET provider = excluded.provider, model = excluded.model",
+            params![a.role.as_str(), a.provider.as_str(), a.model],
+        )?;
+        Ok(())
+    }
+
+    pub fn assignments(&self) -> rusqlite::Result<Vec<pusher_core::models::Assignment>> {
+        use pusher_core::models::{Assignment, Provider, Role};
+        let mut stmt = self.conn.prepare("SELECT role, provider, model FROM model_assignments ORDER BY role")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (role, provider, model) = row?;
+            // A row this version cannot read is left alone, not guessed at.
+            if let (Some(role), Some(provider)) = (Role::parse(&role), Provider::parse(&provider)) {
+                out.push(Assignment { role, provider, model });
+            }
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------- usage --
+
+    pub fn record_usage(&self, e: &UsageEntry<'_>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO model_usage (at, role, provider, model, ref_kind, ref_id, input, output, cache_read, cache_write, cost_usd, duration_ms, ok, error)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                e.at, e.role, e.provider, e.model, e.ref_kind, e.ref_id,
+                e.usage.input_tokens as i64, e.usage.output_tokens as i64,
+                e.usage.cache_read_tokens as i64, e.usage.cache_write_tokens as i64,
+                e.usage.cost_usd, e.usage.duration_ms.map(|d| d as i64),
+                e.error.is_none() as i64, e.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Totals per role, provider and model for calls at or after `since`.
+    pub fn usage_summary(&self, since: i64) -> rusqlite::Result<Vec<UsageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT role, provider, model, COUNT(*), SUM(1 - ok), SUM(input), SUM(output), SUM(cache_read), SUM(cache_write),
+                    SUM(cost_usd), COALESCE(SUM(duration_ms), 0)
+             FROM model_usage WHERE at >= ?1 GROUP BY role, provider, model ORDER BY SUM(COALESCE(cost_usd, 0)) DESC, COUNT(*) DESC",
+        )?;
+        stmt.query_map([since], |r| {
+            Ok(UsageRow {
+                role: r.get(0)?, provider: r.get(1)?, model: r.get(2)?, calls: r.get(3)?, failures: r.get(4)?,
+                input: r.get(5)?, output: r.get(6)?, cache_read: r.get(7)?, cache_write: r.get(8)?,
+                cost_usd: r.get(9)?, duration_ms: r.get(10)?,
+            })
+        })?
+        .collect()
+    }
+
+    // ------------------------------------------------------------ templates --
+
+    pub fn create_template(&self, name: &str, notes: &str, media: &[String], now: i64) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO templates (name, notes, media, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'draft', ?4, ?4)",
+            params![name, notes, serde_json::to_string(media).unwrap_or_else(|_| "[]".into()), now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn template_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Template> {
+        let media: String = r.get(3)?;
+        let analysis: Option<String> = r.get(5)?;
+        Ok(Template {
+            id: r.get(0)?, name: r.get(1)?, notes: r.get(2)?,
+            media: serde_json::from_str(&media).unwrap_or_default(),
+            status: r.get(4)?,
+            analysis: analysis.and_then(|a| serde_json::from_str(&a).ok()),
+            error: r.get(6)?, created_at: r.get(7)?,
+        })
+    }
+
+    const TEMPLATE_COLUMNS: &'static str = "id, name, notes, media, status, analysis, error, created_at";
+
+    pub fn get_template(&self, id: i64) -> rusqlite::Result<Option<Template>> {
+        let sql = format!("SELECT {} FROM templates WHERE id = ?1", Self::TEMPLATE_COLUMNS);
+        self.conn.query_row(&sql, [id], Self::template_from).optional()
+    }
+
+    pub fn list_templates(&self) -> rusqlite::Result<Vec<Template>> {
+        let sql = format!("SELECT {} FROM templates ORDER BY id DESC", Self::TEMPLATE_COLUMNS);
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_map([], Self::template_from)?.collect()
+    }
+
+    pub fn set_template_state(&self, id: i64, status: &str, analysis: Option<&Value>, error: Option<&str>, now: i64) -> Result<(), String> {
+        if !TEMPLATE_STATUSES.contains(&status) {
+            return Err(format!("unknown template status {status:?}"));
+        }
+        // Keep an earlier analysis when a later attempt fails.
+        let n = self
+            .conn
+            .execute(
+                "UPDATE templates SET status = ?2, analysis = COALESCE(?3, analysis), error = ?4, updated_at = ?5 WHERE id = ?1",
+                params![id, status, analysis.map(Value::to_string), error, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 1 { Ok(()) } else { Err("There is no such template.".into()) }
+    }
+
+    // ------------------------------------------------------------- variants --
+
+    /// Add several variants in one transaction, so a template never ends up
+    /// with half of a generated batch.
+    pub fn add_variants(&mut self, template_id: i64, items: &[(String, Value)], now: i64) -> rusqlite::Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::new();
+        for (title, brief) in items {
+            tx.execute(
+                "INSERT INTO variants (template_id, title, brief, status, created_at) VALUES (?1, ?2, ?3, 'draft', ?4)",
+                params![template_id, title, brief.to_string(), now],
+            )?;
+            ids.push(tx.last_insert_rowid());
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn variant_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Variant> {
+        let brief: String = r.get(3)?;
+        Ok(Variant {
+            id: r.get(0)?, template_id: r.get(1)?, title: r.get(2)?,
+            brief: serde_json::from_str(&brief).unwrap_or(Value::Null),
+            status: r.get(4)?, slot_id: r.get(5)?, created_at: r.get(6)?,
+        })
+    }
+
+    pub fn list_variants(&self, template_id: Option<i64>) -> rusqlite::Result<Vec<Variant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants
+             WHERE (?1 IS NULL OR template_id = ?1) ORDER BY id",
+        )?;
+        stmt.query_map([template_id], Self::variant_from)?.collect()
+    }
+
+    pub fn set_variant_status(&self, id: i64, status: &str) -> Result<(), String> {
+        if !VARIANT_STATUSES.contains(&status) {
+            return Err(format!("unknown variant status {status:?}"));
+        }
+        let n = self.conn.execute("UPDATE variants SET status = ?2 WHERE id = ?1", params![id, status]).map_err(|e| e.to_string())?;
+        if n == 1 { Ok(()) } else { Err("There is no such variant.".into()) }
+    }
+
+    // ------------------------------------------------------------- ai jobs --
+
+    pub fn create_ai_job(&self, kind: &str, ref_id: Option<i64>, now: i64) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO ai_jobs (kind, ref_id, state, created_at, updated_at) VALUES (?1, ?2, 'queued', ?3, ?3)",
+            params![kind, ref_id, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_ai_job(&self, id: i64, state: &str, error: Option<&str>, now: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE ai_jobs SET state = ?2, error = ?3, updated_at = ?4 WHERE id = ?1", params![id, state, error, now])?;
+        Ok(())
+    }
+
+    pub fn get_ai_job(&self, id: i64) -> rusqlite::Result<Option<AiJob>> {
+        self.conn
+            .query_row("SELECT id, kind, ref_id, state, error FROM ai_jobs WHERE id = ?1", [id], |r| {
+                Ok(AiJob { id: r.get(0)?, kind: r.get(1)?, ref_id: r.get(2)?, state: r.get(3)?, error: r.get(4)? })
+            })
+            .optional()
+    }
+
+    /// A job still marked running or queued when the daemon starts was cut
+    /// off; it fails with that reason and its template can be retried.
+    pub fn recover_ai(&self, now: i64) -> rusqlite::Result<usize> {
+        self.conn.execute("UPDATE templates SET status = 'failed', error = 'Interrupted: pusherd stopped during the analysis.', updated_at = ?1 WHERE status = 'analyzing'", [now])?;
+        self.conn.execute(
+            "UPDATE ai_jobs SET state = 'failed', error = 'Interrupted: pusherd stopped before it finished.', updated_at = ?1 WHERE state IN ('queued', 'running')",
+            [now],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pusher_core::models::{Assignment, Provider, Role, Usage};
+    use serde_json::json;
+
+    fn entry<'a>(role: &'a str, model: &'a str, usage: &'a Usage, error: Option<&'a str>, at: i64) -> UsageEntry<'a> {
+        UsageEntry { at, role, provider: "claude", model, ref_kind: Some("template"), ref_id: Some(1), usage, error }
+    }
+
+    #[test]
+    fn assignments_are_one_per_role_and_replaceable() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.assignments().unwrap().is_empty());
+        let a = |p, m: &str| Assignment { role: Role::TemplateAnalyst, provider: p, model: m.into() };
+        s.set_assignment(&a(Provider::Claude, "haiku")).unwrap();
+        s.set_assignment(&Assignment { role: Role::Planner, provider: Provider::Opencode, model: "opencode/x".into() }).unwrap();
+        s.set_assignment(&a(Provider::Opencode, "opencode/y")).unwrap();
+        let got = s.assignments().unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&a(Provider::Opencode, "opencode/y")));
+        // A row from a newer version this one cannot read is skipped, not fatal.
+        s.conn.execute("INSERT INTO model_assignments VALUES ('future_role','claude','m')", []).unwrap();
+        assert_eq!(s.assignments().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn usage_is_summed_per_model_with_failures_and_unknown_cost_kept_honest() {
+        let s = Store::open_in_memory().unwrap();
+        let u = |i, o, c: Option<f64>| Usage { input_tokens: i, output_tokens: o, cache_read_tokens: 5, cache_write_tokens: 7, cost_usd: c, duration_ms: Some(1000) };
+        s.record_usage(&entry("template_analyst", "haiku", &u(100, 10, Some(0.01)), None, 1000)).unwrap();
+        s.record_usage(&entry("template_analyst", "haiku", &u(200, 20, Some(0.02)), None, 2000)).unwrap();
+        s.record_usage(&entry("template_analyst", "haiku", &u(0, 0, None), Some("timeout"), 3000)).unwrap();
+        s.record_usage(&entry("variant_writer", "opus", &u(1, 1, None), None, 4000)).unwrap();
+        let all = s.usage_summary(0).unwrap();
+        assert_eq!(all.len(), 2);
+        let haiku = all.iter().find(|r| r.model == "haiku").unwrap();
+        assert_eq!((haiku.calls, haiku.failures, haiku.input, haiku.output, haiku.duration_ms), (3, 1, 300, 30, 3000));
+        assert!((haiku.cost_usd.unwrap() - 0.03).abs() < 1e-9);
+        assert_eq!(all.iter().find(|r| r.model == "opus").unwrap().cost_usd, None, "no reported cost is not zero");
+        assert_eq!(s.usage_summary(2500).unwrap().iter().map(|r| r.calls).sum::<i64>(), 2, "period filter");
+        assert!(s.usage_summary(9999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn templates_keep_their_last_analysis_when_a_later_attempt_fails() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_template("Night montage", "fast cuts", &["/m/a.mp4".into(), "/m/b b.png".into()], 10).unwrap();
+        let t = s.get_template(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.media.len(), t.analysis.is_none()), ("draft", 2, true));
+        assert_eq!(t.media[1], "/m/b b.png");
+        let analysis = json!({"summary": "fast", "rules": ["no text"]});
+        s.set_template_state(id, "analyzed", Some(&analysis), None, 20).unwrap();
+        s.set_template_state(id, "failed", None, Some("timeout"), 30).unwrap();
+        let t = s.get_template(id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.error.as_deref(), t.analysis), ("failed", Some("timeout"), Some(analysis)));
+        assert!(s.set_template_state(id, "bogus", None, None, 1).is_err());
+        assert!(s.set_template_state(99, "draft", None, None, 1).is_err());
+        assert_eq!(s.list_templates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_batch_of_variants_is_all_or_nothing_and_listed_per_template() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.create_template("A", "", &[], 1).unwrap();
+        let b = s.create_template("B", "", &[], 1).unwrap();
+        let ids = s.add_variants(a, &[("v1".into(), json!({"hook": "x"})), ("v2".into(), json!({}))], 5).unwrap();
+        s.add_variants(b, &[("w1".into(), json!({}))], 5).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(s.list_variants(Some(a)).unwrap().len(), 2);
+        assert_eq!(s.list_variants(None).unwrap().len(), 3);
+        assert_eq!(s.list_variants(Some(a)).unwrap()[0].brief, json!({"hook": "x"}));
+        // A batch that cannot be stored leaves nothing behind (unknown template).
+        let before = s.list_variants(None).unwrap().len();
+        assert!(s.add_variants(999, &[("ok".into(), json!({}))], 5).is_err());
+        assert_eq!(s.list_variants(None).unwrap().len(), before);
+        s.set_variant_status(ids[0], "approved").unwrap();
+        assert!(s.set_variant_status(ids[0], "weird").is_err());
+        assert!(s.set_variant_status(12345, "approved").is_err());
+    }
+
+    #[test]
+    fn interrupted_ai_work_fails_loudly_on_restart_and_can_be_retried() {
+        let s = Store::open_in_memory().unwrap();
+        let t = s.create_template("T", "", &[], 1).unwrap();
+        s.set_template_state(t, "analyzing", None, None, 2).unwrap();
+        let job = s.create_ai_job("analyze_template", Some(t), 2).unwrap();
+        s.set_ai_job(job, "running", None, 3).unwrap();
+        let done = s.create_ai_job("generate_variants", Some(t), 2).unwrap();
+        s.set_ai_job(done, "done", None, 3).unwrap();
+        assert_eq!(s.recover_ai(10).unwrap(), 1);
+        assert_eq!(s.get_ai_job(job).unwrap().unwrap().state, "failed");
+        assert!(s.get_ai_job(job).unwrap().unwrap().error.unwrap().contains("Interrupted"));
+        assert_eq!(s.get_ai_job(done).unwrap().unwrap().state, "done");
+        assert_eq!(s.get_template(t).unwrap().unwrap().status, "failed");
+    }
+}

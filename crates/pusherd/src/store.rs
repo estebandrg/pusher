@@ -8,6 +8,9 @@ use pusher_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
+mod ai;
+pub use ai::{AiJob, Template, UsageEntry, UsageRow, Variant};
+
 pub struct Store {
     conn: Connection,
 }
@@ -58,6 +61,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(ai::SCHEMA)?;
         Ok(Self { conn })
     }
 
