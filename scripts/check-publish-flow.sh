@@ -139,6 +139,9 @@ try:
     assert 'already' in err('slot.publish', {'id': slot, 'privacy_level': 'SELF_ONLY'}) or 'rendered video' in err('slot.publish', {'id': slot, 'privacy_level': 'SELF_ONLY'})
     print('4 published through the stand-in: exact bytes received, private post, AI label on, variant and slot marked published')
     print('ALL PASS')
+    if os.environ.get('PUSHER_KEEP') == '1':
+        print('DATA_DIR=' + str(data), flush=True)
+        time.sleep(1500)  # keep the daemon and the stand-in alive for looking at the UI
 finally:
     daemon.terminate()
     try: daemon.wait(timeout=5)

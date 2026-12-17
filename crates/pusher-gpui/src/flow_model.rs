@@ -15,7 +15,26 @@ pub struct TemplateView {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SlotInfo {
+    pub state: String,
+    pub at: i64,
+    pub account: String,
+    pub reason: Option<String>,
+    pub output_exists: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishInfo {
+    pub status: String,
+    pub error: Option<String>,
+    pub retry: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct VariantView {
+    pub slot_id: Option<i64>,
+    pub slot: Option<SlotInfo>,
+    pub publish: Option<PublishInfo>,
     pub id: i64,
     pub template_id: i64,
     pub title: String,
@@ -87,6 +106,19 @@ pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
             caption: text(&brief, "caption"),
             media: strings(&brief, "media"),
             status: text(v, "status"),
+            slot_id: v.get("slot_id").and_then(Value::as_i64),
+            slot: v.get("slot").filter(|s| !s.is_null()).map(|s| SlotInfo {
+                state: text(s, "state"),
+                at: s.get("at").and_then(Value::as_i64).unwrap_or(0),
+                account: text(s, "account"),
+                reason: s.get("reason").and_then(Value::as_str).map(str::to_owned),
+                output_exists: s.get("output_exists").and_then(Value::as_bool).unwrap_or(false),
+            }),
+            publish: v.get("publish").filter(|p| !p.is_null()).map(|p| PublishInfo {
+                status: text(p, "status"),
+                error: p.get("error").and_then(Value::as_str).map(str::to_owned),
+                retry: p.get("retry").and_then(Value::as_bool).unwrap_or(false),
+            }),
         })
     }).collect()
 }
@@ -127,6 +159,101 @@ pub fn parse_assignments(reply: &Value) -> Vec<AssignmentView> {
 /// `(role id, label)` in the order the daemon lists them.
 pub fn parse_roles(reply: &Value) -> Vec<(String, String)> {
     reply["roles"].as_array().into_iter().flatten().map(|r| (text(r, "role"), text(r, "label"))).collect()
+}
+
+// ----------------------------------------------- scheduling and publishing --
+
+/// "2026-12-20" and "18:30" in the owner's zone -> the instant and the local hour.
+/// An impossible or non-existent local time (a DST gap) is refused, not shifted.
+pub fn parse_local_datetime(date: &str, time: &str, tz: &jiff::tz::TimeZone) -> Result<(i64, u8), String> {
+    let (date, time) = (date.trim(), time.trim());
+    let d: jiff::civil::Date = date.parse().map_err(|_| "Write the date as YYYY-MM-DD, for example 2026-12-20.".to_string())?;
+    let (h, m) = time.split_once(':').ok_or("Write the time as HH:MM, for example 18:30.")?;
+    let (h, m): (i8, i8) = (h.parse().map_err(|_| "Write the time as HH:MM, for example 18:30.")?, m.parse().map_err(|_| "Write the time as HH:MM, for example 18:30.")?);
+    if !(0..24).contains(&h) || !(0..60).contains(&m) || time.len() != 5 {
+        return Err("Write the time as HH:MM (00:00 to 23:59), for example 18:30.".into());
+    }
+    let civil = d.at(h, m, 0, 0);
+    let zoned = tz.to_ambiguous_zoned(civil).unambiguous().map_err(|_| "That local time does not exist or happens twice (a clock change). Pick another time.".to_string())?;
+    Ok((zoned.timestamp().as_second(), h as u8))
+}
+
+/// `2026-12-20 18:30` in the owner's zone.
+pub fn fmt_local(at: i64, tz: &jiff::tz::TimeZone) -> String {
+    jiff::Timestamp::from_second(at).map(|t| t.to_zoned(tz.clone()).strftime("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+/// What an account may post, as TikTok reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreatorUi {
+    pub account_id: i64,
+    pub username: String,
+    pub options: Vec<String>,
+    pub comment_disabled: bool,
+    pub duet_disabled: bool,
+    pub stitch_disabled: bool,
+    pub max_duration_sec: i64,
+}
+
+pub fn parse_creator(account_id: i64, v: &Value) -> CreatorUi {
+    CreatorUi {
+        account_id,
+        username: text(v, "username"),
+        options: strings(v, "privacy_options"),
+        comment_disabled: v.get("comment_disabled").and_then(Value::as_bool).unwrap_or(false),
+        duet_disabled: v.get("duet_disabled").and_then(Value::as_bool).unwrap_or(false),
+        stitch_disabled: v.get("stitch_disabled").and_then(Value::as_bool).unwrap_or(false),
+        max_duration_sec: v.get("max_duration_sec").and_then(Value::as_i64).unwrap_or(0),
+    }
+}
+
+/// The state of a variant as the owner should read it.
+pub fn variant_phase(v: &VariantView) -> (&'static str, u32) {
+    use crate::tokens::{ACCENT_STRONG, LILAC, MINT, PEACH, SKY_BLUE};
+    if let Some(p) = &v.publish {
+        match p.status.as_str() {
+            "preparing" | "uploading" | "processing" => return ("publishing", PEACH),
+            "failed" if v.status == "ready" => return ("publish failed", ACCENT_STRONG),
+            _ => {}
+        }
+    }
+    match v.status.as_str() {
+        "scheduled" => ("scheduled", SKY_BLUE),
+        "rendering" => ("rendering", PEACH),
+        "ready" => ("ready to publish", MINT),
+        "published" => ("published", MINT),
+        "approved" => ("approved", MINT),
+        "discarded" => ("discarded", crate::tokens::LABEL),
+        _ => ("draft", LILAC),
+    }
+}
+
+/// Why the owner cannot publish yet, or `None` when they can.
+pub fn publish_blocker(v: &VariantView, privacy_chosen: bool, online: bool) -> Option<&'static str> {
+    if !online {
+        return Some("pusherd is not running.");
+    }
+    if v.status != "ready" || v.slot.as_ref().is_none_or(|s| !s.output_exists) {
+        return Some("The video is not rendered yet.");
+    }
+    if v.publish.as_ref().is_some_and(|p| matches!(p.status.as_str(), "preparing" | "uploading" | "processing")) {
+        return Some("Publishing is already in progress.");
+    }
+    if !privacy_chosen {
+        return Some("Choose who can see the post.");
+    }
+    None
+}
+
+/// What TikTok calls each privacy level, in words.
+pub fn privacy_label(level: &str) -> &'static str {
+    match level {
+        "PUBLIC_TO_EVERYONE" => "Everyone",
+        "MUTUAL_FOLLOW_FRIENDS" => "Friends (mutual follows)",
+        "FOLLOWER_OF_CREATOR" => "Followers",
+        "SELF_ONLY" => "Only me",
+        _ => "Unknown",
+    }
 }
 
 // ---------------------------------------------------------- board, accounts --
@@ -517,7 +644,7 @@ mod tests {
     }
 
     fn variant(template_id: i64, status: &str) -> VariantView {
-        VariantView { id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+        VariantView { slot_id: None, slot: None, publish: None, id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
     }
 
     #[test]
@@ -679,5 +806,73 @@ mod tests {
         assert_eq!(chosen_scopes(&[false, false, false, false]), Vec::<&str>::new(), "basic is added by the daemon");
         assert_eq!(chosen_scopes(&[true, true, true, true]).len(), 4);
         assert!(LINK_SCOPES.iter().all(|s| pusher_core::tiktok::SCOPES.contains(&s.0)), "the UI only offers scopes the daemon accepts");
+    }
+
+    #[test]
+    fn a_typed_date_and_time_become_an_instant_in_the_owners_zone() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(-3));
+        let (at, hour) = parse_local_datetime("2026-12-20", "18:30", &tz).unwrap();
+        assert_eq!(hour, 18);
+        assert_eq!(at, 1_797_802_200, "21:30 UTC on 2026-12-20");
+        assert_eq!(parse_local_datetime(" 2026-12-20 ", "00:00", &tz).unwrap().1, 0);
+        for (d, t) in [("20/12/2026", "18:30"), ("2026-02-30", "18:30"), ("2026-12-20", "6:30"), ("2026-12-20", "24:00"), ("2026-12-20", "18:60"), ("2026-12-20", "1830"), ("", ""), ("2026-12-20", "18:30:00")] {
+            assert!(parse_local_datetime(d, t, &tz).is_err(), "{d} {t}");
+        }
+        // A clock change: 02:30 does not exist on the spring-forward night in New York.
+        if let Ok(ny) = jiff::tz::TimeZone::get("America/New_York") {
+            assert!(parse_local_datetime("2026-03-08", "02:30", &ny).unwrap_err().contains("clock change"));
+            assert!(parse_local_datetime("2026-11-01", "01:30", &ny).is_err(), "and 01:30 happens twice on the fall-back night");
+            assert!(parse_local_datetime("2026-03-08", "03:30", &ny).is_ok());
+        }
+    }
+
+    fn variant_with(status: &str, slot: Option<SlotInfo>, publish: Option<PublishInfo>) -> VariantView {
+        VariantView { slot_id: slot.as_ref().map(|_| 1), slot, publish, id: 1, template_id: 1, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+    }
+
+    fn slot_info(state: &str, exists: bool) -> SlotInfo {
+        SlotInfo { state: state.into(), at: 100, account: "@a".into(), reason: None, output_exists: exists }
+    }
+
+    #[test]
+    fn variants_parse_their_slot_and_publish_state_and_read_in_plain_words() {
+        let v = parse_variants(&json!({"variants": [{"id": 5, "template_id": 2, "title": "One", "status": "ready", "slot_id": 9, "brief": {"hook": "h"},
+            "slot": {"state": "ready", "at": 1000, "account": "@a", "reason": null, "output_exists": true},
+            "publish": {"status": "failed", "error": "TikTok refused", "retry": true, "privacy": "SELF_ONLY"}}]}));
+        assert_eq!((v[0].slot_id, v[0].slot.as_ref().map(|s| (s.state.as_str(), s.at, s.output_exists)), v[0].publish.as_ref().map(|p| (p.status.as_str(), p.retry))), (Some(9), Some(("ready", 1000, true)), Some(("failed", true))));
+        assert_eq!(variant_phase(&v[0]).0, "publish failed");
+        assert_eq!(variant_phase(&variant_with("scheduled", Some(slot_info("planned", false)), None)).0, "scheduled");
+        assert_eq!(variant_phase(&variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "uploading".into(), error: None, retry: false }))).0, "publishing");
+        assert_eq!([variant_phase(&variant_with("rendering", None, None)).0, variant_phase(&variant_with("published", None, None)).0, variant_phase(&variant_with("approved", None, None)).0, variant_phase(&variant_with("draft", None, None)).0], ["rendering", "published", "approved", "draft"]);
+        let none = parse_variants(&json!({"variants": [{"id": 1, "template_id": 1, "slot": null, "publish": null}]}));
+        assert!(none[0].slot.is_none() && none[0].publish.is_none());
+    }
+
+    #[test]
+    fn the_publish_button_always_says_what_is_missing_and_never_allows_a_double_post() {
+        let ready = variant_with("ready", Some(slot_info("ready", true)), None);
+        assert_eq!(publish_blocker(&ready, true, true), None);
+        assert!(publish_blocker(&ready, true, false).unwrap().contains("pusherd"));
+        assert!(publish_blocker(&ready, false, true).unwrap().contains("who can see"), "the privacy choice is never assumed");
+        assert!(publish_blocker(&variant_with("scheduled", Some(slot_info("planned", false)), None), true, true).unwrap().contains("not rendered"));
+        assert!(publish_blocker(&variant_with("ready", Some(slot_info("ready", false)), None), true, true).unwrap().contains("not rendered"), "a missing file blocks it");
+        for status in ["preparing", "uploading", "processing"] {
+            let busy = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: status.into(), error: None, retry: false }));
+            assert!(publish_blocker(&busy, true, true).unwrap().contains("in progress"), "{status}");
+        }
+        let failed = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "failed".into(), error: Some("x".into()), retry: true }));
+        assert_eq!(publish_blocker(&failed, true, true), None, "a failed attempt can be retried");
+        assert_eq!([privacy_label("SELF_ONLY"), privacy_label("PUBLIC_TO_EVERYONE"), privacy_label("FOLLOWER_OF_CREATOR"), privacy_label("MUTUAL_FOLLOW_FRIENDS")], ["Only me", "Everyone", "Followers", "Friends (mutual follows)"]);
+    }
+
+    #[test]
+    fn instants_read_back_in_local_time_and_creator_limits_parse() {
+        let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(-3));
+        assert_eq!(fmt_local(1_797_802_200, &tz), "2026-12-20 18:30");
+        let (at, _) = parse_local_datetime("2026-12-20", "18:30", &tz).unwrap();
+        assert_eq!(fmt_local(at, &tz), "2026-12-20 18:30", "what the owner typed is what they read back");
+        let c = parse_creator(4, &json!({"username": "cuenta", "privacy_options": ["SELF_ONLY", "MUTUAL_FOLLOW_FRIENDS"], "comment_disabled": true, "max_duration_sec": 300}));
+        assert_eq!((c.account_id, c.options.len(), c.comment_disabled, c.duet_disabled, c.max_duration_sec), (4, 2, true, false, 300));
+        assert!(parse_creator(1, &json!({})).options.is_empty(), "no options means nothing can be chosen");
     }
 }

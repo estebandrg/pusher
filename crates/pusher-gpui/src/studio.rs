@@ -31,6 +31,9 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
+    SchedDate,
+    SchedTime,
+    PubCaption,
     Handle,
     AccNote,
     ClientKey,
@@ -80,6 +83,21 @@ pub(crate) struct Studio {
     acc_secret: String,
     acc_confirm: Option<i64>,
     link_on: Vec<bool>,
+    sched_open: Option<i64>,
+    sched_account: Option<i64>,
+    sched_date: String,
+    sched_time: String,
+    pub_open: Option<i64>,
+    creator: Option<CreatorUi>,
+    creator_error: Option<String>,
+    pub_privacy: Option<String>,
+    pub_caption: String,
+    pub_allow: [bool; 3],
+    pub_ai: bool,
+    pub_consent: bool,
+    sched_focus: FocusHandle,
+    time_focus: FocusHandle,
+    caption_focus: FocusHandle,
     links: HashMap<i64, LinkUi>,
     handle_focus: FocusHandle,
     accnote_focus: FocusHandle,
@@ -137,6 +155,21 @@ impl Studio {
             acc_secret: String::new(),
             acc_confirm: None,
             link_on: LINK_SCOPES.iter().map(|s| s.3).collect(),
+            sched_open: None,
+            sched_account: None,
+            sched_date: String::new(),
+            sched_time: "18:00".into(),
+            pub_open: None,
+            creator: None,
+            creator_error: None,
+            pub_privacy: None,
+            pub_caption: String::new(),
+            pub_allow: [true; 3],
+            pub_ai: true,
+            pub_consent: false,
+            sched_focus: cx.focus_handle().tab_stop(true),
+            time_focus: cx.focus_handle().tab_stop(true),
+            caption_focus: cx.focus_handle().tab_stop(true),
             links: HashMap::new(),
             handle_focus: cx.focus_handle().tab_stop(true),
             accnote_focus: cx.focus_handle().tab_stop(true),
@@ -416,6 +449,9 @@ impl PusherApp {
             Field::Name => NAME_MAX,
             Field::Notes => NOTES_MAX,
             Field::AccNote => 500,
+            Field::SchedDate => 10,
+            Field::SchedTime => 5,
+            Field::PubCaption => 2200,
             Field::Handle => 63,
             Field::ClientKey | Field::ClientSecret => 200,
             Field::Model(_) => 100,
@@ -427,6 +463,9 @@ impl PusherApp {
         let target: &mut String = match field {
             Field::Name => &mut self.studio.name,
             Field::Notes => &mut self.studio.notes,
+            Field::SchedDate => &mut self.studio.sched_date,
+            Field::SchedTime => &mut self.studio.sched_time,
+            Field::PubCaption => &mut self.studio.pub_caption,
             Field::Handle => &mut self.studio.acc_handle,
             Field::AccNote => &mut self.studio.acc_note,
             Field::ClientKey => &mut self.studio.acc_key,
@@ -548,6 +587,9 @@ impl PusherApp {
         let focus = match field {
             Field::Name => s.name_focus.clone(),
             Field::Notes => s.notes_focus.clone(),
+            Field::SchedDate => s.sched_focus.clone(),
+            Field::SchedTime => s.time_focus.clone(),
+            Field::PubCaption => s.caption_focus.clone(),
             Field::Handle => s.handle_focus.clone(),
             Field::AccNote => s.accnote_focus.clone(),
             Field::ClientKey => s.key_focus.clone(),
@@ -799,6 +841,7 @@ impl PusherApp {
             .child(div().flex().gap(px(6.0))
                 .child(act("approve", "Approve", "approved", true, cx))
                 .child(act("discard", "Discard", "discarded", false, cx)))
+            .children(self.variant_publishing(v, cx))
     }
 
     fn studio_variants(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -824,6 +867,8 @@ mod models_page;
 mod crew_pages;
 #[path = "preview_pages.rs"]
 mod preview_pages;
+#[path = "publish_pages.rs"]
+mod publish_pages;
 
 pub(crate) fn role_label(role: &str) -> String {
     match role {

@@ -428,8 +428,17 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "variants.list" => {
                 only(o, &["template_id"])?;
-                let list = lock(store).list_variants(o.get("template_id").and_then(Value::as_i64)).map_err(|e| e.to_string())?;
-                Ok(json!({"variants": list.iter().map(|v| json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id})).collect::<Vec<_>>()}))
+                let st = lock(store);
+                let list = st.list_variants(o.get("template_id").and_then(Value::as_i64)).map_err(|e| e.to_string())?;
+                let rows = list.iter().map(|v| {
+                    // Where the variant is in its slot and in TikTok, so a card can show it.
+                    let slot = v.slot_id.and_then(|id| st.get_slot(id).ok().flatten());
+                    let publish = v.slot_id.and_then(|id| st.latest_publish(id).ok().flatten());
+                    json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id,
+                           "slot": slot.map(|s| json!({"state": s.state.as_str(), "at": s.at, "account": s.account, "reason": s.reason, "output_exists": s.output.is_file()})),
+                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy}))})
+                }).collect::<Vec<_>>();
+                Ok(json!({"variants": rows}))
             }
             "variant.set_status" => {
                 only(o, &["id", "status"])?;
@@ -969,6 +978,10 @@ mod tests {
         let page = std::fs::read_to_string(sl.project_dir.join("index.html")).unwrap();
         assert!(page.contains("Stop &lt;scrolling&gt;") && page.contains("Step two"), "hook and beats are in the video, escaped");
         assert!(call(&s, &fake, "variant.schedule", json!({"id": v, "account_id": account, "at": at, "local_hour": 18})).unwrap_err().contains("scheduled"), "it cannot be scheduled twice");
+        let listed = call(&s, &fake, "variants.list", json!({"template_id": t})).unwrap();
+        let row = listed["variants"].as_array().unwrap().iter().find(|r| r["id"] == v).unwrap();
+        assert_eq!((row["slot"]["state"].as_str(), row["slot"]["at"].as_i64(), row["slot"]["account"].as_str(), row["slot"]["output_exists"].as_bool()), (Some("planned"), Some(at), Some("@cuenta"), Some(false)));
+        assert!(row["publish"].is_null(), "nothing published yet");
 
         // The same account at the same hour twice in a row is refused, and nothing is left behind.
         let w = approved_variant(&s, t, "Second", "h2", json!([]));

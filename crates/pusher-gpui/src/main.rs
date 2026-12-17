@@ -318,6 +318,7 @@ impl PusherApp {
         }
         Self::studio_demo_switch(cx);
         Self::start_board_tick(cx);
+        Self::studio_demo_open(cx);
         Self::start_thumb_tick(cx);
         if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
             app.toggle_media(cx);
