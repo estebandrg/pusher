@@ -138,6 +138,24 @@ try:
     assert cmd('variants.list', {'template_id': tid})['variants'][0]['status'] == 'published'
     assert 'already' in err('slot.publish', {'id': slot, 'privacy_level': 'SELF_ONLY'}) or 'rendered video' in err('slot.publish', {'id': slot, 'privacy_level': 'SELF_ONLY'})
     print('4 published through the stand-in: exact bytes received, private post, AI label on, variant and slot marked published')
+
+    # 5. Opt-in automatic publishing: scheduled 90 s ahead with consent, it renders and posts by itself at that time.
+    db = sqlite3.connect(str(data / 'pusher.db'))
+    b2 = dict(brief, title='Auto one', caption='Auto #pusher')
+    db.execute("INSERT INTO variants (template_id, title, brief, status, created_at) VALUES (?,?,?,?,?)", (tid, 'Auto one', json.dumps(b2), 'approved', int(time.time()))); db.commit(); db.close()
+    auto_vid = max(v['id'] for v in cmd('variants.list', {'template_id': tid})['variants'])
+    assert 'who can see' in err('variant.schedule', {'id': auto_vid, 'account_id': acc, 'at': int(time.time()) + 90, 'local_hour': 16, 'auto_publish': {'privacy_level': 'EVERYONE', 'caption': 'x'}}).lower()
+    inits_before = S['init']
+    at2 = int(time.time()) + 90
+    s2 = cmd('variant.schedule', {'id': auto_vid, 'account_id': acc, 'at': at2, 'local_hour': 16, 'auto_publish': {'privacy_level': 'SELF_ONLY', 'caption': 'Auto #pusher', 'ai_label': True}})['slot_id']
+    ov = {x['id']: x for x in cmd('slots.overview')['slots']}[s2]
+    assert ov['auto_publish'] and ov['auto_publish']['privacy_level'] == 'SELF_ONLY', ov
+    until(lambda: cmd('slot.get', {'id': s2})['state'] == 'ready', 600 if real else 60, 'auto render')
+    assert cmd('publish.status', {'slot_id': s2})['status'] == 'none', 'nothing is posted before its time'
+    st2 = until(lambda: (lambda x: x if x['state'] == 'published' else None)(cmd('slot.get', {'id': s2})), 240, 'automatic publish at the slot time')
+    assert time.time() >= at2, 'it posted at, not before, its time'
+    assert S['init'] is not inits_before and S['init']['post_info']['title'] == 'Auto #pusher' and S['init']['post_info']['privacy_level'] == 'SELF_ONLY'
+    print(f"5 automatic publishing: rendered ahead, posted by itself at its time ({int(time.time() - at2)} s after), with the consent given when scheduling")
     print('ALL PASS')
     if os.environ.get('PUSHER_KEEP') == '1':
         print('DATA_DIR=' + str(data), flush=True)

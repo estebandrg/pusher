@@ -28,6 +28,12 @@ impl PusherApp {
                 if let Some(id) = sched {
                     app.studio.sched_open = Some(id);
                     app.studio.sched_account = app.studio.accounts.first().map(|a| a.id);
+                    if std::env::var_os("PUSHER_SCHED_AUTO").is_some() {
+                        app.studio.sched_auto = true;
+                        if let Some(acc) = app.studio.sched_account {
+                            app.load_creator(acc, cx);
+                        }
+                    }
                 }
                 if let Some(id) = publish {
                     if let Some(v) = app.studio.variants.iter().find(|v| v.id == id).cloned() {
@@ -81,9 +87,41 @@ impl PusherApp {
             }
             Ok((at, hour)) => {
                 let id = v.id;
-                self.pub_call("variant.schedule", json!({ "id": id, "account_id": account, "at": at, "local_hour": hour }), "Schedule", |a| a.studio.sched_open = None, cx);
+                let mut body = json!({ "id": id, "account_id": account, "at": at, "local_hour": hour });
+                if s.sched_auto {
+                    let (Some(privacy), true) = (s.pub_privacy.clone(), s.pub_consent) else {
+                        self.studio.message = Some((Tone::Bad, "To publish automatically, choose who can see the post and confirm it.".into()));
+                        cx.notify();
+                        return;
+                    };
+                    body["auto_publish"] = json!({ "privacy_level": privacy, "caption": s.pub_caption, "disable_comment": !s.pub_allow[0], "disable_duet": !s.pub_allow[1], "disable_stitch": !s.pub_allow[2], "ai_label": s.pub_ai });
+                }
+                self.pub_call("variant.schedule", body, "Schedule", |a| { a.studio.sched_open = None; a.studio.sched_auto = false; a.studio.pub_consent = false; }, cx);
             }
         }
+    }
+
+    /// Ask TikTok (through the daemon) what `account` may post, for the choices below.
+    fn load_creator(&mut self, account: i64, cx: &mut Context<Self>) {
+        self.studio.creator = None;
+        self.studio.creator_error = None;
+        self.studio.pub_privacy = None;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = cx.background_executor().spawn(async move { client.call("account.creator_info", &json!({ "id": account }), LONG) }).await;
+            let _ = this.update(cx, |app, cx| {
+                match reply {
+                    Ok(info) => {
+                        let c = parse_creator(account, &info);
+                        app.studio.pub_allow = [!c.comment_disabled, !c.duet_disabled, !c.stitch_disabled];
+                        app.studio.creator = Some(c);
+                    }
+                    Err(e) => app.studio.creator_error = Some(e),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
     }
 
     fn open_publish(&mut self, v: &VariantView, cx: &mut Context<Self>) {
@@ -193,7 +231,11 @@ impl PusherApp {
                 let accounts: Vec<_> = s.accounts.iter().map(|a| {
                     let aid = a.id;
                     chip_button(SharedString::from(format!("sched-acc-{id}-{aid}")), format!("{}{}", a.handle, if a.auth_state == "linked" { "" } else { " · not linked" }), s.sched_account == Some(aid), tokens::MINT)
-                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.sched_account = Some(aid); cx.notify(); }))
+                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                            app.studio.sched_account = Some(aid);
+                            if app.studio.sched_auto { app.load_creator(aid, cx); }
+                            cx.notify();
+                        }))
                 }).collect();
                 let vv = v.clone();
                 let vn = v.clone();
@@ -204,6 +246,7 @@ impl PusherApp {
                     .child(div().flex().flex_wrap().gap(px(10.0))
                         .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, "2026-12-20", false, cx)))
                         .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, "18:00", false, cx))))
+                    .child(self.auto_publish_choice(v, cx))
                     .child(div().flex().flex_wrap().gap(px(8.0))
                         .child(button(SharedString::from(format!("sched-go-{id}")), "Schedule", true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vv, false, cx))))
                         .child(button(SharedString::from(format!("sched-now-{id}")), "Render now", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vn, true, cx))))));
@@ -230,6 +273,54 @@ impl PusherApp {
             out = out.child(self.publish_panel(v, cx));
         }
         any.then_some(out)
+    }
+
+    /// Opt-in: post automatically at the scheduled time, with choices made now.
+    fn auto_publish_choice(&self, v: &VariantView, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let id = v.id;
+        let caption_default = if v.caption.is_empty() { v.title.clone() } else { v.caption.clone() };
+        let toggle = chip_button(SharedString::from(format!("auto-{id}")), format!("{}Publish automatically at this time", if s.sched_auto { "✓ " } else { "" }), s.sched_auto, tokens::ACCENT)
+            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.studio.sched_auto = !app.studio.sched_auto;
+                app.studio.pub_consent = false;
+                if app.studio.sched_auto {
+                    app.studio.pub_caption = caption_default.clone();
+                    app.studio.pub_ai = true;
+                    if let Some(acc) = app.studio.sched_account {
+                        app.load_creator(acc, cx);
+                    }
+                }
+                cx.notify();
+            }));
+        let mut out = div().flex().flex_col().gap(px(8.0)).child(toggle);
+        if !s.sched_auto {
+            return out.child(div().text_size(px(11.0)).text_color(muted(0.5)).child("Off: the video is rendered and waits for you to publish it."));
+        }
+        let account_linked = s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a)).is_some_and(|a| a.auth_state == "linked");
+        if !account_linked {
+            return out.child(note(Tone::Bad, "This account is not linked to TikTok, so it cannot publish automatically. Link it in Accounts."));
+        }
+        if s.creator.as_ref().is_none_or(|c| Some(c.account_id) != s.sched_account) {
+            if let Some(e) = &s.creator_error {
+                return out.child(note(Tone::Bad, e));
+            }
+            let acc = s.sched_account;
+            return out.child(div().flex().items_center().gap(px(8.0)).child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Asking TikTok what this account can post…"))
+                .child(button(SharedString::from(format!("auto-load-{id}")), "Load", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { if let Some(a) = acc { app.load_creator(a, cx); } }))));
+        }
+        let c = s.creator.as_ref().expect("checked above");
+        let levels: Vec<_> = c.options.iter().map(|o| {
+            let (pick, on) = (o.clone(), s.pub_privacy.as_deref() == Some(o.as_str()));
+            chip_button(SharedString::from(format!("auto-priv-{id}-{o}")), privacy_label(o).to_owned(), on, tokens::SKY_BLUE).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.pub_privacy = Some(pick.clone()); cx.notify(); }))
+        }).collect();
+        out = out
+            .child(div().flex().flex_col().gap(px(6.0)).child(caption("Who can see this post")).child(div().flex().flex_wrap().gap(px(6.0)).children(levels)))
+            .child(self.studio_field(Field::PubCaption, "auto-caption".into(), "Caption", &s.pub_caption, "Describe the video", false, cx))
+            .child(chip_button(SharedString::from(format!("auto-ai-{id}")), format!("{}Label as AI-generated", if s.pub_ai { "✓ " } else { "" }), s.pub_ai, tokens::LILAC).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_ai = !app.studio.pub_ai; cx.notify(); })))
+            .child(chip_button(SharedString::from(format!("auto-consent-{id}")), format!("{}Post this video automatically at the time above", if s.pub_consent { "✓ " } else { "" }), s.pub_consent, tokens::ACCENT).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_consent = !app.studio.pub_consent; cx.notify(); })))
+            .child(div().text_size(px(11.0)).text_color(muted(0.5)).child("It posts once, at that time, only if Pusher is running and the video is rendered. If the time passes while Pusher is off, nothing is posted and the slot shows as missed."));
+        out
     }
 
     fn publish_panel(&self, v: &VariantView, cx: &mut Context<Self>) -> Div {
