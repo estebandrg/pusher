@@ -190,6 +190,15 @@ pub struct AccountView {
     pub hue: i64,
     pub auth_state: String,
     pub has_credentials: bool,
+    pub display_name: Option<String>,
+    pub followers: Option<i64>,
+    pub following: Option<i64>,
+    pub likes: Option<i64>,
+    pub videos: Option<i64>,
+    pub scopes: Option<String>,
+    pub stats_at: Option<i64>,
+    pub relink_soon: bool,
+    pub link_error: Option<String>,
 }
 
 pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
@@ -201,18 +210,76 @@ pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
             hue: a.get("hue").and_then(Value::as_i64).unwrap_or(0),
             auth_state: text(a, "auth_state"),
             has_credentials: a.get("has_credentials").and_then(Value::as_bool).unwrap_or(false),
+            display_name: a.get("display_name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            followers: a.get("followers").and_then(Value::as_i64),
+            following: a.get("following").and_then(Value::as_i64),
+            likes: a.get("likes").and_then(Value::as_i64),
+            videos: a.get("videos").and_then(Value::as_i64),
+            scopes: a.get("scopes").and_then(Value::as_str).map(str::to_owned),
+            stats_at: a.get("stats_at").and_then(Value::as_i64),
+            relink_soon: a.get("relink_soon").and_then(Value::as_bool).unwrap_or(false),
+            link_error: a.get("link_error").and_then(Value::as_str).map(str::to_owned),
         })
     }).collect()
 }
 
-/// What an account's connection can honestly claim today.
+/// What an account's connection can honestly claim.
 pub fn auth_label(state: &str, has_credentials: bool) -> (&'static str, u32) {
-    use crate::tokens::{PEACH, SKY_BLUE};
+    use crate::tokens::{ACCENT_STRONG, MINT, PEACH, SKY_BLUE};
     match (state, has_credentials) {
-        ("configured", true) => ("Keys saved · authorization pending", SKY_BLUE),
+        ("linked", _) => ("Linked", MINT),
+        ("needs_relink", _) => ("Link expired · link again", ACCENT_STRONG),
+        ("configured", true) => ("Keys saved · not linked", SKY_BLUE),
         ("configured", false) => ("Keys missing", PEACH),
         _ => ("Not configured", PEACH),
     }
+}
+
+/// The live state of a link in progress, as the daemon reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkUi {
+    pub state: String,
+    pub error: Option<String>,
+    pub url: Option<String>,
+    pub seconds_left: i64,
+}
+
+pub fn parse_link(reply: &Value) -> LinkUi {
+    LinkUi {
+        state: text(reply, "state"),
+        error: reply.get("error").and_then(Value::as_str).map(str::to_owned),
+        url: reply.get("url").and_then(Value::as_str).map(str::to_owned),
+        seconds_left: reply.get("seconds_left").and_then(Value::as_i64).unwrap_or(0),
+    }
+}
+
+/// The permission toggles in the link panel, in the order shown:
+/// (daemon scope, label, why it matters, on by default).
+pub const LINK_SCOPES: [(&str, &str, &str, bool); 4] = [
+    ("user.info.stats", "Follower numbers", "Shows followers, likes and videos for the account.", true),
+    ("video.publish", "Publish videos", "Lets Pusher post videos directly. Needs this permission approved on your TikTok app.", true),
+    ("video.upload", "Upload drafts", "Sends videos to the TikTok app as drafts you finish there.", false),
+    ("user.info.profile", "Profile details", "Username and verification badge.", false),
+];
+
+/// The scopes to request from the toggles. The basic profile is always added by the daemon.
+pub fn chosen_scopes(on: &[bool]) -> Vec<&'static str> {
+    LINK_SCOPES.iter().zip(on).filter(|(_, on)| **on).map(|(s, _)| s.0).collect()
+}
+
+/// "1.2K", "3.4M": follower counts read at a glance; small numbers stay exact.
+pub fn fmt_count(n: i64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}K", n / 1000),
+        n if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
+        n => n.to_string(),
+    }
+}
+
+/// A missing number is a dash, never a zero: it may just not have been granted.
+pub fn count_or_dash(n: Option<i64>) -> String {
+    n.map_or_else(|| "—".into(), fmt_count)
 }
 
 /// One initial for the avatar.
@@ -579,13 +646,38 @@ mod tests {
     fn accounts_parse_and_never_claim_a_link_that_does_not_exist() {
         let a = parse_accounts(&json!({"accounts": [{"id": 1, "handle": "@cuenta.uno", "note": "main", "hue": 2, "auth_state": "configured", "has_credentials": true}, {"handle": "no id"}]}));
         assert_eq!((a.len(), a[0].hue, a[0].has_credentials), (1, 2, true));
-        assert_eq!(auth_label("configured", true).0, "Keys saved · authorization pending");
+        assert_eq!(auth_label("configured", true).0, "Keys saved · not linked");
         assert_eq!(auth_label("configured", false).0, "Keys missing");
         assert_eq!(auth_label("not_configured", false).0, "Not configured");
-        assert!(["Linked", "Connected"].iter().all(|w| !auth_label("configured", true).0.contains(w)));
+        assert_eq!(auth_label("linked", true).0, "Linked");
+        assert!(auth_label("needs_relink", true).0.contains("link again"));
+        assert!(!auth_label("configured", true).0.starts_with("Linked"), "saved keys alone never read as linked");
         assert_eq!((initial("@cuenta"), initial("ñandú"), initial("@")), ("C".into(), "Ñ".into(), "?".into()));
         assert_eq!(masked("abc123"), "••••••");
         assert!(!masked("KEY-123").contains('K'));
         assert_eq!(masked(&"x".repeat(100)).chars().count(), 40);
+    }
+
+    #[test]
+    fn a_linked_account_shows_real_numbers_and_a_missing_one_is_a_dash() {
+        let a = parse_accounts(&json!({"accounts": [{"id": 1, "handle": "@a", "auth_state": "linked", "has_credentials": true, "display_name": "Cuenta Uno",
+            "followers": 12_345, "likes": 0, "videos": 7, "scopes": "user.info.basic,user.info.stats", "stats_at": 100, "relink_soon": true, "link_error": "rate limited"}]}));
+        assert_eq!((a[0].display_name.as_deref(), a[0].followers, a[0].likes, a[0].following, a[0].relink_soon, a[0].link_error.as_deref()), (Some("Cuenta Uno"), Some(12_345), Some(0), None, true, Some("rate limited")));
+        assert_eq!([count_or_dash(a[0].followers), count_or_dash(a[0].likes), count_or_dash(a[0].following)], ["12K", "0", "—"], "zero is a real zero; absent is a dash");
+        assert_eq!([fmt_count(999), fmt_count(1500), fmt_count(10_000), fmt_count(2_500_000)], ["999", "1.5K", "10K", "2.5M"]);
+    }
+
+    #[test]
+    fn link_progress_parses_and_the_toggles_become_daemon_scopes() {
+        let l = parse_link(&json!({"state": "waiting", "url": "https://www.tiktok.com/v2/auth/authorize/?x=1", "seconds_left": 240}));
+        assert_eq!((l.state.as_str(), l.url.is_some(), l.seconds_left, l.error), ("waiting", true, 240, None));
+        let f = parse_link(&json!({"state": "failed", "error": "TikTok did not authorize the account: denied"}));
+        assert_eq!((f.state.as_str(), f.error.as_deref(), f.url), ("failed", Some("TikTok did not authorize the account: denied"), None));
+        assert_eq!(parse_link(&json!({"state": "idle"})).state, "idle");
+        let defaults: Vec<bool> = LINK_SCOPES.iter().map(|s| s.3).collect();
+        assert_eq!(chosen_scopes(&defaults), ["user.info.stats", "video.publish"]);
+        assert_eq!(chosen_scopes(&[false, false, false, false]), Vec::<&str>::new(), "basic is added by the daemon");
+        assert_eq!(chosen_scopes(&[true, true, true, true]).len(), 4);
+        assert!(LINK_SCOPES.iter().all(|s| pusher_core::tiktok::SCOPES.contains(&s.0)), "the UI only offers scopes the daemon accepts");
     }
 }
