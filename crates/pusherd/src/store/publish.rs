@@ -78,6 +78,12 @@ impl Store {
         Ok(())
     }
 
+    /// An attempt is running or already posted: the slot is not "missed" and must not be posted again.
+    pub fn has_live_publish(&self, slot_id: i64) -> rusqlite::Result<bool> {
+        let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status IN ('preparing','uploading','processing','complete')", [slot_id], |r| r.get(0))?;
+        Ok(n > 0)
+    }
+
     pub fn get_publish(&self, id: i64) -> rusqlite::Result<Option<Publish>> {
         self.conn.query_row(&format!("SELECT {COLUMNS} FROM publishes WHERE id = ?1"), [id], from_row).optional()
     }

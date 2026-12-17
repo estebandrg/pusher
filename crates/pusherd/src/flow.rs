@@ -12,7 +12,10 @@ const MAX_NAME: usize = 120;
 const MAX_NOTES: usize = 4_000;
 const MAX_MEDIA: usize = 50;
 
-type Shared = Arc<Mutex<Store>>;
+pub(crate) type Shared = Arc<Mutex<Store>>;
+
+/// The owner's stated rules. One list, used by every way of taking a slot.
+pub(crate) const RULES: [pusher_core::slots::Rule; 1] = [pusher_core::slots::Rule::NeverSameHourTwiceInRow];
 
 static DATA_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
@@ -72,7 +75,7 @@ fn short_secret(o: &serde_json::Map<String, Value>, k: &str) -> Result<String, S
 }
 type Runner = Arc<dyn ModelRunner>;
 
-fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+pub(crate) fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -163,7 +166,7 @@ pub fn variants_prompt(t: &Template, analysis: &Value, count: u64) -> String {
 
 // -------------------------------------------------------------- execution --
 
-fn assignment_for(store: &Mutex<Store>, role: Role) -> Result<Assignment, String> {
+pub(crate) fn assignment_for(store: &Mutex<Store>, role: Role) -> Result<Assignment, String> {
     lock(store)
         .assignments()
         .map_err(|e| e.to_string())?
@@ -173,7 +176,7 @@ fn assignment_for(store: &Mutex<Store>, role: Role) -> Result<Assignment, String
 }
 
 /// Run one request for `role`, record what it used (also when it fails).
-fn run_recorded(
+pub(crate) fn run_recorded(
     store: &Mutex<Store>,
     runner: &dyn ModelRunner,
     a: &Assignment,
@@ -286,6 +289,91 @@ fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&
     }
 }
 
+/// The owner's consent to post a slot automatically, validated and normalised
+/// (all six keys present). Same limits as `slot.publish`.
+pub(crate) fn parse_auto_publish(v: &Value) -> Result<Value, String> {
+    let o = only(v.as_object().ok_or("auto_publish must be an object")?, &["privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"])?;
+    let privacy = text(o, "privacy_level")?;
+    if !pusher_core::tiktok::PRIVACY_LEVELS.contains(&privacy) {
+        return Err("Choose who can see the post.".into());
+    }
+    let caption = match o.get("caption") {
+        None | Some(Value::Null) => "",
+        Some(c) => c.as_str().ok_or("caption must be a string")?,
+    };
+    if caption.encode_utf16().count() > pusher_core::tiktok::MAX_CAPTION_UTF16 {
+        return Err(format!("The caption is longer than {} characters.", pusher_core::tiktok::MAX_CAPTION_UTF16));
+    }
+    let flag = |k: &str, d: bool| match o.get(k) {
+        None | Some(Value::Null) => Ok(d),
+        Some(x) => x.as_bool().ok_or_else(|| format!("{k} must be true or false")),
+    };
+    Ok(json!({"privacy_level": privacy, "caption": caption, "disable_comment": flag("disable_comment", false)?, "disable_duet": flag("disable_duet", false)?,
+              "disable_stitch": flag("disable_stitch", false)?, "ai_label": flag("ai_label", true)?}))
+}
+
+/// The post options stored with an auto-published slot (validated when stored).
+pub(crate) fn post_options(auto: &Value) -> pusher_core::tiktok::PostOptions {
+    let flag = |k: &str, d: bool| auto[k].as_bool().unwrap_or(d);
+    pusher_core::tiktok::PostOptions {
+        privacy_level: auto["privacy_level"].as_str().unwrap_or("SELF_ONLY").to_owned(),
+        caption: auto["caption"].as_str().unwrap_or("").to_owned(),
+        disable_comment: flag("disable_comment", false),
+        disable_duet: flag("disable_duet", false),
+        disable_stitch: flag("disable_stitch", false),
+        ai_label: flag("ai_label", true),
+    }
+}
+
+/// Compose a variant's video project and take a slot for it, under the owner's
+/// rules. The one path for `variant.schedule` and for accepting a plan.
+pub(crate) fn schedule_variant(store: &Shared, id: i64, account_id: i64, at: i64, local_hour: u8, auto: Option<Value>, now: i64) -> Result<Value, String> {
+    if at < now - 60 {
+        return Err("Pick a time in the future.".into());
+    }
+    let (variant, template, account) = {
+        let st = lock(store);
+        let v = st.get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
+        if v.status != "approved" {
+            return Err(match v.status.as_str() {
+                "draft" => "Approve the variant first.".to_owned(),
+                other => format!("This variant is {other}; only an approved one can be scheduled."),
+            });
+        }
+        let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
+        let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+        (v, t, a)
+    };
+    let pick = |key: &str| variant.brief[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let mut media: Vec<std::path::PathBuf> = pick("media").into_iter().map(Into::into).collect();
+    if media.is_empty() {
+        media = template.media.iter().map(std::path::PathBuf::from).collect(); // the model picked none: use the template's own
+    }
+    let dir = data_dir()?;
+    let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
+    std::fs::create_dir_all(dir.join("renders")).map_err(|e| e.to_string())?;
+    let new = pusher_core::slots::NewSlot { account: account.handle.clone(), at, local_hour, title: variant.title.clone(), project_dir: project.clone(), output: dir.join("renders").join(format!("variant-{id}-{at}.mp4")) };
+    let outcome = (|| -> Result<i64, String> {
+        new.validate()?;
+        let st = lock(store);
+        let existing = st.list_slots().map_err(|e| e.to_string())?;
+        pusher_core::slots::check_rules(&RULES, &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
+        let slot = st.add_slot(&new).map_err(|e| e.to_string())?;
+        if let Some(a) = &auto {
+            st.set_slot_auto_publish(slot, Some(a))?;
+        }
+        st.link_variant_slot(id, slot)?;
+        Ok(slot)
+    })();
+    match outcome {
+        Ok(slot) => Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle})),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&project);
+            Err(e)
+        }
+    }
+}
+
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
@@ -301,12 +389,13 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 31] = [
+    const OURS: [&str; 36] = [
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
         "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
         "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
+        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -565,50 +654,70 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                           "duet_disabled": i.duet_disabled, "stitch_disabled": i.stitch_disabled, "max_duration_sec": i.max_duration_sec}))
             }
             "variant.schedule" => {
-                only(o, &["id", "account_id", "at", "local_hour"])?;
-                let (id, account_id, at) = (int(o, "id")?, int(o, "account_id")?, int(o, "at")?);
+                only(o, &["id", "account_id", "at", "local_hour", "auto_publish"])?;
                 let local_hour = u8::try_from(int(o, "local_hour")?).ok().filter(|h| *h <= 23).ok_or("local_hour must be 0-23")?;
-                if at < clock() - 60 {
-                    return Err("Pick a time in the future.".into());
-                }
-                let (variant, template, account) = {
-                    let st = lock(store);
-                    let v = st.get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
-                    if v.status != "approved" {
-                        return Err(match v.status.as_str() {
-                            "draft" => "Approve the variant first.".to_owned(),
-                            other => format!("This variant is {other}; only an approved one can be scheduled."),
-                        });
-                    }
-                    let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
-                    let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
-                    (v, t, a)
+                let auto = match o.get("auto_publish") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(parse_auto_publish(v)?),
                 };
-                let pick = |key: &str| variant.brief[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-                let mut media: Vec<std::path::PathBuf> = pick("media").into_iter().map(Into::into).collect();
-                if media.is_empty() {
-                    media = template.media.iter().map(std::path::PathBuf::from).collect(); // the model picked none: use the template's own
+                schedule_variant(store, int(o, "id")?, int(o, "account_id")?, int(o, "at")?, local_hour, auto, clock())
+            }
+            "slot.set_auto_publish" => {
+                only(o, &["id", "auto_publish"])?;
+                let auto = match o.get("auto_publish").ok_or("auto_publish must be an object or null")? {
+                    Value::Null => None,
+                    v => Some(parse_auto_publish(v)?),
+                };
+                lock(store).set_slot_auto_publish(int(o, "id")?, auto.as_ref()).map(|()| json!({}))
+            }
+            "slots.overview" => {
+                only(o, &["from", "to"])?;
+                let (from, to) = (o.get("from").and_then(Value::as_i64), o.get("to").and_then(Value::as_i64));
+                let st = lock(store);
+                let rows = st.list_slots().map_err(|e| e.to_string())?.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(|s| {
+                    let variant = st.variant_for_slot(s.id).ok().flatten();
+                    let template = variant.as_ref().and_then(|v| st.get_template(v.template_id).ok().flatten());
+                    let publish = st.latest_publish(s.id).ok().flatten();
+                    json!({"id": s.id, "account": s.account, "at": s.at, "local_hour": s.local_hour, "title": s.title, "state": s.state.as_str(),
+                           "reason": s.reason, "output": s.output, "output_exists": s.output.is_file(),
+                           "variant_id": variant.as_ref().map(|v| v.id), "variant_title": variant.as_ref().map(|v| v.title.clone()),
+                           "template_name": template.map(|t| t.name), "auto_publish": st.slot_auto_publish(s.id).ok().flatten(),
+                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy}))})
+                }).collect::<Vec<_>>();
+                Ok(json!({"slots": rows}))
+            }
+            "chat.plan" => {
+                only(o, &["message", "time_zone"])?;
+                let message = text(o, "message")?.trim().to_owned();
+                if message.is_empty() || message.chars().count() > crate::planner::MAX_MESSAGE {
+                    return Err(format!("The message must be 1-{} characters.", crate::planner::MAX_MESSAGE));
                 }
-                let dir = data_dir()?;
-                let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
-                std::fs::create_dir_all(dir.join("renders")).map_err(|e| e.to_string())?;
-                let new = pusher_core::slots::NewSlot { account: account.handle.clone(), at, local_hour, title: variant.title.clone(), project_dir: project.clone(), output: dir.join("renders").join(format!("variant-{id}-{at}.mp4")) };
-                let outcome = (|| -> Result<i64, String> {
-                    new.validate()?;
-                    let st = lock(store);
-                    let existing = st.list_slots().map_err(|e| e.to_string())?;
-                    pusher_core::slots::check_rules(&[pusher_core::slots::Rule::NeverSameHourTwiceInRow], &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
-                    let slot = st.add_slot(&new).map_err(|e| e.to_string())?;
-                    st.link_variant_slot(id, slot)?;
-                    Ok(slot)
-                })();
-                match outcome {
-                    Ok(slot) => Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle})),
-                    Err(e) => {
-                        let _ = std::fs::remove_dir_all(&project);
-                        Err(e)
-                    }
+                let zone = text(o, "time_zone")?.trim().to_owned();
+                crate::planner::parse_zone(&zone)?;
+                let a = assignment_for(store, Role::Planner)?;
+                let job = {
+                    let s = lock(store);
+                    let job = s.create_ai_job("chat_plan", None, clock()).map_err(|e| e.to_string())?;
+                    let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, "Planning the calendar");
+                    s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
+                    job
+                };
+                let (store, runner) = (store.clone(), runner.clone());
+                spawn(move || crate::planner::run_plan(&store, runner.as_ref(), job, &message, &zone, crate::scheduler::unix_now));
+                Ok(json!({"job": job}))
+            }
+            "plan.get" => {
+                only(o, &["job"])?;
+                crate::planner::plan_json(store, int(o, "job")?)
+            }
+            "plan.accept" => {
+                only(o, &["job", "indexes"])?;
+                let indexes: Vec<usize> = o.get("indexes").and_then(Value::as_array).ok_or("indexes must be a list")?
+                    .iter().map(|v| v.as_u64().map(|n| n as usize).ok_or("indexes must be non-negative integers")).collect::<Result<_, _>>()?;
+                if indexes.len() > crate::planner::MAX_PROPOSALS {
+                    return Err(format!("At most {} indexes.", crate::planner::MAX_PROPOSALS));
                 }
+                crate::planner::accept(store, int(o, "job")?, &indexes, clock())
             }
             "variant.unschedule" => {
                 only(o, &["id"])?;
@@ -1012,6 +1121,297 @@ mod tests {
         assert!(call(&s, &fake, "slot.publish", json!({"id": 1, "privacy_level": "SELF_ONLY"})).unwrap_err().contains("no such slot"));
         assert_eq!(call(&s, &fake, "publish.status", json!({"slot_id": 1})).unwrap()["status"], "none");
         assert!(call(&s, &fake, "account.creator_info", json!({"id": 1})).is_err(), "an account that is not linked has no creator info");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------- auto-publish & overview --
+
+    const AUTO: fn() -> Value = || json!({"privacy_level": "SELF_ONLY", "caption": "hola", "ai_label": false});
+
+    #[test]
+    fn auto_publish_is_validated_stored_with_the_slot_and_only_changes_while_planned_or_ready() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("auto");
+        let fake = Fake::new(vec![]);
+        let at = crate::scheduler::unix_now() + 86_400;
+        let v = approved_variant(&s, t, "Auto", "hook", json!([]));
+        let schedule = |auto: Value| call(&s, &fake, "variant.schedule", json!({"id": v, "account_id": account, "at": at, "local_hour": 18, "auto_publish": auto}));
+        assert_eq!(schedule(json!({"privacy_level": "EVERYONE"})).unwrap_err(), "Choose who can see the post.");
+        assert!(schedule(json!({"caption": "x"})).unwrap_err().contains("privacy_level must be a string"));
+        assert!(schedule(json!({"privacy_level": "SELF_ONLY", "caption": "a".repeat(2201)})).unwrap_err().contains("2200"));
+        assert!(schedule(json!({"privacy_level": "SELF_ONLY", "bogus": 1})).unwrap_err().contains("unknown field"));
+        assert!(schedule(json!({"privacy_level": "SELF_ONLY", "ai_label": "yes"})).unwrap_err().contains("ai_label must be true or false"));
+        // 2200 UTF-16 units is the limit: an emoji counts as two.
+        assert!(schedule(json!({"privacy_level": "SELF_ONLY", "caption": "😀".repeat(1101)})).is_err());
+        assert!(lock(&s).list_slots().unwrap().is_empty(), "a rejected consent leaves nothing behind");
+        let slot = schedule(AUTO()).unwrap()["slot_id"].as_i64().unwrap();
+        let stored = lock(&s).slot_auto_publish(slot).unwrap().unwrap();
+        assert_eq!(stored, json!({"privacy_level": "SELF_ONLY", "caption": "hola", "disable_comment": false, "disable_duet": false, "disable_stitch": false, "ai_label": false}));
+        // Absent = manual, as before.
+        let w = approved_variant(&s, t, "Manual", "h", json!([]));
+        let manual = call(&s, &fake, "variant.schedule", json!({"id": w, "account_id": account, "at": at + 90_000, "local_hour": 19})).unwrap()["slot_id"].as_i64().unwrap();
+        assert!(lock(&s).slot_auto_publish(manual).unwrap().is_none());
+
+        // Setting and clearing.
+        assert_eq!(call(&s, &fake, "slot.set_auto_publish", json!({"id": manual, "auto_publish": {"privacy_level": "PUBLIC_TO_EVERYONE"}})).unwrap(), json!({}));
+        assert_eq!(lock(&s).slot_auto_publish(manual).unwrap().unwrap()["ai_label"], json!(true), "the AI label defaults on");
+        assert!(call(&s, &fake, "slot.set_auto_publish", json!({"id": manual, "auto_publish": {"privacy_level": "nope"}})).is_err());
+        assert!(lock(&s).slot_auto_publish(manual).unwrap().is_some(), "a rejected change keeps the old consent");
+        assert!(call(&s, &fake, "slot.set_auto_publish", json!({"id": manual})).is_err(), "null must be explicit");
+        call(&s, &fake, "slot.set_auto_publish", json!({"id": manual, "auto_publish": null})).unwrap();
+        assert!(lock(&s).slot_auto_publish(manual).unwrap().is_none());
+        assert!(call(&s, &fake, "slot.set_auto_publish", json!({"id": 999, "auto_publish": null})).unwrap_err().contains("no such slot"));
+        lock(&s).transition_slot(manual, pusher_core::slots::SlotState::Cancelled, None).unwrap();
+        assert!(call(&s, &fake, "slot.set_auto_publish", json!({"id": manual, "auto_publish": AUTO()})).unwrap_err().contains("planned or ready"));
+        assert!(lock(&s).slot_auto_publish(manual).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_overview_joins_slots_with_their_variant_template_and_latest_publish() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("overview");
+        let fake = Fake::new(vec![]);
+        let at = crate::scheduler::unix_now() + 86_400;
+        let v = approved_variant(&s, t, "Neon", "hook", json!([]));
+        let slot = call(&s, &fake, "variant.schedule", json!({"id": v, "account_id": account, "at": at + 3600, "local_hour": 18, "auto_publish": AUTO()})).unwrap()["slot_id"].as_i64().unwrap();
+        // A slot made by hand has no variant, and sorts before the other by time.
+        lock(&s).add_slot(&pusher_core::slots::NewSlot { account: "@cuenta".into(), at, local_hour: 9, title: "By hand".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        let all = call(&s, &fake, "slots.overview", json!({})).unwrap();
+        let rows = all["slots"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["By hand", "Neon"]);
+        let hand = &rows[0];
+        assert_eq!((hand["variant_id"].is_null(), hand["variant_title"].is_null(), hand["template_name"].is_null(), hand["auto_publish"].is_null(), hand["publish"].is_null()), (true, true, true, true, true));
+        assert_eq!((hand["account"].as_str(), hand["at"].as_i64(), hand["local_hour"].as_i64(), hand["state"].as_str(), hand["output"].as_str(), hand["output_exists"].as_bool()), (Some("@cuenta"), Some(at), Some(9), Some("planned"), Some("/o.mp4"), Some(false)));
+        let neon = &rows[1];
+        assert_eq!((neon["id"].as_i64(), neon["variant_id"].as_i64(), neon["variant_title"].as_str(), neon["template_name"].as_str()), (Some(slot), Some(v), Some("Neon"), Some("Night montage")));
+        assert_eq!(neon["auto_publish"]["privacy_level"], "SELF_ONLY");
+        assert!(neon["publish"].is_null() && neon["reason"].is_null());
+        // The latest attempt is joined in.
+        let acc = lock(&s).get_account(account).unwrap().unwrap().id;
+        let attempt = lock(&s).begin_publish(slot, acc, "SELF_ONLY", "c", 5).unwrap();
+        lock(&s).set_publish(attempt, "failed", None, Some("boom"), true, 6).unwrap();
+        let again = call(&s, &fake, "slots.overview", json!({"from": at + 1800})).unwrap();
+        assert_eq!(again["slots"].as_array().unwrap().len(), 1, "from filters by time");
+        assert_eq!(again["slots"][0]["publish"], json!({"status": "failed", "error": "boom", "retry": true, "privacy": "SELF_ONLY"}));
+        assert_eq!(call(&s, &fake, "slots.overview", json!({"to": at + 3600})).unwrap()["slots"].as_array().unwrap().len(), 1, "to is exclusive");
+        assert!(call(&s, &fake, "slots.overview", json!({"x": 1})).unwrap_err().contains("unknown field"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- planner --
+
+    /// `YYYY-MM-DD` for `days` from today in UTC.
+    fn day(days: i64) -> String {
+        let ts = jiff::Timestamp::from_second(crate::scheduler::unix_now() + days * 86_400).unwrap();
+        ts.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d").to_string()
+    }
+
+    fn plan_env(tag: &str, replies: Vec<Result<Value, ModelError>>) -> (Shared, Arc<Fake>, i64, Vec<i64>, std::path::PathBuf) {
+        let (s, t, account, dir) = variant_env(tag);
+        lock(&s).set_auth_state(account, "linked").unwrap();
+        assign(&s, Role::Planner, Provider::Claude, "sonnet");
+        let variants = ["One", "Two", "Three"].map(|n| approved_variant(&s, t, n, "hook", json!([]))).to_vec();
+        (s, Fake::new(replies), account, variants, dir)
+    }
+
+    fn plan_reply(reply: &str, items: &[(i64, i64, String, &str)]) -> Result<Value, ModelError> {
+        Ok(json!({"reply": reply, "proposals": items.iter().map(|(v, a, d, t)| json!({"variant_id": v, "account_id": a, "date": d, "time": t})).collect::<Vec<_>>()}))
+    }
+
+    fn run_plan_job(s: &Shared, fake: &Arc<Fake>, zone: &str) -> i64 {
+        let job = call(s, fake, "chat.plan", json!({"message": "post two videos next week", "time_zone": zone})).unwrap()["job"].as_i64().unwrap();
+        let done = wait_job(s, job);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        job
+    }
+
+    #[test]
+    fn chat_plan_needs_a_planner_model_and_a_real_time_zone_before_it_creates_a_job() {
+        let s = store();
+        let fake = Fake::new(vec![]);
+        assert!(call(&s, &fake, "chat.plan", json!({"message": "hi", "time_zone": "Europe/Madrid"})).unwrap_err().contains("No model is assigned to Planner"));
+        assign(&s, Role::Planner, Provider::Claude, "sonnet");
+        assert!(call(&s, &fake, "chat.plan", json!({"message": "hi", "time_zone": "Mars/Olympus"})).unwrap_err().contains("Unknown time zone"));
+        assert!(call(&s, &fake, "chat.plan", json!({"message": "hi", "time_zone": ""})).is_err());
+        assert!(call(&s, &fake, "chat.plan", json!({"message": "  ", "time_zone": "UTC"})).is_err());
+        assert!(call(&s, &fake, "chat.plan", json!({"message": "hi", "time_zone": "UTC", "x": 1})).unwrap_err().contains("unknown field"));
+        assert!(lock(&s).get_ai_job(1).unwrap().is_none(), "no job was created by any refused request");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn local_times_become_instants_and_gaps_folds_and_malformed_input_are_refused() {
+        let madrid = crate::planner::parse_zone("Europe/Madrid").unwrap();
+        assert_eq!(crate::planner::local_to_utc(&madrid, "2099-01-15", "10:00").unwrap(), (4_072_150_800, 10), "CET is UTC+1");
+        let summer = crate::planner::local_to_utc(&madrid, "2099-07-15", "10:00").unwrap().0;
+        assert_eq!(summer, 4_072_150_800 + (181 * 86_400) - 3600, "CEST is UTC+2");
+        assert!(crate::planner::local_to_utc(&madrid, "2099-03-29", "02:30").unwrap_err().contains("daylight-saving"), "02:30 does not exist when the clocks jump");
+        assert!(crate::planner::local_to_utc(&madrid, "2099-10-25", "02:30").unwrap_err().contains("daylight-saving"), "02:30 happens twice when they go back");
+        assert!(crate::planner::local_to_utc(&madrid, "2099-02-30", "10:00").is_err());
+        assert!(crate::planner::local_to_utc(&madrid, "2099-1-5", "10:00").unwrap_err().contains("YYYY-MM-DD"));
+        assert!(crate::planner::local_to_utc(&madrid, "2099-01-15", "25:00").unwrap_err().contains("HH:MM"));
+        assert!(crate::planner::local_to_utc(&madrid, "2099-01-15", "9:00").unwrap_err().contains("HH:MM"));
+    }
+
+    #[test]
+    fn a_plan_is_validated_per_proposal_and_a_rule_clash_makes_the_model_correct_it() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t0, account, dir) = {
+            let (s, _f, account, v, dir) = plan_env("plan-a", vec![]);
+            (s, v, account, dir)
+        };
+        let (d1, d2, d3) = (day(10), day(11), day(12));
+        // First answer: the second video repeats 18:00 on the same account right after the first.
+        let first = plan_reply("Two evening posts.", &[(t0[0], account, d1.clone(), "18:00"), (t0[1], account, d2.clone(), "18:00"), (t0[2], account, d3.clone(), "09:15")]);
+        let second = plan_reply("Moved the second to 19:30.", &[(t0[0], account, d1.clone(), "18:00"), (t0[1], account, d2.clone(), "19:30"), (t0[2], account, d3.clone(), "09:15")]);
+        let fake = Fake::new(vec![first, second]);
+        let job = run_plan_job(&s, &fake, "UTC");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "one correction round");
+        let seen = fake.seen.lock().unwrap().clone();
+        assert!(seen[0].2.contains("Current local date and time in UTC") && seen[0].2.contains("@cuenta") && seen[0].2.contains("post two videos next week"), "{}", seen[0].2);
+        assert!(seen[0].2.contains("\"One\"") && seen[0].2.contains("Night montage") && seen[0].2.contains("same hour"), "approved variants and the owner's rule are in the prompt");
+        assert!(seen[1].2.contains("rejected") && seen[1].2.contains("18:00") && seen[1].2.contains(&format!("variant {} on account {account} at {d2} 18:00", t0[1])), "the model is told why: {}", seen[1].2);
+        assert!(seen[0].3 && seen[1].3, "both calls carry the schema");
+        let rows = lock(&s).usage_summary(0).unwrap();
+        assert_eq!(rows.iter().map(|r| r.calls).sum::<i64>(), 2, "usage is recorded for both calls");
+        assert_eq!(rows[0].role, "planner");
+
+        let got = call(&s, &fake, "plan.get", json!({"job": job})).unwrap();
+        assert_eq!(got["reply"], "Moved the second to 19:30.");
+        let items = got["proposals"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|p| p["ok"] == json!(true) && p["reason"].is_null()));
+        assert_eq!(items[1]["local"], format!("{d2} 19:30"));
+        assert_eq!((items[1]["variant_title"].as_str(), items[1]["account"].as_str(), items[1]["local_hour"].as_i64(), items[1]["variant_id"].as_i64(), items[1]["account_id"].as_i64()), (Some("Two"), Some("@cuenta"), Some(19), Some(t0[1]), Some(account)));
+        let at = items[1]["at"].as_i64().unwrap();
+        assert_eq!(crate::planner::local_to_utc(&jiff::tz::TimeZone::UTC, &d2, "19:30").unwrap().0, at);
+        assert!(items[1].get("rule").is_none() && items[1].get("slot_id").is_none(), "internal fields do not leak");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_proposal_the_model_does_not_fix_stays_rejected_with_its_reason_after_one_round_only() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _f, account, v, dir) = plan_env("plan-b", vec![]);
+        let (d1, d2) = (day(10), day(11));
+        let bad = || plan_reply("r", &[(v[0], account, d1.clone(), "18:00"), (v[1], account, d2.clone(), "18:00")]);
+        let fake = Fake::new(vec![bad(), bad(), plan_reply("never asked", &[])]);
+        let job = run_plan_job(&s, &fake, "UTC");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "never a second correction");
+        let got = call(&s, &fake, "plan.get", json!({"job": job})).unwrap();
+        assert_eq!(got["proposals"][0]["ok"], json!(true));
+        assert_eq!(got["proposals"][1]["ok"], json!(false));
+        assert!(got["proposals"][1]["reason"].as_str().unwrap().starts_with("rule never_same_hour_twice_in_row"), "{got}");
+        // A failing correction call keeps the first verdicts and says so.
+        let fake = Fake::new(vec![bad(), Err(ModelError::Failed("timeout".into()))]);
+        let job = run_plan_job(&s, &fake, "UTC");
+        let got = call(&s, &fake, "plan.get", json!({"job": job})).unwrap();
+        assert!(got["reply"].as_str().unwrap().contains("correction attempt failed"), "{got}");
+        assert_eq!(got["proposals"][1]["ok"], json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn past_times_gaps_unknown_ids_and_unapproved_variants_are_rejected_without_a_correction_round() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, account, v, dir) = plan_env("plan-c", vec![]);
+        let tpl = t_of(&s, v[0]);
+        let draft = lock(&s).add_variants(tpl, &[("Draft".into(), json!({"hook": "h"}))], 1).unwrap()[0];
+        let items = [
+            (v[0], account, day(-2), "10:00"),                       // 0 past
+            (v[1], account, "2099-03-29".to_owned(), "02:30"),       // 1 DST gap (Madrid)
+            (999, account, day(10), "10:00"),                        // 2 unknown variant
+            (v[2], 999, day(10), "10:00"),                           // 3 unknown account
+            (draft, account, day(10), "10:00"),                      // 4 not approved
+            (v[0], account, "2099-10-25".to_owned(), "02:30"),       // 5 fold
+            (v[0], account, "next friday".to_owned(), "noon"),       // 6 nonsense
+            (v[1], account, "2099-01-15".to_owned(), "10:00"),       // 7 fine
+            (v[1], account, "2099-01-16".to_owned(), "11:00"),       // 8 same variant twice
+        ];
+        let fake = Fake::new(vec![plan_reply("r", &items), plan_reply("must not be asked", &[])]);
+        let job = run_plan_job(&s, &fake, "Europe/Madrid");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "none of these is an owner-rule rejection");
+        let got = call(&s, &fake, "plan.get", json!({"job": job})).unwrap();
+        let p = got["proposals"].as_array().unwrap();
+        let why = |i: usize| p[i]["reason"].as_str().unwrap_or("").to_owned();
+        assert!(why(0).contains("in the past"), "{}", why(0));
+        assert!(why(1).contains("daylight-saving"), "{}", why(1));
+        assert_eq!(why(2), "There is no variant 999.");
+        assert_eq!(why(3), "There is no account 999.");
+        assert!(why(4).contains("only an approved variant"), "{}", why(4));
+        assert!(why(5).contains("daylight-saving"));
+        assert!(why(6).contains("YYYY-MM-DD"));
+        assert!(why(8).contains("already used earlier in this plan"), "{}", why(8));
+        assert_eq!(p.iter().map(|x| x["ok"].as_bool().unwrap()).collect::<Vec<_>>(), [false, false, false, false, false, false, false, true, false]);
+        assert_eq!(p[7]["at"].as_i64(), Some(4_072_150_800));
+        assert!(p[1]["at"].is_null() && p[2]["variant_title"] == "", "unresolved items carry no instant or title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn t_of(s: &Shared, variant: i64) -> i64 {
+        lock(s).get_variant(variant).unwrap().unwrap().template_id
+    }
+
+    #[test]
+    fn a_bad_answer_or_a_failing_model_fails_the_job_with_the_reason_and_stores_no_plan() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _f, account, v, dir) = plan_env("plan-d", vec![]);
+        let many: Vec<(i64, i64, String, &str)> = (0..21).map(|i| (v[0], account, day(10 + i), "10:00")).collect();
+        for reply in [Ok(json!({"reply": "x"})), plan_reply("x", &many), Err(ModelError::Failed("offline".into()))] {
+            let fake = Fake::new(vec![reply]);
+            let job = call(&s, &fake, "chat.plan", json!({"message": "go", "time_zone": "UTC"})).unwrap()["job"].as_i64().unwrap();
+            let done = wait_job(&s, job);
+            assert_eq!(done.state, "failed");
+            assert!(call(&s, &fake, "plan.get", json!({"job": job})).unwrap_err().starts_with("The plan failed:"));
+            assert!(lock(&s).get_plan(job).unwrap().is_none());
+        }
+        assert!(call(&s, &Fake::new(vec![]), "plan.get", json!({"job": 999})).unwrap_err().contains("no such plan"));
+        let other = lock(&s).create_ai_job("analyze_template", Some(1), 1).unwrap();
+        assert!(call(&s, &Fake::new(vec![]), "plan.get", json!({"job": other})).unwrap_err().contains("no such plan"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accepting_schedules_through_variant_schedule_once_per_proposal_and_rechecks_the_rules() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _f, account, v, dir) = plan_env("plan-e", vec![]);
+        let (d1, d2) = (day(10), day(11));
+        let fake = Fake::new(vec![plan_reply("r", &[(v[0], account, d1.clone(), "18:00"), (999, account, d1.clone(), "10:00"), (v[1], account, d2.clone(), "20:00")])]);
+        let job = run_plan_job(&s, &fake, "UTC");
+        let none = call(&s, &fake, "plan.accept", json!({"job": job, "indexes": []})).unwrap();
+        assert_eq!(none["results"], json!([]));
+        assert!(lock(&s).list_slots().unwrap().is_empty());
+        let r = call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [0, 1, 7, 0]})).unwrap();
+        let res = r["results"].as_array().unwrap();
+        assert_eq!((res[0]["index"].as_i64(), res[0]["ok"].as_bool(), res[0]["reason"].is_null()), (Some(0), Some(true), true));
+        let slot = res[0]["slot_id"].as_i64().unwrap();
+        assert_eq!((res[1]["ok"].as_bool(), res[1]["slot_id"].is_null(), res[1]["reason"].as_str()), (Some(false), true, Some("There is no variant 999.")));
+        assert_eq!((res[2]["ok"].as_bool(), res[2]["reason"].as_str()), (Some(false), Some("There is no proposal 7.")));
+        assert_eq!((res[3]["ok"].as_bool(), res[3]["slot_id"].as_i64()), (Some(false), Some(slot)), "the same proposal is not scheduled twice");
+        assert!(res[3]["reason"].as_str().unwrap().contains("already scheduled"));
+        // The slot is the one variant.schedule would have made.
+        let sl = lock(&s).get_slot(slot).unwrap().unwrap();
+        let at = crate::planner::local_to_utc(&jiff::tz::TimeZone::UTC, &d1, "18:00").unwrap().0;
+        assert_eq!((sl.at, sl.local_hour, sl.account.as_str(), sl.title.as_str(), sl.state), (at, 18, "@cuenta", "One", pusher_core::slots::SlotState::Planned));
+        assert!(sl.project_dir.join("index.html").is_file());
+        let variant = lock(&s).get_variant(v[0]).unwrap().unwrap();
+        assert_eq!((variant.status.as_str(), variant.slot_id), ("scheduled", Some(slot)));
+        assert!(lock(&s).slot_auto_publish(slot).unwrap().is_none(), "a plan never opts into automatic publishing");
+        // Asking again, even across calls, creates nothing new.
+        let again = call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [0]})).unwrap();
+        assert_eq!(again["results"][0]["ok"], json!(false));
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
+
+        // Between the plan and the accept the owner scheduled the same hour next to proposal 2: the rule is checked again.
+        lock(&s).add_slot(&pusher_core::slots::NewSlot { account: "@cuenta".into(), at: at + 86_400 + 3600, local_hour: 20, title: "Manual".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        let late = call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [2]})).unwrap();
+        assert_eq!(late["results"][0]["ok"], json!(false));
+        assert!(late["results"][0]["reason"].as_str().unwrap().starts_with("rule never_same_hour_twice_in_row"), "{late}");
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 2, "nothing was added by the refused one");
+        assert!(call(&s, &fake, "plan.accept", json!({"job": 999, "indexes": [0]})).unwrap_err().contains("no such plan"));
+        assert!(call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [-1]})).is_err());
+        assert!(call(&s, &fake, "plan.accept", json!({"job": job})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@ mod compose;
 mod control;
 mod flow;
 mod hyperframes;
+mod planner;
 mod publish;
 mod runner;
 mod scheduler;
@@ -97,9 +98,9 @@ fn main() -> ExitCode {
     let renderer = HyperFramesRenderer::new(cli);
     loop {
         match scheduler::tick(&store, scheduler::unix_now(), pusher_core::slots::DEFAULT_LEAD_SECS) {
-            Ok(p) if p.started + p.missed + p.synced > 0 => println!(
-                "pusherd: slots: {} started, {} missed, {} updated",
-                p.started, p.missed, p.synced
+            Ok(p) if p.started + p.missed + p.synced + p.published > 0 => println!(
+                "pusherd: slots: {} started, {} missed, {} updated, {} publishing",
+                p.started, p.missed, p.synced, p.published
             ),
             Ok(_) => {}
             Err(e) => eprintln!("pusherd: scheduler error: {e}"),

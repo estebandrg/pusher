@@ -146,6 +146,13 @@ impl Rule {
         }
     }
 
+    /// The rule in the owner's words, for the planner's prompt.
+    pub fn description(self) -> &'static str {
+        match self {
+            Rule::NeverSameHourTwiceInRow => "Never post at the same hour of day twice in a row on the same account (consecutive posts of one account must be at different hours).",
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         [Rule::NeverSameHourTwiceInRow].into_iter().find(|r| r.name() == name)
     }

@@ -3875,6 +3875,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "jiff",
+ "pusher-core",
  "serde_json",
 ]
 
@@ -3882,6 +3883,7 @@ dependencies = [
 name = "pusherd"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "pusher-core",
  "rusqlite",
  "serde_json",

@@ -10,6 +10,7 @@ use std::path::Path;
 
 mod accounts;
 mod ai;
+mod plans;
 mod publish;
 pub use accounts::Account;
 pub use publish::Publish;
@@ -50,6 +51,20 @@ CREATE TABLE IF NOT EXISTS slots (
 CREATE INDEX IF NOT EXISTS slots_at ON slots(at, id);
 ";
 
+/// Columns added to `slots` after the first release; existing databases gain
+/// them in place. `auto_publish` is the owner's consent to post at the slot's
+/// time (JSON, NULL = manual); `auto_tried_at` records that the automatic
+/// attempt was made, so it happens once.
+fn migrate_slots(conn: &Connection) -> rusqlite::Result<()> {
+    let have: Vec<String> = conn.prepare("PRAGMA table_info(slots)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    for (name, ty) in [("auto_publish", "TEXT"), ("auto_tried_at", "INTEGER")] {
+        if !have.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE slots ADD COLUMN {name} {ty}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Self::init(Connection::open(path)?)
@@ -65,7 +80,9 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate_slots(&conn)?;
         conn.execute_batch(ai::SCHEMA)?;
+        conn.execute_batch(plans::SCHEMA)?;
         conn.execute_batch(accounts::SCHEMA)?;
         accounts::migrate(&conn)?;
         conn.execute_batch(publish::SCHEMA)?;
@@ -224,11 +241,45 @@ impl Store {
         // A missed or failed slot goes back to planned so the scheduler can pick it up.
         self.conn
             .execute(
-                "UPDATE slots SET at = ?2, local_hour = ?3, state = 'planned', reason = NULL, job_id = NULL WHERE id = ?1",
+                "UPDATE slots SET at = ?2, local_hour = ?3, state = 'planned', reason = NULL, job_id = NULL, auto_tried_at = NULL WHERE id = ?1",
                 params![id, at, local_hour],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// The consent to post this slot automatically, if the owner gave one.
+    pub fn slot_auto_publish(&self, id: i64) -> rusqlite::Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self.conn.query_row("SELECT auto_publish FROM slots WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        Ok(raw.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
+    /// Set or clear automatic publishing. Only while the slot has not gone out
+    /// (planned or ready). Setting it again re-arms the single attempt.
+    pub fn set_slot_auto_publish(&self, id: i64, auto: Option<&serde_json::Value>) -> Result<(), String> {
+        let slot = self.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
+        if !matches!(slot.state, SlotState::Planned | SlotState::Ready) {
+            return Err(format!("Automatic publishing can only change while the slot is planned or ready; this one is {}.", slot.state.as_str()));
+        }
+        let text = auto.map(|v| v.to_string());
+        self.conn
+            .execute("UPDATE slots SET auto_publish = ?2, auto_tried_at = NULL WHERE id = ?1", params![id, text])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ready slots that carry consent and have not had their automatic attempt yet.
+    pub fn auto_publish_due(&self) -> rusqlite::Result<Vec<(Slot, serde_json::Value)>> {
+        let sql = format!("SELECT {}, auto_publish FROM slots WHERE state = 'ready' AND auto_publish IS NOT NULL AND auto_tried_at IS NULL ORDER BY at, id", Self::SLOT_COLUMNS);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| Ok((Self::slot_from(r)?, r.get::<_, String>(10)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(s, t)| serde_json::from_str(&t).ok().map(|v| (s, v))).collect())
+    }
+
+    /// Record that the automatic attempt was made (and why it could not start, if so).
+    pub fn mark_auto_tried(&self, id: i64, now: i64, failure: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE slots SET auto_tried_at = ?2, reason = COALESCE(?3, reason) WHERE id = ?1", params![id, now, failure])?;
+        Ok(())
     }
 
     /// Enqueue the slot's render and mark it `creating` in ONE transaction, so a
