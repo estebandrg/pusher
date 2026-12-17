@@ -316,6 +316,7 @@ impl PusherApp {
             app.go(page, cx);
         }
         Self::studio_demo_switch(cx);
+        Self::start_board_tick(cx);
         if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
             app.toggle_media(cx);
         }
@@ -1590,7 +1591,7 @@ impl Render for PusherApp {
             Page::Chat => self.chat_view(&frame, focused, layout.composer < 580.0, cx),
             Page::Calendar => self.calendar_view(&frame, cx),
             Page::Posts => self.posts_view(&frame, cx),
-            Page::Accounts => self.accounts_view(&frame, cx),
+            Page::Accounts => self.accounts_view(&frame, layout.composer < 700.0, cx),
             Page::Workspace => self.workspace_view(&frame, cx),
             Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
             Page::Studio => self.studio_view(&frame, layout.composer < 700.0, cx),

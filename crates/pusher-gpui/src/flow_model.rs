@@ -129,6 +129,102 @@ pub fn parse_roles(reply: &Value) -> Vec<(String, String)> {
     reply["roles"].as_array().into_iter().flatten().map(|r| (text(r, "role"), text(r, "label"))).collect()
 }
 
+// ---------------------------------------------------------- board, accounts --
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardJobView {
+    pub id: i64,
+    pub state: String,
+    pub error: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub label: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardColumn {
+    pub role: String,
+    pub active: Vec<BoardJobView>,
+    pub recent: Vec<BoardJobView>,
+}
+
+fn board_job(j: &Value) -> Option<BoardJobView> {
+    Some(BoardJobView {
+        id: j.get("id")?.as_i64()?,
+        state: text(j, "state"),
+        error: j.get("error").and_then(Value::as_str).map(str::to_owned),
+        provider: text(j, "provider"),
+        model: text(j, "model"),
+        label: text(j, "label"),
+        created_at: j.get("created_at").and_then(Value::as_i64).unwrap_or(0),
+        updated_at: j.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+pub fn parse_board(reply: &Value) -> Vec<BoardColumn> {
+    reply["columns"].as_array().into_iter().flatten().map(|c| BoardColumn {
+        role: text(c, "role"),
+        active: c["active"].as_array().into_iter().flatten().filter_map(board_job).collect(),
+        recent: c["recent"].as_array().into_iter().flatten().filter_map(board_job).collect(),
+    }).collect()
+}
+
+/// "12 s", "3 min", "2 h": how long ago, coarse on purpose.
+pub fn ago(now: i64, then: i64) -> String {
+    let d = (now - then).max(0);
+    match d {
+        d if d < 60 => format!("{d} s"),
+        d if d < 3600 => format!("{} min", d / 60),
+        d if d < 86_400 => format!("{} h", d / 3600),
+        d => format!("{} d", d / 86_400),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountView {
+    pub id: i64,
+    pub handle: String,
+    pub note: String,
+    pub hue: i64,
+    pub auth_state: String,
+    pub has_credentials: bool,
+}
+
+pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
+    reply["accounts"].as_array().into_iter().flatten().filter_map(|a| {
+        Some(AccountView {
+            id: a.get("id")?.as_i64()?,
+            handle: text(a, "handle"),
+            note: text(a, "note"),
+            hue: a.get("hue").and_then(Value::as_i64).unwrap_or(0),
+            auth_state: text(a, "auth_state"),
+            has_credentials: a.get("has_credentials").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }).collect()
+}
+
+/// What an account's connection can honestly claim today.
+pub fn auth_label(state: &str, has_credentials: bool) -> (&'static str, u32) {
+    use crate::tokens::{PEACH, SKY_BLUE};
+    match (state, has_credentials) {
+        ("configured", true) => ("Keys saved · authorization pending", SKY_BLUE),
+        ("configured", false) => ("Keys missing", PEACH),
+        _ => ("Not configured", PEACH),
+    }
+}
+
+/// One initial for the avatar.
+pub fn initial(handle: &str) -> String {
+    handle.trim_start_matches('@').chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
+}
+
+/// A secret shown as dots, never as text.
+pub fn masked(secret: &str) -> String {
+    "•".repeat(secret.chars().count().min(40))
+}
+
 // ---------------------------------------------------------------- charts --
 
 #[derive(Debug, Clone, PartialEq)]
@@ -467,5 +563,29 @@ mod tests {
         assert_eq!(day_label(0), "1970-01-01");
         assert_eq!(day_label(20_438), "2025-12-16");
         assert_eq!(short_day(20_438), "12-16");
+    }
+
+    #[test]
+    fn the_board_parses_columns_and_ages_are_coarse() {
+        let b = parse_board(&json!({"columns": [
+            {"role": "template_analyst", "active": [{"id": 3, "state": "running", "provider": "claude", "model": "haiku", "label": "Analysing “T”", "created_at": 100, "updated_at": 101}],
+             "recent": [{"id": 2, "state": "failed", "error": "timeout", "provider": "opencode", "model": "m", "label": "x", "created_at": 1, "updated_at": 2}, {"state": "no id"}]}]}));
+        assert_eq!((b.len(), b[0].active[0].label.as_str(), b[0].recent.len(), b[0].recent[0].error.as_deref()), (1, "Analysing “T”", 1, Some("timeout")));
+        assert_eq!([ago(100, 90), ago(100, 100), ago(100, 200), ago(7300, 100), ago(200_000, 100)], ["10 s", "0 s", "0 s", "2 h", "2 d"]);
+        assert_eq!(ago(5000, 4700), "5 min");
+    }
+
+    #[test]
+    fn accounts_parse_and_never_claim_a_link_that_does_not_exist() {
+        let a = parse_accounts(&json!({"accounts": [{"id": 1, "handle": "@cuenta.uno", "note": "main", "hue": 2, "auth_state": "configured", "has_credentials": true}, {"handle": "no id"}]}));
+        assert_eq!((a.len(), a[0].hue, a[0].has_credentials), (1, 2, true));
+        assert_eq!(auth_label("configured", true).0, "Keys saved · authorization pending");
+        assert_eq!(auth_label("configured", false).0, "Keys missing");
+        assert_eq!(auth_label("not_configured", false).0, "Not configured");
+        assert!(["Linked", "Connected"].iter().all(|w| !auth_label("configured", true).0.contains(w)));
+        assert_eq!((initial("@cuenta"), initial("ñandú"), initial("@")), ("C".into(), "Ñ".into(), "?".into()));
+        assert_eq!(masked("abc123"), "••••••");
+        assert!(!masked("KEY-123").contains('K'));
+        assert_eq!(masked(&"x".repeat(100)).chars().count(), 40);
     }
 }

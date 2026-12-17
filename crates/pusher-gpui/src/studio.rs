@@ -23,6 +23,7 @@ const NOTES_MAX: usize = 4_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Board,
     Templates,
     Variants,
     Media,
@@ -30,6 +31,10 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
+    Handle,
+    AccNote,
+    ClientKey,
+    ClientSecret,
     Name,
     Notes,
     Model(usize),
@@ -61,6 +66,20 @@ pub(crate) struct Studio {
     providers: Vec<ProviderView>,
     assignments: Vec<AssignmentView>,
     usage: Vec<UsageView>,
+    board: Vec<BoardColumn>,
+    accounts: Vec<AccountView>,
+    acc_form_open: bool,
+    acc_handle: String,
+    acc_note: String,
+    acc_hue: i64,
+    acc_selected: Option<i64>,
+    acc_key: String,
+    acc_secret: String,
+    acc_confirm: Option<i64>,
+    handle_focus: FocusHandle,
+    accnote_focus: FocusHandle,
+    key_focus: FocusHandle,
+    secret_focus: FocusHandle,
     usage_days: i64,
     daily: Vec<DailyRow>,
     open_role: Option<usize>,
@@ -87,6 +106,7 @@ impl Studio {
         Self {
             tab: match std::env::var("PUSHER_FLOW_TAB").ok().as_deref() {
                 Some("media") => Tab::Media,
+                Some("board") => Tab::Board,
                 Some("variants") => Tab::Variants,
                 _ => Tab::Templates,
             },
@@ -98,6 +118,20 @@ impl Studio {
             providers: vec![],
             assignments: vec![],
             usage: vec![],
+            board: vec![],
+            accounts: vec![],
+            acc_form_open: false,
+            acc_handle: String::new(),
+            acc_note: String::new(),
+            acc_hue: 0,
+            acc_selected: std::env::var("PUSHER_ACCOUNT_OPEN").ok().and_then(|v| v.parse().ok()),
+            acc_key: String::new(),
+            acc_secret: String::new(),
+            acc_confirm: None,
+            handle_focus: cx.focus_handle().tab_stop(true),
+            accnote_focus: cx.focus_handle().tab_stop(true),
+            key_focus: cx.focus_handle().tab_stop(true),
+            secret_focus: cx.focus_handle().tab_stop(true),
             usage_days: 30,
             daily: vec![],
             open_role: std::env::var("PUSHER_MODELS_OPEN").ok().and_then(|v| v.parse().ok()),
@@ -158,8 +192,29 @@ impl PusherApp {
         .detach();
     }
 
+    /// While the Board is on screen, ask the daemon what each role is doing.
+    pub(crate) fn start_board_tick(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let Ok(client) = this.update(cx, |app, _| {
+                    let watching = app.page == Page::Studio && app.studio.tab == Tab::Board && app.studio.load == Load::Ready;
+                    watching.then(|| app.client.clone())
+                }) else { break };
+                let Some(client) = client else { continue };
+                let reply = cx.background_executor().spawn(async move { client.call("board.get", &json!({}), SHORT) }).await;
+                if this.update(cx, |app, cx| {
+                    if let Ok(v) = reply {
+                        app.studio.board = parse_board(&v);
+                        cx.notify();
+                    }
+                }).is_err() { break; }
+            }
+        }).detach();
+    }
+
     pub(crate) fn studio_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
-        if matches!(page, Page::Studio | Page::Models) {
+        if matches!(page, Page::Studio | Page::Models | Page::Accounts) {
             let s = &self.studio;
             if matches!(s.load, Load::Idle | Load::Offline | Load::Failed(_)) || s.loaded_at.is_none_or(|t| t.elapsed() > STALE) {
                 self.studio_reload(cx);
@@ -182,13 +237,15 @@ impl PusherApp {
                     let usage = client.call("usage.summary", &json!({ "since": since }), SHORT)?;
                     let offset = i64::from(jiff::Zoned::now().offset().seconds());
                     let daily = client.call("usage.daily", &json!({ "since": crate::studio::now_secs() - 14 * 86_400, "offset": offset }), SHORT)?;
-                    Ok::<_, String>((models, templates, variants, usage, daily))
+                    let accounts = client.call("account.list", &json!({}), SHORT)?;
+                    let board = client.call("board.get", &json!({}), SHORT)?;
+                    Ok::<_, String>((models, templates, variants, usage, daily, accounts, board))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.studio;
                 match result {
-                    Ok((models, templates, variants, usage, daily)) => {
+                    Ok((models, templates, variants, usage, daily, accounts, board)) => {
                         s.roles = parse_roles(&models);
                         s.providers = parse_providers(&models);
                         s.assignments = parse_assignments(&models);
@@ -196,6 +253,8 @@ impl PusherApp {
                         s.variants = parse_variants(&variants);
                         s.usage = parse_usage(&usage);
                         s.daily = parse_daily(&daily);
+                        s.accounts = parse_accounts(&accounts);
+                        s.board = parse_board(&board);
                         for (i, (role, _)) in s.roles.iter().enumerate().take(3) {
                             if let (Some(a), false) = (s.assignments.iter().find(|a| &a.role == role), s.model_dirty[i]) {
                                 s.model_text[i] = a.model.clone();
@@ -343,6 +402,9 @@ impl PusherApp {
         let max = match field {
             Field::Name => NAME_MAX,
             Field::Notes => NOTES_MAX,
+            Field::AccNote => 500,
+            Field::Handle => 63,
+            Field::ClientKey | Field::ClientSecret => 200,
             Field::Model(_) => 100,
         };
         let paste = if key.key == "v" && command { cx.read_from_clipboard().and_then(|i| i.text()) } else { None };
@@ -352,6 +414,10 @@ impl PusherApp {
         let target: &mut String = match field {
             Field::Name => &mut self.studio.name,
             Field::Notes => &mut self.studio.notes,
+            Field::Handle => &mut self.studio.acc_handle,
+            Field::AccNote => &mut self.studio.acc_note,
+            Field::ClientKey => &mut self.studio.acc_key,
+            Field::ClientSecret => &mut self.studio.acc_secret,
             Field::Model(i) => {
                 self.studio.model_dirty[i] = true;
                 &mut self.studio.model_text[i]
@@ -469,6 +535,10 @@ impl PusherApp {
         let focus = match field {
             Field::Name => s.name_focus.clone(),
             Field::Notes => s.notes_focus.clone(),
+            Field::Handle => s.handle_focus.clone(),
+            Field::AccNote => s.accnote_focus.clone(),
+            Field::ClientKey => s.key_focus.clone(),
+            Field::ClientSecret => s.secret_focus.clone(),
             Field::Model(i) => s.model_focus[i].clone(),
         };
         let on_focus = focus.clone();
@@ -515,6 +585,7 @@ impl PusherApp {
             .gap(px(8.0))
             .child(ui::icon("flow", 20.0, rgb(tokens::ACCENT)))
             .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Flow"))
+            .child(tab("flow-tab-board", "Board", Tab::Board, cx))
             .child(tab("flow-tab-templates", &format!("Templates {}", s.templates.len()), Tab::Templates, cx))
             .child(tab("flow-tab-variants", &format!("Variants {}", s.variants.len()), Tab::Variants, cx))
             .child(tab("flow-tab-media", &format!("Media {}", self.media.entries().len()), Tab::Media, cx))
@@ -530,6 +601,7 @@ impl PusherApp {
                 cx.notify();
             })));
         let body = self.studio_gate(cx).unwrap_or_else(|| match s.tab {
+            Tab::Board => self.board_view(cx),
             Tab::Templates => self.studio_templates(narrow, cx),
             Tab::Variants => self.studio_variants(cx),
             Tab::Media => self.studio_media(cx),
@@ -751,6 +823,8 @@ impl PusherApp {
 
 #[path = "models_page.rs"]
 mod models_page;
+#[path = "crew_pages.rs"]
+mod crew_pages;
 
 pub(crate) fn role_label(role: &str) -> String {
     match role {
