@@ -139,7 +139,7 @@ fn prompt(
          Linked accounts:\n{accounts}\n\nApproved variants (the only ones you may use, each at most once):\n{variants}\n\n\
          Already planned slots:\n{existing}\n\nRules the owner stated (the system rejects any plan that breaks them):\n{rules}\n\n\
          Owner's message:\n{message}\n\n\
-         Answer with JSON: \"reply\" is a short answer to the owner in their language; \"proposals\" is a list of at most {MAX_PROPOSALS} \
+         Answer with JSON: \"reply\" is a short answer to the owner in their language, written as a PROPOSAL (\"I propose…\"), never as done: nothing is scheduled until the owner accepts; \"proposals\" is a list of at most {MAX_PROPOSALS} \
          objects {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM, 24 hours)}}. Use only the ids above and only future times.",
         current = local_text(tz, now, "%Y-%m-%d %H:%M (%A)"),
         accounts = list(accounts),
