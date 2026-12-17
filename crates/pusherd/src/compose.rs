@@ -156,7 +156,8 @@ pub fn html(plan: &Plan, names: &[String]) -> String {
 html, body {{ margin: 0; overflow: hidden; background: #0b0610; }}
 #root {{ position: relative; width: {WIDTH}px; height: {HEIGHT}px; font-family: sans-serif; }}
 img, video {{ position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }}
-.text {{ position: absolute; left: 80px; right: 80px; color: #fff; text-align: center; font-weight: 800; line-height: 1.1; text-shadow: 0 4px 24px rgba(0,0,0,.75); }}
+/* A dark backing keeps the text readable on any media, light or dark (HyperFrames rejects low contrast). */
+.text {{ position: absolute; left: 80px; right: 80px; box-sizing: border-box; padding: 28px 40px; border-radius: 32px; background: rgba(8, 4, 12, 0.78); color: #fff; text-align: center; font-weight: 800; line-height: 1.1; }}
 .hook {{ top: 300px; font-size: 92px; }}
 .beat {{ bottom: 260px; font-size: 60px; }}
 </style>
@@ -260,6 +261,7 @@ mod tests {
         assert!(!out.contains("<b>Buy"), "no markup from a variant reaches the page");
         assert!(out.contains("data-duration=\"3\"") && out.contains("class=\"text hook clip\"") && out.contains("src=\"assets/asset-1.png\""));
         assert!(!out.contains("http"), "no external resource is referenced");
+        assert!(out.contains("background: rgba(8, 4, 12, 0.78)") && out.contains("color: #fff"), "text sits on a dark backing so contrast holds on light media");
     }
 
     #[test]
