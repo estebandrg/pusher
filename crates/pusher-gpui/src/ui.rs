@@ -7,11 +7,10 @@
 //! GPU scene and re-presents it, so idling costs no view re-render.
 
 use crate::data;
-use crate::logic;
 use crate::tokens::{self, hex_a, muted, tint};
 use gpui::{
-    BoxShadow, Corners, Div, Easing, FontWeight, Hsla, IntoElement, ParentElement, PathBuilder,
-    Rgba, SharedString, Styled, Svg, TimedTransformation, Transformation, canvas, div, fill,
+    BoxShadow, Div, Easing, FontWeight, Hsla, IntoElement, ParentElement,
+    Rgba, SharedString, Styled, Svg, TimedTransformation, Transformation, div,
     hsla, linear_color_stop, linear_gradient, point, px, rgb, size, svg,
 };
 use std::time::Duration;
@@ -95,47 +94,6 @@ pub fn icon_tile(name: &str, tile: f32, hue: u32) -> Div {
         .border_1()
         .border_color(hex_a(hue, 0x55))
         .child(icon(name, tile * 0.5, rgb(hue)))
-}
-
-/// Gradient initial avatar.
-pub fn avatar(initial: &str, diameter: f32, hue: u32) -> Div {
-    div()
-        .size(px(diameter))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(linear_gradient(
-            135.0,
-            linear_color_stop(rgb(hue), 0.0),
-            linear_color_stop(tokens::mix_hex(hue, tokens::ACCENT_STRONG, 0.7, 1.0), 1.0),
-        ))
-        .shadow(vec![glow_shadow(hue, 0.35, 16.0)])
-        .text_color(rgb(tokens::BG))
-        .font_weight(FontWeight::BOLD)
-        .text_size(px(diameter * 0.42))
-        .child(initial.to_uppercase())
-}
-
-/// Pill with an icon and a label.
-pub fn chip(icon_name: &str, label: impl Into<SharedString>, hue: u32) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(5.0))
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded_full()
-        .bg(hex_a(hue, 0x1f))
-        .border_1()
-        .border_color(hex_a(hue, 0x44))
-        .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(hue))
-        .child(icon(icon_name, 12.0, rgb(hue)))
-        .child(label.into())
 }
 
 pub fn status_chip(state: &str) -> Div {
@@ -391,80 +349,6 @@ pub fn chat_atmosphere(w: f32, h: f32) -> Div {
         };
     }
     layer
-}
-
-// --- sparkline ----------------------------------------------------------------
-
-/// Smooth sparkline that draws itself in as `reveal` goes 0 -> 1.
-pub fn sparkline(values: &'static [f32], w: f32, h: f32, hue: u32, reveal: f32) -> Div {
-    let pts = logic::sparkline_points(values, w, h, 4.0);
-    let end = pts.last().copied();
-    let shown = logic::partial_points(&pts, reveal);
-    let mut wrap = div().relative().w(px(w)).h(px(h)).flex_none();
-    wrap = wrap.child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                if shown.len() < 2 {
-                    return;
-                }
-                let o = bounds.origin;
-                let at = |p: (f32, f32)| point(o.x + px(p.0), o.y + px(p.1));
-                let curve = |b: &mut PathBuilder| {
-                    b.move_to(at(shown[0]));
-                    for pair in shown.windows(2) {
-                        let (a, c) = (pair[0], pair[1]);
-                        let mx = (a.0 + c.0) / 2.0;
-                        b.cubic_bezier_to(at(c), at((mx, a.1)), at((mx, c.1)));
-                    }
-                };
-                let last = shown[shown.len() - 1];
-                let first = shown[0];
-                let mut area = PathBuilder::fill();
-                curve(&mut area);
-                area.line_to(at((last.0, h)));
-                area.line_to(at((first.0, h)));
-                area.close();
-                if let Ok(path) = area.build() {
-                    window.paint_path(
-                        path,
-                        linear_gradient(
-                            180.0,
-                            linear_color_stop(hex_a(hue, 0x48), 0.0),
-                            linear_color_stop(hex_a(hue, 0x00), 1.0),
-                        ),
-                    );
-                }
-                let mut line = PathBuilder::stroke(px(2.0));
-                curve(&mut line);
-                if let Ok(path) = line.build() {
-                    window.paint_path(path, rgb(hue));
-                }
-                let r = 3.0;
-                window.paint_quad(
-                    fill(
-                        gpui::Bounds::new(
-                            point(o.x + px(last.0 - r), o.y + px(last.1 - r)),
-                            size(px(r * 2.0), px(r * 2.0)),
-                        ),
-                        rgb(hue),
-                    )
-                    .corner_radii(Corners::all(px(r))),
-                );
-            },
-        )
-        .size_full(),
-    );
-    if let (true, Some((x, y))) = (reveal >= 1.0, end) {
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .left(px(x - 3.0))
-                .top(px(y - 3.0))
-                .child(pulse_dot(hue, 6.0, true)),
-        );
-    }
-    wrap
 }
 
 /// Empty-state block (icon in a glowing tile, title, hint).
