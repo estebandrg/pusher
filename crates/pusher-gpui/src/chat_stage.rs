@@ -94,7 +94,7 @@ impl RenderOnce for LocalMode {
             })
             .child(face_button("chat-local-mode-trigger").track_focus(&trigger).aria_expanded(open)
                 .text_size(px(12.0)).text_color(rgb(tokens::TEXT))
-                .child("Local echo")
+                .child("Planner")
                 .child(icon("chevron-down", 12.0, muted(0.80)))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     window.focus(&trigger, cx);
@@ -114,8 +114,8 @@ impl RenderOnce for LocalMode {
                     .left(px(-43.0)).w(px(218.0)).p_3().rounded_lg()
                     .border_1().border_color(hex_a(tokens::TEXT, 0x40)).bg(rgb(tokens::SURFACE))
                     .text_size(px(12.0)).flex().flex_col().gap_1()
-                    .child("Local echo · active")
-                    .child(div().text_color(muted(0.80)).child("Replies echo this draft. Sending does not render or schedule videos."))
+                    .child("Planner")
+                    .child(div().text_color(muted(0.80)).child("Messages go to the model assigned to Planner in Models. It proposes slots from your approved variants and accounts; nothing is scheduled until you accept."))
                     .child(div().text_color(muted(0.80)).child(self.status))
             }))
     }

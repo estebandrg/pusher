@@ -3,6 +3,8 @@ use render_paths::RenderPaths;
 mod appearance;
 mod assets;
 mod channel_schedule;
+mod chat_planner;
+mod planner_model;
 mod daemon_launch;
 mod decisions;
 mod engram;
@@ -12,7 +14,10 @@ mod studio;
 mod thumbs;
 mod chat_search;
 mod client;
+mod calendar_page;
 mod data;
+mod overview_model;
+mod posts_page;
 mod drawer;
 mod layout;
 mod logic;
@@ -182,6 +187,8 @@ pub struct PusherApp {
     channel_schedule: channel_schedule::ChannelSchedule,
     decisions: decisions::Decisions,
     studio: studio::Studio,
+    overview: calendar_page::Overview,
+    chat_plans: HashMap<u64, chat_planner::ChatPlan>,
     daemon_starting: bool,
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
@@ -219,6 +226,7 @@ impl PusherApp {
         let channel_schedule = channel_schedule::ChannelSchedule::load(client.data_dir().join("channel-schedule.json"), cx);
         let decisions = decisions::Decisions::new(cx, &client.data_dir());
         let studio = studio::Studio::new(cx);
+        let overview = calendar_page::Overview::new(cx);
         let mut app = Self {
             page: Page::Chat,
             page_since: now,
@@ -242,6 +250,8 @@ impl PusherApp {
             channel_schedule,
             decisions,
             studio,
+            overview,
+            chat_plans: HashMap::new(),
             daemon_starting: false,
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
@@ -320,6 +330,7 @@ impl PusherApp {
         Self::start_board_tick(cx);
         Self::studio_demo_open(cx);
         Self::start_thumb_tick(cx);
+        Self::start_overview_tick(cx);
         if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
             app.toggle_media(cx);
         }
@@ -475,6 +486,7 @@ impl PusherApp {
         }
         self.decisions_page_opened(page, cx);
         self.studio_page_opened(page, cx);
+        self.overview_page_opened(page, cx);
         cx.notify();
     }
 
@@ -502,28 +514,7 @@ impl PusherApp {
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(TYPING_MS))
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                let reply = format!(
-                    "Echo: “{text}”. The planner is not wired to pusherd yet, so nothing was scheduled."
-                );
-                app.store.push(sid, false, &reply, now_secs());
-                if app.current == sid {
-                    app.messages.push(Message {
-                        from_user: false,
-                        text: reply.into(),
-                        born: Instant::now(),
-                    });
-                }
-                app.typing = false;
-                app.chat_scroll.scroll_to_bottom();
-                cx.notify();
-            });
-        })
-        .detach();
+        self.plan_submit(sid, text, cx);
     }
 
     fn is_paste(key: &gpui::Keystroke) -> bool {
