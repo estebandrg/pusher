@@ -21,13 +21,13 @@ pub fn set_data_dir(dir: std::path::PathBuf) {
     *DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
 }
 
-fn oauth_file(id: i64) -> Result<std::path::PathBuf, String> {
+pub(crate) fn oauth_file(id: i64) -> Result<std::path::PathBuf, String> {
     let dir = DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("The data directory is not set.")?;
     Ok(dir.join("oauth").join(format!("{id}.json")))
 }
 
 /// Write credentials with owner-only permissions, never world-readable even briefly.
-fn write_private(path: &std::path::Path, body: &str) -> Result<(), String> {
+pub(crate) fn write_private(path: &std::path::Path, body: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().ok_or("bad path")?;
@@ -41,7 +41,12 @@ fn write_private(path: &std::path::Path, body: &str) -> Result<(), String> {
 fn account_json(a: &crate::store::Account) -> Value {
     // Whether credentials exist, never what they are.
     let has = oauth_file(a.id).map(|p| p.is_file()).unwrap_or(false);
-    json!({"id": a.id, "handle": a.handle, "network": a.network, "note": a.note, "hue": a.hue, "auth_state": a.auth_state, "has_credentials": has})
+    let now = crate::scheduler::unix_now();
+    json!({"id": a.id, "handle": a.handle, "network": a.network, "note": a.note, "hue": a.hue, "auth_state": a.auth_state, "has_credentials": has,
+           "display_name": a.display_name, "avatar_url": a.avatar_url, "followers": a.followers, "following": a.following, "likes": a.likes, "videos": a.videos,
+           "scopes": a.scopes, "linked_at": a.linked_at, "stats_at": a.stats_at,
+           "relink_soon": a.auth_state == "linked" && crate::tiktok::relink_soon(a.id, now),
+           "link_error": crate::tiktok::last_error(a.id)})
 }
 
 fn short_secret(o: &serde_json::Map<String, Value>, k: &str) -> Result<String, String> {
@@ -282,10 +287,11 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 21] = [
+    const OURS: [&str; 26] = [
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
+        "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -458,25 +464,75 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "account.remove" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
+                let linked = lock(store).get_account(id).map_err(|e| e.to_string())?.is_some_and(|a| a.auth_state == "linked" || a.auth_state == "needs_relink");
+                // Refuse before touching TikTok if the account still has planned slots.
+                {
+                    let s = lock(store);
+                    if let Some(a) = s.get_account(id).map_err(|e| e.to_string())? {
+                        let open = s.open_slots_for(&a.handle).map_err(|e| e.to_string())?;
+                        if open > 0 {
+                            return Err(format!("{} has {open} planned slot(s). Cancel or move them first.", a.handle));
+                        }
+                    }
+                }
+                let warning = if linked { crate::tiktok::unlink(store, id)? } else { crate::tiktok::link_cancel(id); None };
                 lock(store).remove_account(id)?;
                 if let Ok(p) = oauth_file(id) {
                     let _ = std::fs::remove_file(p);
                 }
-                Ok(json!({}))
+                Ok(json!({"warning": warning}))
             }
             "account.set_oauth" => {
                 only(o, &["id", "client_key", "client_secret"])?;
                 let id = int(o, "id")?;
                 let (key, secret) = (short_secret(o, "client_key")?, short_secret(o, "client_secret")?);
-                lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                let acc = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                if acc.auth_state == "linked" {
+                    return Err("This account is linked with its current keys. Unlink it before changing them.".into());
+                }
                 write_private(&oauth_file(id)?, &json!({"client_key": key, "client_secret": secret}).to_string())?;
                 lock(store).set_auth_state(id, "configured").map(|()| json!({}))
             }
             "account.clear_oauth" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
+                if lock(store).get_account(id).map_err(|e| e.to_string())?.is_some_and(|a| a.auth_state == "linked") {
+                    return Err("This account is linked. Unlink it before removing its keys.".into());
+                }
                 let _ = std::fs::remove_file(oauth_file(id)?);
                 lock(store).set_auth_state(id, "not_configured").map(|()| json!({}))
+            }
+            "account.link_start" => {
+                only(o, &["id", "scopes"])?;
+                let scopes: Vec<&str> = match o.get("scopes") {
+                    Some(v) => v.as_array().ok_or("scopes must be a list")?.iter().map(|x| x.as_str().ok_or("scopes must be strings")).collect::<Result<_, _>>()?,
+                    None => vec!["user.info.stats", "video.publish"],
+                };
+                crate::tiktok::start_link(store, int(o, "id")?, &scopes, clock())
+            }
+            "account.link_status" => {
+                only(o, &["id"])?;
+                Ok(crate::tiktok::link_status(int(o, "id")?, clock()))
+            }
+            "account.link_cancel" => {
+                only(o, &["id"])?;
+                crate::tiktok::link_cancel(int(o, "id")?);
+                Ok(json!({}))
+            }
+            "account.unlink" => {
+                only(o, &["id"])?;
+                let warning = crate::tiktok::unlink(store, int(o, "id")?)?;
+                Ok(json!({"warning": warning}))
+            }
+            "account.refresh_profile" => {
+                only(o, &["id"])?;
+                let id = int(o, "id")?;
+                let state = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?.auth_state;
+                if state != "linked" {
+                    return Err("Only a linked account has a profile to refresh.".into());
+                }
+                crate::tiktok::refresh_profile(store, id, clock())?;
+                Ok(json!({}))
             }
             "board.get" => {
                 only(o, &[])?;

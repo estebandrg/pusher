@@ -4,6 +4,7 @@ mod hyperframes;
 mod runner;
 mod scheduler;
 mod store;
+mod tiktok;
 mod worker;
 
 use hyperframes::HyperFramesRenderer;
@@ -55,6 +56,11 @@ fn main() -> ExitCode {
         Err(e) => eprintln!("pusherd: AI recovery failed: {e}"),
     }
     let store = Arc::new(Mutex::new(store));
+    {
+        // Keep linked TikTok accounts' tokens fresh and their numbers current.
+        let store = store.clone();
+        std::thread::spawn(move || tiktok::run_maintenance(store));
+    }
 
     let socket = dir.join("pusherd.sock");
     let listener = match control::bind(&socket) {

@@ -3,6 +3,7 @@
 pub mod models;
 pub mod render;
 pub mod slots;
+pub mod tiktok;
 
 /// Lifecycle of a render job. Every transition is persisted by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

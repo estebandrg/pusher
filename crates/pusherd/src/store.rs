@@ -65,6 +65,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(ai::SCHEMA)?;
         conn.execute_batch(accounts::SCHEMA)?;
+        accounts::migrate(&conn)?;
         ai::migrate(&conn)?;
         Ok(Self { conn })
     }
