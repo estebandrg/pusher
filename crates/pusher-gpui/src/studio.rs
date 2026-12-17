@@ -66,6 +66,9 @@ pub(crate) struct Studio {
     providers: Vec<ProviderView>,
     assignments: Vec<AssignmentView>,
     usage: Vec<UsageView>,
+    thumbs: HashMap<std::path::PathBuf, preview_pages::Thumb>,
+    thumbing: bool,
+    media_selected: Option<std::path::PathBuf>,
     board: Vec<BoardColumn>,
     accounts: Vec<AccountView>,
     acc_form_open: bool,
@@ -118,6 +121,9 @@ impl Studio {
             providers: vec![],
             assignments: vec![],
             usage: vec![],
+            thumbs: HashMap::new(),
+            thumbing: false,
+            media_selected: std::env::var_os("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
             board: vec![],
             accounts: vec![],
             acc_form_open: false,
@@ -214,6 +220,9 @@ impl PusherApp {
     }
 
     pub(crate) fn studio_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Studio && self.studio.tab == Tab::Media {
+            self.refresh_media(cx);
+        }
         if matches!(page, Page::Studio | Page::Models | Page::Accounts) {
             let s = &self.studio;
             if matches!(s.load, Load::Idle | Load::Offline | Load::Failed(_)) || s.loaded_at.is_none_or(|t| t.elapsed() > STALE) {
@@ -575,6 +584,9 @@ impl PusherApp {
         let tab = |id: &'static str, label: &str, t: Tab, cx: &mut Context<Self>| {
             chip_button(id.into(), label.to_owned(), s.tab == t, tokens::ACCENT).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 app.studio.tab = t;
+                if t == Tab::Media {
+                    app.refresh_media(cx);
+                }
                 cx.notify();
             }))
         };
@@ -800,31 +812,14 @@ impl PusherApp {
             .children(groups)
             .into_any_element()
     }
-
-    fn studio_media(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows: Vec<_> = self.media.entries().iter().map(|p| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let kind = crate::drawer::kind_of(p);
-            div().flex().items_center().gap(px(8.0)).px(px(10.0)).py(px(6.0)).rounded_md().bg(rgb(tokens::FIELD))
-                .child(ui::icon(kind.0, 16.0, rgb(kind.1)))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).child(name))
-        }).collect();
-        ui::panel().id("media-pane").flex().flex_col().flex_1().min_h_0().gap(px(6.0)).p(px(12.0)).overflow_y_scroll()
-            .child(div().flex().items_center().gap(px(8.0))
-                .child(div().flex_1().text_size(px(12.0)).text_color(muted(0.65)).child("Your uploaded images, videos and sounds. Templates and variants draw from these."))
-                .child(button("flow-open-library", "Open library", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    if !app.media.open { app.toggle_media(cx); }
-                }))))
-            .children(rows.is_empty().then(|| div().text_size(px(12.5)).text_color(muted(0.65)).child("No media yet. Import files from the library.")))
-            .children(rows)
-            .into_any_element()
-    }
 }
 
 #[path = "models_page.rs"]
 mod models_page;
 #[path = "crew_pages.rs"]
 mod crew_pages;
+#[path = "preview_pages.rs"]
+mod preview_pages;
 
 pub(crate) fn role_label(role: &str) -> String {
     match role {
