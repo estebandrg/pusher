@@ -355,6 +355,272 @@ pub fn split_status(output: &str) -> Result<(u16, &str), String> {
     Ok((code.trim().parse().map_err(|_| "unreadable status from curl")?, body))
 }
 
+// -------------------------------------------------------------- publishing --
+
+pub const CREATOR_INFO_URL: &str = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/";
+pub const PUBLISH_INIT_URL: &str = "https://open.tiktokapis.com/v2/post/publish/video/init/";
+pub const PUBLISH_STATUS_URL: &str = "https://open.tiktokapis.com/v2/post/publish/status/fetch/";
+
+pub const PRIVACY_LEVELS: [&str; 4] = ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"];
+/// TikTok's caption limit, in UTF-16 units.
+pub const MAX_CAPTION_UTF16: usize = 2200;
+const MIB: u64 = 1024 * 1024;
+/// A video up to this size goes in one request; bigger ones are chunked.
+pub const SINGLE_CHUNK_MAX: u64 = 64 * MIB;
+const CHUNK: u64 = 32 * MIB;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatorInfo {
+    pub username: String,
+    pub nickname: String,
+    pub privacy_options: Vec<String>,
+    pub comment_disabled: bool,
+    pub duet_disabled: bool,
+    pub stitch_disabled: bool,
+    pub max_duration_sec: i64,
+}
+
+/// `creator_info/query`. Errors can arrive with HTTP 200, so `error.code` decides.
+pub fn parse_creator_info(body: &str) -> Result<CreatorInfo, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    let d = v.get("data").ok_or_else(|| ApiError::Malformed("no data in the answer".into()))?;
+    let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let flag = |k: &str| d.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let options: Vec<String> = d.get("privacy_level_options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    if options.is_empty() {
+        return Err(ApiError::Malformed("TikTok offered no privacy level for this creator".into()));
+    }
+    Ok(CreatorInfo {
+        username: text("creator_username"),
+        nickname: text("creator_nickname"),
+        privacy_options: options,
+        comment_disabled: flag("comment_disabled"),
+        duet_disabled: flag("duet_disabled"),
+        stitch_disabled: flag("stitch_disabled"),
+        max_duration_sec: d.get("max_video_post_duration_sec").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+/// What the owner decides for one post. Nothing here is guessed: the privacy
+/// level is always an explicit choice among those TikTok offers this creator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostOptions {
+    pub privacy_level: String,
+    pub caption: String,
+    pub disable_comment: bool,
+    pub disable_duet: bool,
+    pub disable_stitch: bool,
+    /// Label the video "AI-generated" on TikTok.
+    pub ai_label: bool,
+}
+
+/// Check the choices against what this creator may do before asking TikTok.
+pub fn validate_post(opts: &PostOptions, info: &CreatorInfo) -> Result<(), String> {
+    if !PRIVACY_LEVELS.contains(&opts.privacy_level.as_str()) {
+        return Err("Choose who can see the post.".into());
+    }
+    if !info.privacy_options.contains(&opts.privacy_level) {
+        return Err(format!("TikTok does not allow “{}” for this account right now. It offers: {}.", opts.privacy_level, info.privacy_options.join(", ")));
+    }
+    if opts.caption.encode_utf16().count() > MAX_CAPTION_UTF16 {
+        return Err(format!("The caption is longer than {MAX_CAPTION_UTF16} characters."));
+    }
+    Ok(())
+}
+
+/// `[start, end]` byte ranges (inclusive) and the `chunk_size` to declare.
+/// Up to 64 MiB is one chunk; larger videos use 32 MiB chunks, the last of
+/// which absorbs the remainder (TikTok's rule: count = size / chunk, rounded down).
+pub fn plan_chunks(size: u64) -> Result<(u64, Vec<(u64, u64)>), String> {
+    if size == 0 {
+        return Err("The video file is empty.".into());
+    }
+    if size <= SINGLE_CHUNK_MAX {
+        return Ok((size, vec![(0, size - 1)]));
+    }
+    let count = size / CHUNK;
+    if count > 1000 {
+        return Err("The video is too large for TikTok (more than 1000 chunks).".into());
+    }
+    let mut ranges = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let start = i * CHUNK;
+        let end = if i + 1 == count { size - 1 } else { start + CHUNK - 1 };
+        ranges.push((start, end));
+    }
+    Ok((CHUNK, ranges))
+}
+
+/// The JSON for `video/init` with `FILE_UPLOAD`.
+pub fn init_body(opts: &PostOptions, size: u64, chunk_size: u64, chunk_count: u64) -> String {
+    serde_json::json!({
+        "post_info": {
+            "title": opts.caption,
+            "privacy_level": opts.privacy_level,
+            "disable_duet": opts.disable_duet,
+            "disable_comment": opts.disable_comment,
+            "disable_stitch": opts.disable_stitch,
+            "brand_content_toggle": false,
+            "brand_organic_toggle": false,
+            "is_aigc": opts.ai_label,
+        },
+        "source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk_size, "total_chunk_count": chunk_count},
+    })
+    .to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Init {
+    pub publish_id: String,
+    pub upload_url: String,
+}
+
+pub fn parse_init(body: &str) -> Result<Init, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    let get = |k: &str| v.pointer(&format!("/data/{k}")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| ApiError::Malformed(format!("missing {k}")));
+    Ok(Init { publish_id: get("publish_id")?, upload_url: get("upload_url")? })
+}
+
+/// Where a post stands, from `status/fetch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostState {
+    /// TikTok is still receiving or processing it.
+    Processing(String),
+    /// Posted.
+    Complete,
+    /// TikTok sent the owner a draft to finish in the app (an upload, not a direct post).
+    Draft,
+    Failed(String),
+}
+
+pub fn parse_post_status(body: &str) -> Result<PostState, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    let d = v.get("data").ok_or_else(|| ApiError::Malformed("no data in the answer".into()))?;
+    let status = d.get("status").and_then(Value::as_str).ok_or_else(|| ApiError::Malformed("missing status".into()))?;
+    Ok(match status {
+        "PUBLISH_COMPLETE" => PostState::Complete,
+        "SEND_TO_USER_INBOX" => PostState::Draft,
+        "FAILED" => PostState::Failed(d.get("fail_reason").and_then(Value::as_str).unwrap_or("unknown").to_owned()),
+        other => PostState::Processing(other.to_owned()),
+    })
+}
+
+/// A fail reason in words, with whether trying again can help.
+pub fn explain_failure(reason: &str) -> (String, bool) {
+    let (text, retry) = match reason {
+        "auth_removed" => ("You removed Pusher's access on TikTok while the video was being sent.", false),
+        "duration_check_failed" => ("The video's length is not accepted by TikTok.", false),
+        "file_format_check_failed" => ("TikTok does not accept this video format.", false),
+        "frame_rate_check_failed" => ("TikTok does not accept this video's frame rate.", false),
+        "internal" => ("A TikTok server was unavailable.", true),
+        "spam_risk" | "spam_risk_text" => ("TikTok's safety review flagged the post. Do not retry.", false),
+        "spam_risk_too_many_posts" => ("You reached TikTok's daily limit for posts made through apps. Post from the TikTok app, or try tomorrow.", false),
+        "spam_risk_user_banned_from_posting" => ("TikTok has banned this account from posting.", false),
+        other => return (format!("TikTok reported: {other}."), false),
+    };
+    (text.to_owned(), retry)
+}
+
+/// Why a TikTok error code means the owner has to act, not just retry.
+pub fn explain_api_error(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "unaudited_client_can_only_post_to_private_accounts" => "Your TikTok app has not passed the Content Posting audit, so it can only post to private accounts. Choose “Only me”, or request the audit at developers.tiktok.com.",
+        "scope_not_authorized" => "This account was linked without the “Publish videos” permission. Unlink it and link it again with that permission on.",
+        "privacy_level_option_mismatch" => "TikTok does not allow that privacy level for this account. Reopen the publish panel to see the current options.",
+        "spam_risk_too_many_posts" => "You reached TikTok's daily limit for posts made through apps. Try again tomorrow.",
+        "spam_risk_user_banned_from_posting" => "TikTok has banned this account from posting.",
+        "reached_active_user_cap" => "Your TikTok app reached its daily limit of publishing users. Try again tomorrow.",
+        "rate_limit_exceeded" => "TikTok is limiting requests. Wait a minute and try again.",
+        "access_token_invalid" => "TikTok no longer accepts this account's access. Link it again.",
+        _ => return None,
+    })
+}
+
+/// The video is sent only to a TikTok upload host over HTTPS. `local` allows a
+/// loopback stand-in for tests.
+pub fn upload_url_ok(url: &str, local: bool) -> bool {
+    let (secure, rest) = match url.strip_prefix("https://") {
+        Some(r) => (true, r),
+        None => match url.strip_prefix("http://") {
+            Some(r) => (false, r),
+            None => return false,
+        },
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
+    if secure && (host.ends_with(".tiktokapis.com") || host.ends_with(".tiktok.com")) {
+        return true;
+    }
+    local && (host == "127.0.0.1" || host == "localhost")
+}
+
+// ----------------------------------------------------------- curl, extended --
+
+/// What a request carries.
+pub enum Body<'a> {
+    None,
+    Form(&'a [(&'a str, &'a str)]),
+    /// A JSON document, sent as `application/json; charset=UTF-8`.
+    Json(&'a str),
+    /// The contents of a local file (a video chunk), with its media type and byte range.
+    File { path: &'a str, content_type: &'a str, content_range: &'a str },
+}
+
+/// Like `curl_config`, for any method and body. Same rules: values are
+/// quoted, control characters are refused, secrets stay on stdin.
+pub fn curl_request(url: &str, method: &str, bearer: Option<&str>, body: Body<'_>, allow_http: bool) -> Result<String, String> {
+    fn quote(v: &str) -> Result<String, String> {
+        if v.chars().any(|c| c.is_control()) {
+            return Err("a value contains a control character".into());
+        }
+        Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+    }
+    if !["GET", "POST", "PUT"].contains(&method) {
+        return Err("unsupported method".into());
+    }
+    let mut c = String::new();
+    c.push_str("silent\nshow-error\nmax-time = 600\nmax-filesize = 1048576\n");
+    c.push_str(&format!("proto = \"{}\"\n", if allow_http { "=https,http" } else { "=https" }));
+    c.push_str(&format!("url = {}\nrequest = \"{method}\"\n", quote(url)?));
+    c.push_str("write-out = \"\\n%{http_code}\"\n");
+    if let Some(token) = bearer {
+        c.push_str(&format!("header = {}\n", quote(&format!("Authorization: Bearer {token}"))?));
+    }
+    match body {
+        Body::None => {}
+        Body::Form(pairs) => {
+            c.push_str("header = \"Content-Type: application/x-www-form-urlencoded\"\n");
+            for (k, v) in pairs {
+                c.push_str(&format!("data-urlencode = {}\n", quote(&format!("{k}={v}"))?));
+            }
+        }
+        Body::Json(json) => {
+            c.push_str("header = \"Content-Type: application/json; charset=UTF-8\"\n");
+            c.push_str(&format!("data-raw = {}\n", quote(json)?));
+        }
+        Body::File { path, content_type, content_range } => {
+            if !path.starts_with('/') {
+                return Err("a file to send must be an absolute path".into());
+            }
+            c.push_str(&format!("header = {}\nheader = {}\n", quote(&format!("Content-Type: {content_type}"))?, quote(&format!("Content-Range: {content_range}"))?));
+            c.push_str(&format!("data-binary = {}\n", quote(&format!("@{path}"))?));
+        }
+    }
+    Ok(c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +736,106 @@ mod tests {
         assert!(curl_config("http://127.0.0.1:1", &[], None, true).unwrap().contains("=https,http"));
         assert_eq!(split_status("{\"a\":1}\n200").unwrap(), (200, "{\"a\":1}"));
         assert!(split_status("nonsense").is_err());
+    }
+
+    fn info(options: &[&str]) -> CreatorInfo {
+        CreatorInfo { username: "u".into(), nickname: "n".into(), privacy_options: options.iter().map(|s| s.to_string()).collect(), comment_disabled: false, duet_disabled: false, stitch_disabled: false, max_duration_sec: 300 }
+    }
+
+    fn opts(privacy: &str) -> PostOptions {
+        PostOptions { privacy_level: privacy.into(), caption: "Hello #pusher".into(), disable_comment: false, disable_duet: false, disable_stitch: false, ai_label: true }
+    }
+
+    #[test]
+    fn creator_info_and_the_posting_choice_are_checked_before_calling_tiktok() {
+        let body = r#"{"data":{"creator_avatar_url":"x","creator_username":"cuenta","creator_nickname":"Cuenta","privacy_level_options":["SELF_ONLY","MUTUAL_FOLLOW_FRIENDS"],"comment_disabled":true,"duet_disabled":false,"stitch_disabled":true,"max_video_post_duration_sec":300},"error":{"code":"ok","message":"","log_id":"1"}}"#;
+        let i = parse_creator_info(body).unwrap();
+        assert_eq!((i.username.as_str(), i.privacy_options.len(), i.comment_disabled, i.stitch_disabled, i.max_duration_sec), ("cuenta", 2, true, true, 300));
+        assert!(parse_creator_info(r#"{"data":{},"error":{"code":"spam_risk_too_many_posts","message":"limit"}}"#).unwrap_err().to_string().contains("spam_risk_too_many_posts"), "a 200 with an error code is an error");
+        assert!(matches!(parse_creator_info(r#"{"data":{"privacy_level_options":[]},"error":{"code":"ok"}}"#), Err(ApiError::Malformed(_))));
+        assert!(validate_post(&opts("SELF_ONLY"), &info(&["SELF_ONLY"])).is_ok());
+        let e = validate_post(&opts("PUBLIC_TO_EVERYONE"), &info(&["SELF_ONLY"])).unwrap_err();
+        assert!(e.contains("does not allow") && e.contains("SELF_ONLY"), "{e}");
+        assert!(validate_post(&opts("EVERYONE"), &info(&["SELF_ONLY"])).unwrap_err().contains("Choose who"));
+        let mut long = opts("SELF_ONLY");
+        long.caption = "é".repeat(2201);
+        assert!(validate_post(&long, &info(&["SELF_ONLY"])).is_err());
+        long.caption = "😀".repeat(1100); // 2200 UTF-16 units exactly
+        assert!(validate_post(&long, &info(&["SELF_ONLY"])).is_ok());
+        long.caption = "😀".repeat(1101);
+        assert!(validate_post(&long, &info(&["SELF_ONLY"])).is_err(), "the limit counts UTF-16 units, as TikTok does");
+    }
+
+    #[test]
+    fn chunking_follows_tiktoks_rules_for_small_exact_and_huge_files() {
+        assert_eq!(plan_chunks(4 << 20).unwrap(), (4 << 20, vec![(0, (4 << 20) - 1)]), "under 5 MB: whole");
+        assert_eq!(plan_chunks(64 << 20).unwrap().1.len(), 1, "up to 64 MiB: one request");
+        assert!(plan_chunks(0).is_err());
+        let size: u64 = 100 * (1 << 20) + 123;
+        let (chunk, ranges) = plan_chunks(size).unwrap();
+        assert_eq!((chunk, ranges.len() as u64), (32 << 20, size / chunk), "count = size / chunk, rounded down");
+        assert_eq!(ranges[0].0, 0);
+        assert_eq!(ranges.last().unwrap().1, size - 1, "the last chunk absorbs the trailing bytes");
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].1 + 1, w[1].0, "no gap and no overlap");
+        }
+        let last = ranges.last().unwrap();
+        let (first_len, last_len) = (ranges[0].1 - ranges[0].0 + 1, last.1 - last.0 + 1);
+        assert!(first_len >= 5 << 20 && first_len <= 64 << 20 && last_len <= 128 << 20 && last_len >= chunk);
+        assert!(plan_chunks(40_000 * (1 << 20)).is_err(), "more than 1000 chunks is refused");
+    }
+
+    #[test]
+    fn the_init_body_and_answers_match_the_documented_shapes() {
+        let v: Value = serde_json::from_str(&init_body(&opts("SELF_ONLY"), 4_194_304, 4_194_304, 1)).unwrap();
+        assert_eq!((v["post_info"]["privacy_level"].as_str(), v["post_info"]["title"].as_str(), v["post_info"]["is_aigc"].as_bool(), v["post_info"]["brand_content_toggle"].as_bool()), (Some("SELF_ONLY"), Some("Hello #pusher"), Some(true), Some(false)));
+        assert_eq!((v["source_info"]["source"].as_str(), v["source_info"]["video_size"].as_u64(), v["source_info"]["chunk_size"].as_u64(), v["source_info"]["total_chunk_count"].as_u64()), (Some("FILE_UPLOAD"), Some(4_194_304), Some(4_194_304), Some(1)));
+        let i = parse_init(r#"{"data":{"publish_id":"v_pub_file~v2-1.123","upload_url":"https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x"},"error":{"code":"ok","message":"","log_id":"1"}}"#).unwrap();
+        assert_eq!(i.publish_id, "v_pub_file~v2-1.123");
+        assert!(i.upload_url.contains("upload_token=x"), "the whole URL with its query is kept");
+        let e = parse_init(r#"{"data":{},"error":{"code":"unaudited_client_can_only_post_to_private_accounts","message":"x"}}"#).unwrap_err();
+        assert!(explain_api_error(match &e { ApiError::Api { code, .. } => code, _ => "" }).unwrap().contains("audit"));
+        assert!(matches!(parse_init(r#"{"data":{"publish_id":"p"},"error":{"code":"ok"}}"#), Err(ApiError::Malformed(m)) if m.contains("upload_url")));
+    }
+
+    #[test]
+    fn post_status_maps_every_documented_state() {
+        let st = |s: &str, extra: &str| parse_post_status(&format!(r#"{{"data":{{"status":"{s}"{extra}}},"error":{{"code":"ok"}}}}"#)).unwrap();
+        assert_eq!(st("PROCESSING_UPLOAD", ""), PostState::Processing("PROCESSING_UPLOAD".into()));
+        assert_eq!(st("PUBLISH_COMPLETE", ""), PostState::Complete);
+        assert_eq!(st("SEND_TO_USER_INBOX", ""), PostState::Draft);
+        assert_eq!(st("FAILED", r#","fail_reason":"duration_check_failed""#), PostState::Failed("duration_check_failed".into()));
+        assert_eq!(st("FAILED", ""), PostState::Failed("unknown".into()));
+        assert!(parse_post_status(r#"{"data":{},"error":{"code":"invalid_publish_id","message":"no"}}"#).is_err());
+        assert!(explain_failure("internal").1 && !explain_failure("spam_risk").1 && !explain_failure("duration_check_failed").1);
+        assert!(explain_failure("something_new").0.contains("something_new"), "an unknown reason is shown, not hidden");
+        for code in ["scope_not_authorized", "rate_limit_exceeded", "access_token_invalid"] {
+            assert!(explain_api_error(code).is_some(), "{code}");
+        }
+        assert!(explain_api_error("nope").is_none());
+    }
+
+    #[test]
+    fn curl_requests_carry_json_and_file_chunks_with_the_documented_headers() {
+        let j = curl_request("https://open.tiktokapis.com/v2/post/publish/video/init/", "POST", Some("act.x"), Body::Json(r#"{"a":"b\"c"}"#), false).unwrap();
+        assert!(j.contains("request = \"POST\"") && j.contains("Content-Type: application/json; charset=UTF-8") && j.contains("Authorization: Bearer act.x"));
+        assert!(j.contains(r#"data-raw = "{\"a\":\"b\\\"c\"}""#), "{j}");
+        let f = curl_request("https://up/video/?upload_id=1&upload_token=t", "PUT", None, Body::File { path: "/tmp/c.mp4", content_type: "video/mp4", content_range: "bytes 0-9/10" }, false).unwrap();
+        assert!(f.contains("request = \"PUT\"") && f.contains("Content-Range: bytes 0-9/10") && f.contains("data-binary = \"@/tmp/c.mp4\"") && f.contains("Content-Type: video/mp4"));
+        assert!(curl_request("https://x", "PUT", None, Body::File { path: "relative.mp4", content_type: "video/mp4", content_range: "bytes 0-1/2" }, false).is_err());
+        assert!(curl_request("https://x", "DELETE", None, Body::None, false).is_err());
+        assert!(curl_request("https://x", "POST", None, Body::Json("{\n}"), false).is_err(), "a line break cannot start a new curl option");
+        assert!(curl_request("https://x", "GET", Some("t"), Body::None, false).unwrap().contains("request = \"GET\""));
+    }
+
+    #[test]
+    fn the_video_is_only_ever_sent_to_a_tiktok_host_over_https() {
+        assert!(upload_url_ok("https://open-upload.tiktokapis.com/video/?upload_id=1&upload_token=x", false));
+        assert!(upload_url_ok("https://v16-upload.tiktok.com/x", false));
+        for bad in ["http://open-upload.tiktokapis.com/x", "https://evil.com/x", "https://tiktokapis.com.evil.com/x", "https://open-upload.tiktokapis.com@evil.com/x", "https://nottiktokapis.com/x", "ftp://a.tiktokapis.com", "https://", "file:///etc/passwd", "http://127.0.0.1:9/x"] {
+            assert!(!upload_url_ok(bad, false), "{bad}");
+        }
+        assert!(upload_url_ok("http://127.0.0.1:9/upload", true) && upload_url_ok("http://localhost:9/upload", true));
+        assert!(!upload_url_ok("http://evil.com/x", true) && !upload_url_ok("http://127.0.0.1.evil.com/x", true), "test mode opens only loopback");
     }
 }

@@ -10,7 +10,9 @@ use std::path::Path;
 
 mod accounts;
 mod ai;
+mod publish;
 pub use accounts::Account;
+pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, UsageRow, Variant};
 
 pub struct Store {
@@ -66,6 +68,7 @@ impl Store {
         conn.execute_batch(ai::SCHEMA)?;
         conn.execute_batch(accounts::SCHEMA)?;
         accounts::migrate(&conn)?;
+        conn.execute_batch(publish::SCHEMA)?;
         ai::migrate(&conn)?;
         Ok(Self { conn })
     }

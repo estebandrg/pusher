@@ -56,6 +56,7 @@ pub fn tick(store: &Mutex<Store>, now: i64, lead: i64) -> rusqlite::Result<Pass>
             },
         }
     }
+    let _ = store.sync_variants_from_slots();
     Ok(pass)
 }
 

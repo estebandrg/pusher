@@ -307,6 +307,45 @@ impl Store {
         stmt.query_map([template_id], Self::variant_from)?.collect()
     }
 
+    pub fn get_variant(&self, id: i64) -> rusqlite::Result<Option<Variant>> {
+        self.conn
+            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants WHERE id = ?1", [id], Self::variant_from)
+            .optional()
+    }
+
+    pub fn variant_for_slot(&self, slot_id: i64) -> rusqlite::Result<Option<Variant>> {
+        self.conn
+            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants WHERE slot_id = ?1", [slot_id], Self::variant_from)
+            .optional()
+    }
+
+    /// Tie a variant to the slot that will render and post it.
+    pub fn link_variant_slot(&self, id: i64, slot_id: i64) -> Result<(), String> {
+        let n = self.conn.execute("UPDATE variants SET slot_id = ?2, status = 'scheduled' WHERE id = ?1", params![id, slot_id]).map_err(|e| e.to_string())?;
+        if n == 1 { Ok(()) } else { Err("There is no such variant.".into()) }
+    }
+
+    /// A variant follows its slot: planned -> scheduled, creating -> rendering,
+    /// ready, published. A slot that will not happen (missed, failed, cancelled)
+    /// frees the variant: it goes back to approved and can be scheduled again.
+    pub fn sync_variants_from_slots(&self) -> rusqlite::Result<usize> {
+        let followed = self.conn.execute(
+            "UPDATE variants SET status = CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END
+             WHERE slot_id IS NOT NULL AND status != 'discarded'
+               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('planned','creating','ready','published')
+               AND status != CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END",
+            [],
+        )?;
+        let freed = self.conn.execute(
+            "UPDATE variants SET status = 'approved', slot_id = NULL WHERE slot_id IS NOT NULL AND status != 'discarded'
+               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('missed','failed','cancelled')",
+            [],
+        )?;
+        Ok(followed + freed)
+    }
+
     pub fn set_variant_status(&self, id: i64, status: &str) -> Result<(), String> {
         if !VARIANT_STATUSES.contains(&status) {
             return Err(format!("unknown variant status {status:?}"));
@@ -476,5 +515,33 @@ mod tests {
         let local = s.usage_daily(0, -3 * 3600).unwrap();
         assert_eq!(local.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(10, 30)], "both calls are the same day at UTC-3");
         assert_eq!(local[0].3, Some(0.5), "a missing cost does not zero the known one");
+    }
+
+    #[test]
+    fn a_variant_follows_its_slot_and_is_freed_when_the_slot_will_not_happen() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t = s.create_template("T", "", &[], 1).unwrap();
+        let ids = s.add_variants(t, &[("v".into(), json!({"hook": "h"})), ("w".into(), json!({}))], 1).unwrap();
+        s.conn.execute("INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@a', 1, 1, 't', '/p', '/o', 'planned')", []).unwrap();
+        let slot = s.conn.last_insert_rowid();
+        s.link_variant_slot(ids[0], slot).unwrap();
+        assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, "scheduled");
+        assert_eq!(s.variant_for_slot(slot).unwrap().unwrap().id, ids[0]);
+        for (state, want) in [("creating", "rendering"), ("ready", "ready"), ("published", "published")] {
+            s.conn.execute("UPDATE slots SET state = ?1", [state]).unwrap();
+            s.sync_variants_from_slots().unwrap();
+            assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, want, "{state}");
+        }
+        assert_eq!(s.sync_variants_from_slots().unwrap(), 0, "nothing to do when already in step");
+        s.conn.execute("UPDATE slots SET state = 'missed'", []).unwrap();
+        s.sync_variants_from_slots().unwrap();
+        let v = s.get_variant(ids[0]).unwrap().unwrap();
+        assert_eq!((v.status.as_str(), v.slot_id), ("approved", None), "a missed slot frees the variant to be scheduled again");
+        assert_eq!(s.get_variant(ids[1]).unwrap().unwrap().status, "draft", "an unrelated variant is untouched");
+        s.set_variant_status(ids[1], "discarded").unwrap();
+        s.link_variant_slot(ids[1], slot).unwrap();
+        s.conn.execute("UPDATE variants SET status = 'discarded' WHERE id = ?1", [ids[1]]).unwrap();
+        s.sync_variants_from_slots().unwrap();
+        assert_eq!(s.get_variant(ids[1]).unwrap().unwrap().status, "discarded", "a discarded variant stays discarded");
     }
 }

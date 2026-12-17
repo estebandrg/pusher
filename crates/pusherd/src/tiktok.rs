@@ -25,7 +25,7 @@ const RENEW_BEFORE_SECS: i64 = 900;
 const STATS_EVERY_SECS: i64 = 1800;
 const RELINK_WARNING_SECS: i64 = 14 * 86_400;
 
-fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+pub(crate) fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -37,13 +37,17 @@ pub struct Endpoints {
     pub token: String,
     pub revoke: String,
     pub userinfo: String,
+    pub creator_info: String,
+    pub publish_init: String,
+    pub publish_status: String,
     /// Plain http is allowed only for a loopback test server.
     pub allow_http: bool,
 }
 
 impl Endpoints {
     pub fn tiktok() -> Self {
-        Self { auth: tt::AUTH_URL.into(), token: tt::TOKEN_URL.into(), revoke: tt::REVOKE_URL.into(), userinfo: tt::USERINFO_URL.into(), allow_http: false }
+        Self { auth: tt::AUTH_URL.into(), token: tt::TOKEN_URL.into(), revoke: tt::REVOKE_URL.into(), userinfo: tt::USERINFO_URL.into(),
+            creator_info: tt::CREATOR_INFO_URL.into(), publish_init: tt::PUBLISH_INIT_URL.into(), publish_status: tt::PUBLISH_STATUS_URL.into(), allow_http: false }
     }
 
     /// A stand-in server for tests, which must be on this machine.
@@ -58,6 +62,9 @@ impl Endpoints {
             token: format!("{base}/v2/oauth/token/"),
             revoke: format!("{base}/v2/oauth/revoke/"),
             userinfo: format!("{base}/v2/user/info/"),
+            creator_info: format!("{base}/v2/post/publish/creator_info/query/"),
+            publish_init: format!("{base}/v2/post/publish/video/init/"),
+            publish_status: format!("{base}/v2/post/publish/status/fetch/"),
             allow_http: true,
         })
     }
@@ -108,7 +115,7 @@ impl CallError {
 }
 
 /// Run curl with `config` on stdin; return the status and the body.
-fn curl(config: &str) -> Result<(u16, String), String> {
+pub(crate) fn curl(config: &str) -> Result<(u16, String), String> {
     let mut child = Command::new("curl")
         .args(["--config", "-"])
         .stdin(Stdio::piped())
@@ -551,13 +558,15 @@ pub fn unlink(store: &Shared, id: i64) -> Result<Option<String>, String> {
     Ok(warning)
 }
 
+/// The tests share process-wide state (endpoints, sessions, data dir).
+#[cfg(test)]
+pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::SERIAL;
     use std::os::unix::fs::PermissionsExt;
-
-    /// The tests share process-wide state (endpoints, sessions, data dir).
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
     struct FakeState {

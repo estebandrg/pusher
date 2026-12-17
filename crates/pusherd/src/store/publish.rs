@@ -1,0 +1,150 @@
+//! Publishing attempts: one row per try to post a ready slot to TikTok.
+
+use super::Store;
+use rusqlite::{OptionalExtension, params};
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS publishes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    slot_id     INTEGER NOT NULL REFERENCES slots(id),
+    account_id  INTEGER NOT NULL REFERENCES accounts(id),
+    status      TEXT NOT NULL,
+    publish_id  TEXT,
+    privacy     TEXT NOT NULL,
+    caption     TEXT NOT NULL DEFAULT '',
+    error       TEXT,
+    retry       INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS publishes_slot ON publishes(slot_id, id);
+";
+
+/// `preparing` (checking with TikTok), `uploading`, `processing` (TikTok has the
+/// file), `complete`, `failed`.
+pub const ACTIVE: [&str; 3] = ["preparing", "uploading", "processing"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publish {
+    pub id: i64,
+    pub slot_id: i64,
+    pub account_id: i64,
+    pub status: String,
+    pub publish_id: Option<String>,
+    pub privacy: String,
+    pub caption: String,
+    pub error: Option<String>,
+    pub retry: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const COLUMNS: &str = "id, slot_id, account_id, status, publish_id, privacy, caption, error, retry, created_at, updated_at";
+
+fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Publish> {
+    Ok(Publish {
+        id: r.get(0)?, slot_id: r.get(1)?, account_id: r.get(2)?, status: r.get(3)?, publish_id: r.get(4)?, privacy: r.get(5)?, caption: r.get(6)?,
+        error: r.get(7)?, retry: r.get::<_, i64>(8)? != 0, created_at: r.get(9)?, updated_at: r.get(10)?,
+    })
+}
+
+impl Store {
+    /// Start an attempt. Refuses while another is running for the same slot,
+    /// so one click or one retry can never post a video twice.
+    pub fn begin_publish(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, now: i64) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let busy: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status IN ('preparing','uploading','processing')", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if busy > 0 {
+            return Err("This video is already being published.".into());
+        }
+        let done: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status = 'complete'", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if done > 0 {
+            return Err("This video was already published.".into());
+        }
+        tx.execute(
+            "INSERT INTO publishes (slot_id, account_id, status, privacy, caption, created_at, updated_at) VALUES (?1, ?2, 'preparing', ?3, ?4, ?5, ?5)",
+            params![slot_id, account_id, privacy, caption, now],
+        ).map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub fn set_publish(&self, id: i64, status: &str, publish_id: Option<&str>, error: Option<&str>, retry: bool, now: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE publishes SET status = ?2, publish_id = COALESCE(?3, publish_id), error = ?4, retry = ?5, updated_at = ?6 WHERE id = ?1",
+            params![id, status, publish_id, error, retry as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_publish(&self, id: i64) -> rusqlite::Result<Option<Publish>> {
+        self.conn.query_row(&format!("SELECT {COLUMNS} FROM publishes WHERE id = ?1"), [id], from_row).optional()
+    }
+
+    pub fn latest_publish(&self, slot_id: i64) -> rusqlite::Result<Option<Publish>> {
+        self.conn.query_row(&format!("SELECT {COLUMNS} FROM publishes WHERE slot_id = ?1 ORDER BY id DESC LIMIT 1"), [slot_id], from_row).optional()
+    }
+
+    /// Attempts TikTok already has the file for: they can be followed up on a restart.
+    pub fn processing_publishes(&self) -> rusqlite::Result<Vec<Publish>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT {COLUMNS} FROM publishes WHERE status = 'processing'"))?;
+        stmt.query_map([], from_row)?.collect()
+    }
+
+    /// Attempts cut off before TikTok had the whole file cannot be resumed: they fail, loudly.
+    pub fn fail_interrupted_publishes(&self, now: i64) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "UPDATE publishes SET status = 'failed', error = 'Interrupted: pusherd stopped before the video finished uploading. Nothing was posted.', retry = 1, updated_at = ?1 WHERE status IN ('preparing','uploading')",
+            [now],
+        )
+    }
+
+    pub fn account_by_handle(&self, handle: &str) -> rusqlite::Result<Option<super::Account>> {
+        Ok(self.list_accounts()?.into_iter().find(|a| a.handle.eq_ignore_ascii_case(handle)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with_slot() -> (Store, i64, i64) {
+        let s = Store::open_in_memory().unwrap();
+        let acc = s.add_account("@a", "", 0, 1).unwrap();
+        s.conn.execute("INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@a', 1, 1, 't', '/p', '/o.mp4', 'ready')", []).unwrap();
+        let slot = s.conn.last_insert_rowid();
+        (s, acc, slot)
+    }
+
+    #[test]
+    fn only_one_attempt_runs_per_slot_and_a_posted_video_cannot_be_posted_again() {
+        let (mut s, acc, slot) = store_with_slot();
+        let first = s.begin_publish(slot, acc, "SELF_ONLY", "cap", 10).unwrap();
+        assert!(s.begin_publish(slot, acc, "SELF_ONLY", "cap", 11).unwrap_err().contains("already being published"), "a second click while one runs is refused");
+        s.set_publish(first, "failed", None, Some("timeout"), true, 12).unwrap();
+        let second = s.begin_publish(slot, acc, "SELF_ONLY", "cap", 13).unwrap();
+        assert_ne!(first, second, "a failed attempt can be retried");
+        s.set_publish(second, "complete", Some("v_pub~1"), None, false, 14).unwrap();
+        assert!(s.begin_publish(slot, acc, "SELF_ONLY", "cap", 15).unwrap_err().contains("already published"));
+        let last = s.latest_publish(slot).unwrap().unwrap();
+        assert_eq!((last.status.as_str(), last.publish_id.as_deref(), last.retry), ("complete", Some("v_pub~1"), false));
+    }
+
+    #[test]
+    fn a_publish_id_survives_later_updates_and_interrupted_attempts_fail_but_processing_ones_resume() {
+        let (mut s, acc, slot) = store_with_slot();
+        let id = s.begin_publish(slot, acc, "SELF_ONLY", "", 1).unwrap();
+        s.set_publish(id, "uploading", Some("v_pub~9"), None, false, 2).unwrap();
+        s.set_publish(id, "processing", None, None, false, 3).unwrap();
+        assert_eq!(s.get_publish(id).unwrap().unwrap().publish_id.as_deref(), Some("v_pub~9"), "a later update without an id keeps it");
+        assert_eq!(s.processing_publishes().unwrap().len(), 1);
+        assert_eq!(s.fail_interrupted_publishes(9).unwrap(), 0, "TikTok already has this file");
+        s.set_publish(id, "uploading", None, None, false, 4).unwrap();
+        assert_eq!(s.fail_interrupted_publishes(9).unwrap(), 1);
+        let p = s.get_publish(id).unwrap().unwrap();
+        assert!(p.error.unwrap().contains("Nothing was posted") && p.retry && p.status == "failed");
+        assert_eq!(s.account_by_handle("@A").unwrap().unwrap().id, acc, "handles match ignoring case");
+        assert!(s.account_by_handle("@zz").unwrap().is_none());
+    }
+}

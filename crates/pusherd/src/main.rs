@@ -1,6 +1,8 @@
+mod compose;
 mod control;
 mod flow;
 mod hyperframes;
+mod publish;
 mod runner;
 mod scheduler;
 mod store;
@@ -50,6 +52,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    match store.fail_interrupted_publishes(scheduler::unix_now()) {
+        Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted publish attempt(s) as failed"),
+        Ok(_) => {}
+        Err(e) => eprintln!("pusherd: publish recovery failed: {e}"),
+    }
     match store.recover_ai(scheduler::unix_now()) {
         Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted AI job(s) as failed"),
         Ok(_) => {}
@@ -58,8 +65,15 @@ fn main() -> ExitCode {
     let store = Arc::new(Mutex::new(store));
     {
         // Keep linked TikTok accounts' tokens fresh and their numbers current.
+        let store_for_publish = store.clone();
         let store = store.clone();
         std::thread::spawn(move || tiktok::run_maintenance(store));
+        // Follow up posts TikTok already has the file for (also after a restart).
+        let resume = store_for_publish.clone();
+        std::thread::spawn(move || loop {
+            publish::resume_processing(&resume);
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        });
     }
 
     let socket = dir.join("pusherd.sock");
