@@ -26,3 +26,15 @@ If Pusher reports a pending save after a crash, close **all** Pusher instances f
 Set `PUSHER_REDUCED_MOTION=1` when starting the app to show the chat mark in its final position and keep the caret and typing indicator still. This option applies to chat, not to every animation in Pusher.
 
 The [chat stage artboard](../design/chat-stage/01-stage.html) shows the new pixel signature and bottom composer. The [Framecut study](../design/studio-identity/01-framecut.html) documents the earlier app-icon direction.
+
+## Plan posts by chatting
+
+Write what you want in the chat, for example “post both approved variants tomorrow on @cuenta.uno, one at 10:00 and one at 18:00”. The model assigned to **Planner** in Models answers with a **proposed schedule**: one line per post with the variant, the account and the local time. Pusher checks every line before you see it (the variant is approved, the account exists, the time is in the future and exists in your time zone, and your rules hold). If a rule rejects a line, the model gets one chance to correct the plan. Lines that still fail show the reason and cannot be selected. Nothing is scheduled until you press **Schedule selected**.
+
+## Calendar and Posts
+
+**Calendar** shows the week in your local time, per account. Slots that passed while Pusher was not running appear at the top as **missed**, with three choices: run now, reschedule, or discard. A missed slot is never rendered or posted by itself. **Posts** lists rendered and published videos with a frame from each one and its publishing status.
+
+## Publishing on schedule
+
+A variant can be published by hand (**Publish…** on its card, once rendered) or automatically at its time. Automatic publishing is off unless you turn it on for that slot, choosing who can see it and the caption at that moment; it then posts once at the scheduled time. A failed automatic attempt is not retried by itself.
