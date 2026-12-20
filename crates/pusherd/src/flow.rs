@@ -1956,6 +1956,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // S6 (L7)
+    #[test]
+    fn metrics_post_says_untracked_for_a_completed_publish_without_tracking_and_none_without_a_completed_one() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, account, dir) = variant_env("metrics-untracked");
+        let f = Fake::new(vec![]);
+        let t0 = 1_800_000_000;
+        let (old, failed) = {
+            let mut st = lock(&s);
+            let mk = |st: &mut Store| st.add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: t0, local_hour: 9, title: "x".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+            let old = mk(&mut st);
+            let p = st.begin_publish(old, account, "PUBLIC_TO_EVERYONE", "", t0).unwrap();
+            st.set_publish(p, "complete", Some("v~1"), None, false, t0).unwrap();
+            let failed = mk(&mut st);
+            let p = st.begin_publish(failed, account, "PUBLIC_TO_EVERYONE", "", t0).unwrap();
+            st.set_publish(p, "failed", None, Some("boom"), false, t0).unwrap();
+            (old, failed)
+        };
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": old})).unwrap(), json!({"slot_id": old, "visibility": "untracked", "post_ids": [], "snapshots": []}));
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": failed})).unwrap()["visibility"], "none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // S6, S5
     #[test]
     fn metrics_overview_adds_the_latest_numbers_per_account_template_variant_and_hour_with_account_growth() {

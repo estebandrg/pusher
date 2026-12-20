@@ -22,6 +22,12 @@ const POST_CHECK_MAX_SECS: i64 = 7200;
 pub const FAILURE_BACKOFF_SECS: i64 = 900;
 const DAY: i64 = 86_400;
 
+/// A stored `retry_at` still to wait for: one at most a back-off away. Further than that it
+/// can only come from a clock that has since moved back, so the account counts as due (0).
+fn pending_retry(retry_at: i64, now: i64) -> i64 {
+    if retry_at > now + FAILURE_BACKOFF_SECS { 0 } else { retry_at }
+}
+
 /// Seconds to wait after `checks` questions that returned no ids.
 pub fn post_check_delay(checks: i64) -> i64 {
     usize::try_from(checks).ok().and_then(|n| POST_CHECK_LADDER.get(n).copied()).unwrap_or(POST_CHECK_MAX_SECS)
@@ -88,12 +94,18 @@ pub fn follow_posts(store: &Shared, now: i64) -> usize {
         match asked {
             Ok(ids) if !ids.is_empty() => {
                 let _ = s.record_post_ids(p.publish_id, &ids, now);
+                let _ = s.metrics_clear_error(p.account_id);
                 decided += 1;
             }
             other => {
-                if let Err(e) = other {
-                    let retry = s.metrics_state(p.account_id).ok().flatten().map_or(0, |m| m.retry_at);
-                    let _ = s.metrics_failed(p.account_id, now, &e, retry);
+                match other {
+                    Err(e) => {
+                        let retry = s.metrics_state(p.account_id).ok().flatten().map_or(0, |m| pending_retry(m.retry_at, now));
+                        let _ = s.metrics_failed(p.account_id, now, &e, retry);
+                    }
+                    Ok(_) => {
+                        let _ = s.metrics_clear_error(p.account_id);
+                    }
                 }
                 if now - p.started_at >= POST_ID_DEADLINE_SECS {
                     let _ = s.mark_post_private(p.publish_id);
@@ -125,7 +137,7 @@ pub fn refresh_metrics(store: &Shared, now: i64) -> usize {
         let (linked, scoped, retry_at) = {
             let s = lock(store);
             let acc = s.get_account(account).ok().flatten();
-            (acc.as_ref().is_some_and(|a| a.auth_state == "linked"), acc.as_ref().is_some_and(|a| has_video_list(a.scopes.as_deref())), s.metrics_state(account).ok().flatten().map_or(0, |m| m.retry_at))
+            (acc.as_ref().is_some_and(|a| a.auth_state == "linked"), acc.as_ref().is_some_and(|a| has_video_list(a.scopes.as_deref())), s.metrics_state(account).ok().flatten().map_or(0, |m| pending_retry(m.retry_at, now)))
         };
         // Without the permission there is nothing to ask: the account reports `metrics_scope: false`.
         if !linked || !scoped || retry_at > now {
@@ -185,7 +197,9 @@ pub fn row_metrics(store: &Store, slot_id: Option<i64>) -> Value {
 pub fn post_report(store: &Store, slot_id: i64) -> Result<Value, String> {
     let posts = store.slot_posts(slot_id).map_err(|e| e.to_string())?;
     let snapshots = store.slot_snapshots(slot_id).map_err(|e| e.to_string())?;
-    let (visibility, ids) = posts.unwrap_or_else(|| ("none".into(), vec![]));
+    // Completed before metrics existed (or the daemon stopped before tracking began): nothing to report.
+    let none = if store.slot_has_completed_publish(slot_id).map_err(|e| e.to_string())? { "untracked" } else { "none" };
+    let (visibility, ids) = posts.unwrap_or_else(|| (none.into(), vec![]));
     Ok(json!({
         "slot_id": slot_id,
         "visibility": visibility,
