@@ -15,7 +15,7 @@ pub const REVOKE_URL: &str = "https://open.tiktokapis.com/v2/oauth/revoke/";
 pub const USERINFO_URL: &str = "https://open.tiktokapis.com/v2/user/info/";
 
 /// What Pusher may ask for. Anything else is refused before it reaches TikTok.
-pub const SCOPES: [&str; 5] = ["user.info.basic", "user.info.profile", "user.info.stats", "video.upload", "video.publish"];
+pub const SCOPES: [&str; 6] = ["user.info.basic", "user.info.profile", "user.info.stats", "video.list", "video.upload", "video.publish"];
 
 // ---------------------------------------------------------------- sha256 --
 
@@ -514,6 +514,94 @@ pub fn parse_post_status(body: &str) -> Result<PostState, ApiError> {
     })
 }
 
+// ---------------------------------------------------------------- metrics --
+
+pub const VIDEO_QUERY_URL: &str = "https://open.tiktokapis.com/v2/video/query/";
+/// What `/v2/video/query/` is asked for.
+pub const VIDEO_FIELDS: &str = "id,view_count,like_count,comment_count,share_count,create_time";
+/// TikTok answers at most this many video ids per request.
+pub const MAX_VIDEO_IDS: usize = 20;
+
+/// The post ids of a status answer (`publicaly_available_post_id`, spelled that
+/// way by TikTok). Empty until the post is public and has passed moderation,
+/// which can be after `PUBLISH_COMPLETE`.
+pub fn parse_post_ids(body: &str) -> Result<Vec<i64>, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    let Some(list) = v.pointer("/data/publicaly_available_post_id") else { return Ok(vec![]) };
+    if list.is_null() {
+        return Ok(vec![]);
+    }
+    let list = list.as_array().ok_or_else(|| ApiError::Malformed("publicaly_available_post_id is not a list".into()))?;
+    let mut ids = Vec::new();
+    for item in list {
+        let id = item.as_i64().or_else(|| item.as_str().and_then(|t| t.parse().ok())).filter(|n| *n > 0).ok_or_else(|| ApiError::Malformed("a post id is not a number".into()))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// `/v2/video/query/?fields=...` on `base` (TikTok's, or a loopback test one).
+pub fn video_query_url(base: &str) -> String {
+    format!("{base}?fields={}", urlencode(VIDEO_FIELDS))
+}
+
+/// The request body: `{"filters":{"video_ids":["..."]}}`, 1 to 20 ids.
+pub fn video_query_body(ids: &[i64]) -> Result<String, String> {
+    if ids.is_empty() {
+        return Err("Ask for at least one video.".into());
+    }
+    if ids.len() > MAX_VIDEO_IDS {
+        return Err(format!("TikTok answers at most {MAX_VIDEO_IDS} videos per request."));
+    }
+    // TikTok documents the ids as strings: they are int64 and must not be rounded by a client.
+    Ok(serde_json::json!({"filters": {"video_ids": ids.iter().map(i64::to_string).collect::<Vec<_>>()}}).to_string())
+}
+
+/// One video's numbers at the moment of the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoStats {
+    pub id: i64,
+    pub views: i64,
+    pub likes: i64,
+    pub comments: i64,
+    pub shares: i64,
+    pub created_at: Option<i64>,
+}
+
+/// `{"data":{"videos":[{...}]},"error":{"code":"ok"}}`. A video TikTok does not
+/// return (deleted, private) is simply absent; a returned one with a missing
+/// number is an error, never a zero.
+pub fn parse_video_query(body: &str) -> Result<Vec<VideoStats>, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    let videos = match v.pointer("/data/videos") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(l) => l.as_array().ok_or_else(|| ApiError::Malformed("videos is not a list".into()))?,
+    };
+    let int = |o: &Value, k: &str| o.get(k).and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())));
+    videos
+        .iter()
+        .map(|o| {
+            let need = |k: &str| int(o, k).filter(|n| *n >= 0).ok_or_else(|| ApiError::Malformed(format!("a video has no {k}")));
+            Ok(VideoStats {
+                id: int(o, "id").filter(|n| *n > 0).ok_or_else(|| ApiError::Malformed("a video has no id".into()))?,
+                views: need("view_count")?,
+                likes: need("like_count")?,
+                comments: need("comment_count")?,
+                shares: need("share_count")?,
+                created_at: int(o, "create_time"),
+            })
+        })
+        .collect()
+}
+
 /// A fail reason in words, with whether trying again can help.
 pub fn explain_failure(reason: &str) -> (String, bool) {
     let (text, retry) = match reason {
@@ -796,6 +884,53 @@ mod tests {
         let e = parse_init(r#"{"data":{},"error":{"code":"unaudited_client_can_only_post_to_private_accounts","message":"x"}}"#).unwrap_err();
         assert!(explain_api_error(match &e { ApiError::Api { code, .. } => code, _ => "" }).unwrap().contains("audit"));
         assert!(matches!(parse_init(r#"{"data":{"publish_id":"p"},"error":{"code":"ok"}}"#), Err(ApiError::Malformed(m)) if m.contains("upload_url")));
+    }
+
+    #[test]
+    fn video_scope_is_known_and_sorted_between_stats_and_publish() {
+        assert_eq!(normalize_scopes(&["video.publish", "video.list", "user.info.stats"]).unwrap(), "user.info.basic,user.info.stats,video.list,video.publish");
+        assert_eq!(normalize_scopes(&["video.list"]).unwrap(), "user.info.basic,video.list");
+    }
+
+    #[test]
+    fn post_ids_come_from_the_status_answer_only_once_public() {
+        let done = r#"{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7123456789012345678,7123456789012345679],"uploaded_bytes":1234},"error":{"code":"ok","message":"","log_id":"x"}}"#;
+        assert_eq!(parse_post_ids(done).unwrap(), vec![7123456789012345678, 7123456789012345679]);
+        assert_eq!(parse_post_status(done).unwrap(), PostState::Complete, "the state is still read as before");
+        let early = r#"{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[]},"error":{"code":"ok","message":""}}"#;
+        assert_eq!(parse_post_ids(early).unwrap(), Vec::<i64>::new());
+        assert_eq!(parse_post_ids(r#"{"data":{"status":"PUBLISH_COMPLETE"},"error":{"code":"ok"}}"#).unwrap(), Vec::<i64>::new(), "no field yet");
+        assert_eq!(parse_post_ids(r#"{"data":{"publicaly_available_post_id":["7123456789012345678",7123456789012345678]},"error":{"code":"ok"}}"#).unwrap(), vec![7123456789012345678], "strings are read, repeats dropped");
+        assert!(parse_post_ids(r#"{"data":{"publicaly_available_post_id":["x"]},"error":{"code":"ok"}}"#).is_err());
+        assert!(parse_post_ids(r#"{"data":{"publicaly_available_post_id":5},"error":{"code":"ok"}}"#).is_err());
+        assert!(matches!(parse_post_ids(r#"{"data":{},"error":{"code":"invalid_publish_id","message":"no"}}"#), Err(ApiError::Api { .. })));
+        assert!(parse_post_ids("not json").is_err());
+    }
+
+    #[test]
+    fn the_video_query_asks_for_at_most_twenty_ids_and_reads_every_number() {
+        assert_eq!(video_query_url("https://open.tiktokapis.com/v2/video/query/"), "https://open.tiktokapis.com/v2/video/query/?fields=id%2Cview_count%2Clike_count%2Ccomment_count%2Cshare_count%2Ccreate_time");
+        assert_eq!(video_query_url(VIDEO_QUERY_URL), format!("{VIDEO_QUERY_URL}?fields={}", urlencode(VIDEO_FIELDS)));
+        assert_eq!(video_query_body(&[7123456789012345678, 2]).unwrap(), r#"{"filters":{"video_ids":["7123456789012345678","2"]}}"#);
+        let twenty: Vec<i64> = (1..=20).collect();
+        assert!(video_query_body(&twenty).is_ok());
+        assert!(video_query_body(&(1..=21).collect::<Vec<i64>>()).unwrap_err().contains("at most 20"));
+        assert!(video_query_body(&[]).is_err());
+
+        let body = r#"{"data":{"videos":[{"id":"7123456789012345678","create_time":1700000000,"view_count":1500,"like_count":120,"comment_count":8,"share_count":3},{"id":7123456789012345679,"create_time":1700000500,"view_count":0,"like_count":0,"comment_count":0,"share_count":0}],"cursor":0,"has_more":false},"error":{"code":"ok","message":"","log_id":"x"}}"#;
+        assert_eq!(
+            parse_video_query(body).unwrap(),
+            vec![
+                VideoStats { id: 7123456789012345678, views: 1500, likes: 120, comments: 8, shares: 3, created_at: Some(1_700_000_000) },
+                VideoStats { id: 7123456789012345679, views: 0, likes: 0, comments: 0, shares: 0, created_at: Some(1_700_000_500) },
+            ]
+        );
+        assert_eq!(parse_video_query(r#"{"data":{"videos":[]},"error":{"code":"ok"}}"#).unwrap(), vec![], "a video TikTok does not return is absent");
+        assert_eq!(parse_video_query(r#"{"data":{},"error":{"code":"ok"}}"#).unwrap(), vec![]);
+        let missing = r#"{"data":{"videos":[{"id":"5","view_count":1,"like_count":1,"comment_count":1}]},"error":{"code":"ok"}}"#;
+        assert!(matches!(parse_video_query(missing), Err(ApiError::Malformed(m)) if m.contains("share_count")), "a missing number is an error, not a zero");
+        assert!(matches!(parse_video_query(r#"{"data":{},"error":{"code":"scope_not_authorized","message":"no"}}"#), Err(ApiError::Api { code, .. }) if code == "scope_not_authorized"));
+        assert!(parse_video_query("<html>").is_err());
     }
 
     #[test]

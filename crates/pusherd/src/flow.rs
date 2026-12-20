@@ -71,10 +71,10 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 19] = [
+const SCOPED: [&str; 21] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
-    "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan",
+    "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "metrics.post", "metrics.overview",
 ];
 const SCOPED_PLANS: [&str; 2] = ["plan.get", "plan.accept"];
 
@@ -102,7 +102,7 @@ fn account_json(a: &crate::store::Account) -> Value {
     let now = crate::scheduler::unix_now();
     json!({"id": a.id, "handle": a.handle, "network": a.network, "note": a.note, "hue": a.hue, "auth_state": a.auth_state, "has_credentials": has,
            "display_name": a.display_name, "avatar_url": a.avatar_url, "followers": a.followers, "following": a.following, "likes": a.likes, "videos": a.videos,
-           "scopes": a.scopes, "linked_at": a.linked_at, "stats_at": a.stats_at,
+           "scopes": a.scopes, "metrics_scope": crate::metrics::metrics_scope(a.scopes.as_deref()), "linked_at": a.linked_at, "stats_at": a.stats_at,
            "relink_soon": a.auth_state == "linked" && crate::tiktok::relink_soon(a.id, now),
            "link_error": crate::tiktok::last_error(a.id)})
 }
@@ -444,14 +444,14 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 43] = [
+    const OURS: [&str; 45] = [
         "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
         "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
         "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
-        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept",
+        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "metrics.post", "metrics.overview",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -651,7 +651,8 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     let publish = v.slot_id.and_then(|id| st.latest_publish(id).ok().flatten());
                     json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id,
                            "slot": slot.map(|s| json!({"state": s.state.as_str(), "at": s.at, "account": s.account, "reason": s.reason, "output_exists": s.output.is_file()})),
-                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy}))})
+                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
+                           "metrics": crate::metrics::row_metrics(&st, v.slot_id)})
                 }).collect::<Vec<_>>();
                 Ok(json!({"variants": rows}))
             }
@@ -761,7 +762,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &["id", "scopes"])?;
                 let scopes: Vec<&str> = match o.get("scopes") {
                     Some(v) => v.as_array().ok_or("scopes must be a list")?.iter().map(|x| x.as_str().ok_or("scopes must be strings")).collect::<Result<_, _>>()?,
-                    None => vec!["user.info.stats", "video.publish"],
+                    None => vec!["user.info.stats", "video.list", "video.publish"],
                 };
                 crate::tiktok::start_link(store, int(o, "id")?, &scopes, clock())
             }
@@ -825,9 +826,23 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                            "reason": s.reason, "output": s.output, "output_exists": s.output.is_file(),
                            "variant_id": variant.as_ref().map(|v| v.id), "variant_title": variant.as_ref().map(|v| v.title.clone()),
                            "template_name": template.map(|t| t.name), "auto_publish": st.slot_auto_publish(s.id).ok().flatten(),
-                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy}))})
+                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
+                           "metrics": crate::metrics::row_metrics(&st, Some(s.id))})
                 }).collect::<Vec<_>>();
                 Ok(json!({"slots": rows}))
+            }
+            "metrics.post" => {
+                only(o, &["slot_id"])?;
+                mine(store, ws, Owned::Slot, int(o, "slot_id")?, "There is no such slot.")?;
+                crate::metrics::post_report(&lock(store), int(o, "slot_id")?)
+            }
+            "metrics.overview" => {
+                only(o, &["since"])?;
+                let since = match o.get("since") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("since must be an integer (unix seconds)")?),
+                };
+                crate::metrics::overview(&lock(store), ws, since)
             }
             "chat.plan" => {
                 only(o, &["message", "time_zone"])?;
@@ -1828,6 +1843,171 @@ mod tests {
         call(&s, &f, "workspace.unlink_account", json!({"workspace": b, "account": account})).unwrap();
         assert_eq!(call(&s, &f, "account.list", json!({"workspace": b})).unwrap()["accounts"], json!([]));
         assert_eq!(call(&s, &f, "workspace.unlink_account", json!({"workspace": 99, "account": account})).unwrap_err(), "There is no such workspace.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---------------------------------------------------------------- metrics --
+
+    /// A variant of `template`, scheduled by hand into a slot at `hour`, whose publish completed
+    /// at `t0` with post `post` measured by `snaps` (at, views, likes, comments, shares).
+    fn measured(s: &Shared, ws: i64, template: i64, title: &str, account: (i64, &str), hour: u8, t0: i64, post: i64, snaps: &[(i64, i64, i64, i64, i64)]) -> (i64, i64) {
+        let variant = approved_variant(s, template, title, "hook", json!([]));
+        let mut st = lock(s);
+        let slot = st.add_slot(ws, &pusher_core::slots::NewSlot { account: account.1.into(), at: t0, local_hour: hour, title: title.into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        st.link_variant_slot(variant, slot).unwrap();
+        let publish = st.begin_publish(slot, account.0, "PUBLIC_TO_EVERYONE", "", t0).unwrap();
+        st.set_publish(publish, "complete", Some("v_pub~1"), None, false, t0).unwrap();
+        st.begin_post_tracking(publish, t0, t0 + 60, &[post]).unwrap();
+        for (at, views, likes, comments, shares) in snaps {
+            st.add_video_snapshot(post, *at, *views, *likes, *comments, *shares).unwrap();
+        }
+        (variant, slot)
+    }
+
+    // S6
+    #[test]
+    fn metrics_post_reports_ids_visibility_and_snapshots_and_a_slot_of_another_workspace_is_missing() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("metrics-post");
+        let f = Fake::new(vec![]);
+        let b = new_ws(&s, &f, "B");
+        let t0 = 1_800_000_000;
+        let (_, slot) = measured(&s, DEFAULT_WORKSPACE, t, "Neon", (account, "@cuenta"), 18, t0, 7123456789012345678, &[(t0 + 3600, 100, 10, 1, 0), (t0 + 86_400, 500, 50, 5, 2)]);
+        let expect = json!({"slot_id": slot, "visibility": "public", "post_ids": ["7123456789012345678"], "snapshots": [
+            {"post_id": "7123456789012345678", "at": t0 + 3600, "views": 100, "likes": 10, "comments": 1, "shares": 0},
+            {"post_id": "7123456789012345678", "at": t0 + 86_400, "views": 500, "likes": 50, "comments": 5, "shares": 2}]});
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": slot})).unwrap(), expect);
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": slot, "workspace": 1})).unwrap(), expect);
+        // A slot that was never published, and one that is still looking for its ids.
+        let plain = lock(&s).add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: t0, local_hour: 9, title: "x".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": plain})).unwrap(), json!({"slot_id": plain, "visibility": "none", "post_ids": [], "snapshots": []}));
+        {
+            let mut st = lock(&s);
+            let p = st.begin_publish(plain, account, "SELF_ONLY", "", t0).unwrap();
+            st.set_publish(p, "complete", Some("v_pub~2"), None, false, t0).unwrap();
+            st.begin_post_tracking(p, t0, t0 + 60, &[]).unwrap();
+        }
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": plain})).unwrap()["visibility"], "pending");
+        // Another workspace, an unknown slot and bad requests.
+        let missing = "There is no such slot.";
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": slot, "workspace": b})).unwrap_err(), missing, "answers like a slot that does not exist");
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": 9999})).unwrap_err(), missing);
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": slot, "workspace": 99})).unwrap_err(), "There is no such workspace.");
+        assert!(call(&s, &f, "metrics.post", json!({"slot_id": slot, "x": 1})).unwrap_err().contains("unknown field"));
+        assert!(call(&s, &f, "metrics.post", json!({})).is_err());
+        assert_eq!(call(&s, &f, "metrics.post", json!({"slot_id": slot})).unwrap(), expect, "refused requests changed nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S6, S5
+    #[test]
+    fn metrics_overview_adds_the_latest_numbers_per_account_template_variant_and_hour_with_account_growth() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t1, a, dir) = variant_env("metrics-overview");
+        let f = Fake::new(vec![]);
+        let t2 = lock(&s).create_template(DEFAULT_WORKSPACE, "Day montage", "", &[], 1).unwrap();
+        let o = lock(&s).add_account("@otra", "", 1, 1).unwrap();
+        lock(&s).link_account(DEFAULT_WORKSPACE, o).unwrap();
+        lock(&s).set_linked(a, &pusher_core::tiktok::Profile { open_id: "oa".into(), ..Default::default() }, "user.info.basic,user.info.stats,video.list", 1).unwrap();
+        let b = new_ws(&s, &f, "B");
+        lock(&s).link_account(b, a).unwrap();
+        let t0 = 1_800_000_000;
+        let (v1, _) = measured(&s, DEFAULT_WORKSPACE, t1, "One", (a, "@cuenta"), 18, t0, 101, &[(t0 + 3600, 100, 10, 1, 0), (t0 + 86_400, 500, 50, 5, 2)]);
+        let (v2, _) = measured(&s, DEFAULT_WORKSPACE, t1, "Two", (a, "@cuenta"), 9, t0 + 100, 102, &[(t0 + 3700, 200, 20, 2, 1)]);
+        let (v3, _) = measured(&s, DEFAULT_WORKSPACE, t2, "Three", (o, "@otra"), 18, t0 + 200, 103, &[(t0 + 3800, 1000, 100, 10, 3)]);
+        // A post without any snapshot yet is not counted.
+        measured(&s, DEFAULT_WORKSPACE, t2, "Unmeasured", (o, "@otra"), 3, t0 + 300, 104, &[]);
+        for (at, followers, likes, videos) in [(t0 + 10, 100, 5, 3), (t0 + 20, 130, 9, 4)] {
+            lock(&s).add_account_snapshot(a, at, &pusher_core::tiktok::Profile { followers: Some(followers), likes: Some(likes), videos: Some(videos), ..Default::default() }).unwrap();
+        }
+        let all = call(&s, &f, "metrics.overview", json!({})).unwrap();
+        let totals = |posts: i64, views: i64, likes: i64, comments: i64, shares: i64| json!({"posts": posts, "views": views, "likes": likes, "comments": comments, "shares": shares});
+        let with = |mut base: Value, extra: Value| {
+            base.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            base
+        };
+        assert_eq!(all["since"], Value::Null);
+        assert_eq!(all["accounts"], json!([
+            with(totals(2, 700, 70, 7, 3), json!({"account_id": a, "account": "@cuenta", "metrics_scope": true, "last_refresh": null, "error": null,
+                "growth": {"from": t0 + 10, "to": t0 + 20, "samples": 2, "followers": {"start": 100, "end": 130, "delta": 30}, "likes": {"start": 5, "end": 9, "delta": 4}, "videos": {"start": 3, "end": 4, "delta": 1}}})),
+            with(totals(1, 1000, 100, 10, 3), json!({"account_id": o, "account": "@otra", "metrics_scope": false, "last_refresh": null, "error": null, "growth": null})),
+        ]));
+        assert_eq!(all["templates"], json!([
+            with(totals(2, 700, 70, 7, 3), json!({"template_id": t1, "template": "Night montage"})),
+            with(totals(1, 1000, 100, 10, 3), json!({"template_id": t2, "template": "Day montage"})),
+        ]));
+        assert_eq!(all["variants"], json!([
+            with(totals(1, 500, 50, 5, 2), json!({"variant_id": v1, "variant": "One", "template_id": t1})),
+            with(totals(1, 200, 20, 2, 1), json!({"variant_id": v2, "variant": "Two", "template_id": t1})),
+            with(totals(1, 1000, 100, 10, 3), json!({"variant_id": v3, "variant": "Three", "template_id": t2})),
+        ]));
+        assert_eq!(all["hours"], json!([with(totals(1, 200, 20, 2, 1), json!({"local_hour": 9})), with(totals(2, 1500, 150, 15, 5), json!({"local_hour": 18}))]));
+        // `since` keeps the posts made from then on and the growth measured from then on.
+        let late = call(&s, &f, "metrics.overview", json!({"since": t0 + 150})).unwrap();
+        assert_eq!(late["since"], t0 + 150);
+        assert_eq!(late["variants"].as_array().unwrap().len(), 1);
+        assert_eq!((late["accounts"][0]["posts"].as_i64(), late["accounts"][1]["views"].as_i64()), (Some(0), Some(1000)));
+        let g = call(&s, &f, "metrics.overview", json!({"since": t0 + 15})).unwrap()["accounts"][0]["growth"].clone();
+        assert_eq!((g["samples"].as_i64(), g["followers"].clone()), (Some(1), json!({"start": 130, "end": 130, "delta": 0})));
+        // Another workspace has none of these posts (its account's growth is the account's own).
+        let other = call(&s, &f, "metrics.overview", json!({"workspace": b})).unwrap();
+        assert_eq!((other["accounts"].as_array().unwrap().len(), other["accounts"][0]["posts"].as_i64(), other["templates"].clone(), other["variants"].clone(), other["hours"].clone()), (1, Some(0), json!([]), json!([]), json!([])));
+        assert_eq!(other["accounts"][0]["growth"]["followers"]["end"], 130);
+        assert_eq!(call(&s, &f, "metrics.overview", json!({"workspace": 99})).unwrap_err(), "There is no such workspace.");
+        assert!(call(&s, &f, "metrics.overview", json!({"since": "x"})).unwrap_err().contains("since"));
+        assert!(call(&s, &f, "metrics.overview", json!({"y": 1})).unwrap_err().contains("unknown field"));
+        // Nothing yet: empty lists, not an error.
+        let empty = call(&s, &f, "metrics.overview", json!({"since": t0 + 999_999})).unwrap();
+        assert_eq!((empty["templates"].clone(), empty["variants"].clone(), empty["hours"].clone()), (json!([]), json!([]), json!([])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S6
+    #[test]
+    fn slot_and_variant_rows_carry_their_latest_numbers_or_null() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, a, dir) = variant_env("metrics-rows");
+        let f = Fake::new(vec![]);
+        let t0 = 1_800_000_000;
+        let (v, slot) = measured(&s, DEFAULT_WORKSPACE, t, "One", (a, "@cuenta"), 18, t0, 101, &[]);
+        let row = |name: &str, key: &str, id: i64| call(&s, &f, name, json!({})).unwrap()[key].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        assert!(row("slots.overview", "slots", slot)["metrics"].is_null() && row("variants.list", "variants", v)["metrics"].is_null(), "published but not measured yet");
+        lock(&s).add_video_snapshot(101, t0 + 3600, 100, 10, 1, 0).unwrap();
+        lock(&s).add_video_snapshot(101, t0 + 7200, 150, 12, 1, 1).unwrap();
+        let want = json!({"at": t0 + 7200, "views": 150, "likes": 12, "comments": 1, "shares": 1});
+        assert_eq!(row("slots.overview", "slots", slot)["metrics"], want);
+        assert_eq!(row("variants.list", "variants", v)["metrics"], want);
+        // The rest of the row is as before.
+        assert_eq!(row("slots.overview", "slots", slot)["variant_title"], "One");
+        let plain = lock(&s).add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: t0, local_hour: 9, title: "plain".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        assert!(row("slots.overview", "slots", plain)["metrics"].is_null(), "a slot never published has none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S4
+    #[test]
+    fn an_account_row_says_whether_it_was_linked_with_video_list_and_new_links_ask_for_it_by_default() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pusher-metrics-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_data_dir(dir.clone());
+        let s = store();
+        let f = Fake::new(vec![]);
+        let add = |h: &str| call(&s, &f, "account.add", json!({"handle": h})).unwrap();
+        let (with, without, never) = (add("@with")["id"].as_i64().unwrap(), add("@without")["id"].as_i64().unwrap(), add("@never")["id"].as_i64().unwrap());
+        let p = pusher_core::tiktok::Profile { open_id: "o".into(), ..Default::default() };
+        lock(&s).set_linked(with, &p, "user.info.basic,user.info.stats,video.list,video.publish", 1).unwrap();
+        lock(&s).set_linked(without, &pusher_core::tiktok::Profile { open_id: "p".into(), ..p.clone() }, "user.info.basic,user.info.stats,video.publish", 1).unwrap();
+        let listed = call(&s, &f, "account.list", json!({})).unwrap();
+        let flags: Vec<(String, bool, String)> = listed["accounts"].as_array().unwrap().iter().map(|a| (a["handle"].as_str().unwrap().into(), a["metrics_scope"].as_bool().unwrap(), a["auth_state"].as_str().unwrap().into())).collect();
+        assert_eq!(flags, [("@with".into(), true, "linked".into()), ("@without".into(), false, "linked".into()), ("@never".into(), false, "not_configured".into())], "nothing is forced into needs_relink");
+        // Linking without naming scopes now includes video.list; naming them is respected.
+        call(&s, &f, "account.set_oauth", json!({"id": never, "client_key": "K", "client_secret": "S"})).unwrap();
+        let started = call(&s, &f, "account.link_start", json!({"id": never})).unwrap();
+        assert_eq!(started["scope"], "user.info.basic,user.info.stats,video.list,video.publish");
+        call(&s, &f, "account.link_cancel", json!({"id": never})).unwrap();
+        let named = call(&s, &f, "account.link_start", json!({"id": never, "scopes": ["video.publish"]})).unwrap();
+        assert_eq!(named["scope"], "user.info.basic,video.publish");
+        call(&s, &f, "account.link_cancel", json!({"id": never})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

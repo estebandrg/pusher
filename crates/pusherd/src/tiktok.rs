@@ -40,6 +40,7 @@ pub struct Endpoints {
     pub creator_info: String,
     pub publish_init: String,
     pub publish_status: String,
+    pub video_query: String,
     /// Plain http is allowed only for a loopback test server.
     pub allow_http: bool,
 }
@@ -47,7 +48,7 @@ pub struct Endpoints {
 impl Endpoints {
     pub fn tiktok() -> Self {
         Self { auth: tt::AUTH_URL.into(), token: tt::TOKEN_URL.into(), revoke: tt::REVOKE_URL.into(), userinfo: tt::USERINFO_URL.into(),
-            creator_info: tt::CREATOR_INFO_URL.into(), publish_init: tt::PUBLISH_INIT_URL.into(), publish_status: tt::PUBLISH_STATUS_URL.into(), allow_http: false }
+            creator_info: tt::CREATOR_INFO_URL.into(), publish_init: tt::PUBLISH_INIT_URL.into(), publish_status: tt::PUBLISH_STATUS_URL.into(), video_query: tt::VIDEO_QUERY_URL.into(), allow_http: false }
     }
 
     /// A stand-in server for tests, which must be on this machine.
@@ -65,6 +66,7 @@ impl Endpoints {
             creator_info: format!("{base}/v2/post/publish/creator_info/query/"),
             publish_init: format!("{base}/v2/post/publish/video/init/"),
             publish_status: format!("{base}/v2/post/publish/status/fetch/"),
+            video_query: format!("{base}/v2/video/query/"),
             allow_http: true,
         })
     }
@@ -501,7 +503,12 @@ pub fn refresh_profile(store: &Shared, id: i64, now: i64) -> Result<(), String> 
     let ep = endpoints();
     match fetch_profile(&ep, &stored.access_token, &stored.scope) {
         Ok(p) => {
-            lock(store).set_profile(id, &p, now)?;
+            {
+                let s = lock(store);
+                s.set_profile(id, &p, now)?;
+                // Growth over time: every refresh adds a snapshot, none is overwritten.
+                s.add_account_snapshot(id, now, &p).map_err(|e| e.to_string())?;
+            }
             note_error(id, None);
             Ok(())
         }
@@ -526,6 +533,9 @@ pub fn maintain(store: &Shared, now: i64) {
             let _ = refresh_profile(store, a.id, now);
         }
     }
+    // Post ids TikTok has not given yet, then the numbers of the posts that are due.
+    crate::metrics::follow_posts(store, now);
+    crate::metrics::refresh_metrics(store, now);
 }
 
 pub fn run_maintenance(store: Shared) {
@@ -861,6 +871,31 @@ mod tests {
         save_tokens(id, &s).unwrap();
         assert!(ensure_access(&e.store, id, now).unwrap_err().contains("expired"));
         assert!(relink_soon(id, now));
+    }
+
+    // S5
+    #[test]
+    fn every_profile_refresh_appends_an_account_snapshot_and_none_is_overwritten() {
+        let e = env("open-5");
+        let id = add_account(&e, "@a", "APP", "PASS");
+        let (_, q) = begin(&e, id);
+        browser(&q["redirect_uri"], &format!("code=GOOD-CODE&state={}", q["state"]));
+        wait_for(id, "linked");
+        assert!(lock(&e.store).account_snapshots(id, 0).unwrap().is_empty(), "linking is not a refresh");
+        let now = crate::scheduler::unix_now();
+        refresh_profile(&e.store, id, now).unwrap();
+        e.fake.state.lock().unwrap().followers = 2500;
+        refresh_profile(&e.store, id, now + 1800).unwrap();
+        let rows = lock(&e.store).account_snapshots(id, 0).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.at, r.followers, r.likes, r.videos)).collect::<Vec<_>>(), [(now, Some(1000), None, Some(7)), (now + 1800, Some(2500), None, Some(7))], "TikTok sent no likes, so none are invented");
+        assert_eq!(lock(&e.store).get_account(id).unwrap().unwrap().followers, Some(2500), "the account row still holds the latest");
+        // A failed refresh records nothing.
+        let mut s = load_tokens(id).unwrap();
+        s.access_expires_at = now + 60;
+        save_tokens(id, &s).unwrap();
+        e.fake.state.lock().unwrap().reject_refresh = true;
+        assert!(refresh_profile(&e.store, id, now + 3600).is_err());
+        assert_eq!(lock(&e.store).account_snapshots(id, 0).unwrap().len(), 2);
     }
 
     #[test]

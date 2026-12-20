@@ -2,6 +2,7 @@ mod compose;
 mod control;
 mod flow;
 mod hyperframes;
+mod metrics;
 mod planner;
 mod publish;
 mod runner;

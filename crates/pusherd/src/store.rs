@@ -10,11 +10,13 @@ use std::path::Path;
 
 mod accounts;
 mod ai;
+mod metrics;
 mod plans;
 mod publish;
 mod workspaces;
 pub use workspaces::{DEFAULT as DEFAULT_WORKSPACE, Owned, Workspace};
 pub use accounts::Account;
+pub use metrics::MeasuredPost;
 pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, UsageRow, Variant};
 
@@ -88,6 +90,7 @@ impl Store {
         conn.execute_batch(accounts::SCHEMA)?;
         accounts::migrate(&conn)?;
         conn.execute_batch(publish::SCHEMA)?;
+        conn.execute_batch(metrics::SCHEMA)?;
         ai::migrate(&conn)?;
         workspaces::migrate(&conn)?;
         Ok(Self { conn })
