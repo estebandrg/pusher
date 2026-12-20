@@ -64,20 +64,20 @@ pub fn panel() -> Div {
         .border_color(rgb(tokens::PANEL_BORDER))
 }
 
+/// Rosefall surfaces use a tinted edge rather than a white overlay.
 pub fn glass_card() -> Div {
     div()
-        .rounded_xl()
+        .rounded(px(14.0))
         .bg(linear_gradient(
-            180.0,
-            linear_color_stop(tint(0x20), 0.0),
-            linear_color_stop(tint(0x0e), 1.0),
+            155.0,
+            linear_color_stop(rgb(0x21151e), 0.0),
+            linear_color_stop(rgb(0x120d12), 1.0),
         ))
         .border_1()
-        .border_color(tint(0x28))
-        .shadow(vec![shadow(0.28, 20.0, 8.0, -6.0)])
+        .border_color(hex_a(tokens::ACCENT, 0x32))
+        .shadow(vec![shadow(0.22, 14.0, 5.0, -4.0)])
 }
 
-/// Rounded gradient tile holding an icon.
 pub fn icon_tile(name: &str, tile: f32, hue: u32) -> Div {
     div()
         .size(px(tile))
@@ -85,15 +85,30 @@ pub fn icon_tile(name: &str, tile: f32, hue: u32) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(tile * 0.3))
+        .rounded(px(tile * 0.32))
         .bg(linear_gradient(
-            135.0,
-            linear_color_stop(hex_a(hue, 0x4a), 0.0),
-            linear_color_stop(hex_a(hue, 0x14), 1.0),
+            145.0,
+            linear_color_stop(hex_a(hue, 0x32), 0.0),
+            linear_color_stop(hex_a(hue, 0x0b), 1.0),
         ))
         .border_1()
-        .border_color(hex_a(hue, 0x55))
-        .child(icon(name, tile * 0.5, rgb(hue)))
+        .border_color(hex_a(hue, 0x44))
+        .child(icon(name, tile * 0.54, rgb(hue)))
+}
+
+pub fn page_title(symbol: &str, title: &'static str) -> Div {
+    div().flex().flex_none().items_center().gap_2()
+        .child(icon_tile(symbol, 32.0, tokens::ACCENT))
+        .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+}
+
+pub fn badge(label: &str, hue: u32) -> Div {
+    div().flex_none().flex().items_center().gap(px(5.0))
+        .px(px(8.0)).py(px(3.0)).rounded(px(6.0))
+        .bg(hex_a(hue, 0x18))
+        .text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(rgb(hue))
+        .child(div().size(px(5.0)).rounded_full().bg(rgb(hue)))
+        .child(label.to_owned())
 }
 
 pub fn status_chip(state: &str) -> Div {
@@ -132,19 +147,19 @@ pub fn section_header(icon_name: &str, title: &str, hint: &str) -> Div {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(icon(icon_name, 14.0, rgb(tokens::ACCENT)))
+                .child(icon_tile(icon_name, 28.0, tokens::ACCENT))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(14.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(muted(0.7))
-                        .child(title.to_uppercase()),
+                        .text_color(rgb(tokens::TEXT))
+                        .child(title.to_owned()),
                 ),
         )
         .child(
             div()
                 .text_size(px(11.5))
-                .text_color(muted(0.4))
+                .text_color(muted(0.67))
                 .child(hint.to_owned()),
         )
 }

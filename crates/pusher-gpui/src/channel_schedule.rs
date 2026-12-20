@@ -194,7 +194,6 @@ impl PusherApp {
                     app.go(Page::Chat, cx);
                 }
                 app.compact_sidebar = false;
-                app.focus_search_open = false;
                 app.settings_open = false;
                 app.notif_open = false;
                 if window.viewport_size().width.as_f32() < crate::layout::MEDIA_INLINE_MIN {

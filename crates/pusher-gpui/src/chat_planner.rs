@@ -83,7 +83,7 @@ impl PusherApp {
                             app.chat_plans.insert(sid, ChatPlan { job, plan, chosen, status: None, busy: false });
                         }
                     }
-                    Err(e) if e.starts_with("connect") => app.say(sid, "pusherd is not running, so the planner cannot answer. Start it from the top bar and send the message again.".into()),
+                    Err(e) if e.starts_with("connect") => app.say(sid, "The planner is unavailable. Try sending the message again shortly.".into()),
                     Err(e) => app.say(sid, format!("The planner could not answer: {e}")),
                 }
                 app.chat_scroll.scroll_to_bottom();

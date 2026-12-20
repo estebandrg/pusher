@@ -195,18 +195,18 @@ impl PusherApp {
         ui::glass_card()
             .flex()
             .items_start()
-            .gap(px(12.0))
-            .p(px(10.0))
+            .gap(px(14.0))
+            .p(px(14.0))
             .child(
                 div()
                     .flex_none()
                     .w(px(THUMB_W))
                     .h(px(THUMB_H))
-                    .rounded_md()
+                    .rounded(px(10.0))
                     .overflow_hidden()
                     .bg(rgb(tokens::FIELD))
                     .border_1()
-                    .border_color(hex_a(tokens::TEXT, 0x1a))
+                    .border_color(hex_a(tokens::ACCENT, 0x44))
                     .child(self.post_picture(s)),
             )
             .child(info)
@@ -222,14 +222,7 @@ impl PusherApp {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(ui::icon("clapperboard", 20.0, rgb(tokens::ACCENT)))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Posts"),
-            )
+            .child(ui::page_title("clapperboard", "Posts"))
             .children(
                 o.loaded
                     .then(|| pill(&format!("{}", posts.len()), tokens::LILAC)),

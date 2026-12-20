@@ -1,6 +1,6 @@
 # Marketing memory by workspace
 
-Open **Workspace → Open memory** to keep campaign positioning, brand voice and audience notes locally. Pusher never uses the development repository as the marketing project.
+Open **Decisions** in the right rail to keep campaign positioning, brand voice and audience notes locally. Pusher never uses the development repository as the marketing project.
 
 ## Quick path
 
@@ -11,7 +11,7 @@ Open **Workspace → Open memory** to keep campaign positioning, brand voice and
 ## Storage and privacy
 
 - Each data directory and workspace ID gets a separate `pusher-marketing-<store>-<id>` project, including Default. Renaming a workspace keeps its history. The legacy `PUSHER_ENGRAM_PROJECT` override is not used.
-- Reads use project-scoped recent and search requests. Writes open a session on demand and use a stable topic key. No automatic transcript upload.
+- Recent and search results must identify the active project and have type `decision`. Unscoped records are hidden. Writes open a session on demand and use a stable topic key. No automatic transcript upload.
 - Pending writes stay in `marketing-outbox.jsonl` in the workspace’s UI directory and retry while it is active. The old development outbox is not imported.
 - If configured, `ENGRAM_HTTP_TOKEN` is sent as a bearer token to the local endpoint.
 
@@ -24,11 +24,11 @@ Open **Workspace → Open memory** to keep campaign positioning, brand voice and
 ## Checklist
 
 - [ ] Marketing memory lists only the active campaign’s notes and says clearly when Engram is not running.
-- [ ] Search, type filter, detail pane and **Load more** work from the keyboard.
+- [ ] Search, detail pane and **Load more** work from the keyboard.
 - [ ] Recording a decision creates one memory; recording the same title again updates it.
 - [ ] A decision recorded while Engram is down appears after it comes back, exactly once.
 - [ ] Tests run against an isolated Engram instance (`ENGRAM_DATA_DIR` in a temporary directory), never the owner's real store.
 
 ## Reference
 
-Layout and behavior follow Gentle Shell's Memory view (`crates/app/src/features/memory`, upstream revision `5b942d8b`): scope row, search, list with a detail pane, per-type colors. Its multi-machine and WSL parts are not reproduced.
+Layout and behavior follow Gentle Shell's Memory view (`crates/app/src/features/memory`, upstream revision `5b942d8b`): scope row, search, list with a detail pane. Its multi-machine and WSL parts are not reproduced.

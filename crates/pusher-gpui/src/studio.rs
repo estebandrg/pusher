@@ -3,7 +3,7 @@
 //! is asked for through its socket on the background executor.
 
 use crate::chat_search;
-use crate::decisions::{button, type_chip};
+use crate::decisions::button;
 use crate::flow_model::*;
 use crate::tokens::{self, hex_a, muted};
 use crate::{Frame, Page, PusherApp, ui};
@@ -40,7 +40,6 @@ enum Field {
     ClientSecret,
     Name,
     Notes,
-    Model(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -123,7 +122,7 @@ pub(crate) struct Studio {
     suggestions: HashMap<String, Vec<String>>,
     name_focus: FocusHandle,
     notes_focus: FocusHandle,
-    model_focus: Vec<FocusHandle>,
+    model_menu: Option<usize>,
 }
 
 impl Studio {
@@ -197,7 +196,7 @@ impl Studio {
             suggestions: HashMap::new(),
             name_focus: cx.focus_handle().tab_stop(true),
             notes_focus: cx.focus_handle().tab_stop(true),
-            model_focus: (0..3).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            model_menu: None,
         }
     }
 
@@ -462,7 +461,6 @@ impl PusherApp {
             Field::PubCaption => 2200,
             Field::Handle => 63,
             Field::ClientKey | Field::ClientSecret => 200,
-            Field::Model(_) => 100,
         };
         let paste = if key.key == "v" && command { cx.read_from_clipboard().and_then(|i| i.text()) } else { None };
         if command && paste.is_none() {
@@ -478,10 +476,6 @@ impl PusherApp {
             Field::AccNote => &mut self.studio.acc_note,
             Field::ClientKey => &mut self.studio.acc_key,
             Field::ClientSecret => &mut self.studio.acc_secret,
-            Field::Model(i) => {
-                self.studio.model_dirty[i] = true;
-                &mut self.studio.model_text[i]
-            }
         };
         let push = |t: &mut String, text: &str| {
             if multiline {
@@ -518,7 +512,7 @@ pub(crate) fn now_secs() -> i64 {
 // ------------------------------------------------------------------ views --
 
 pub(crate) fn pill(label: &str, hue: u32) -> Div {
-    div().flex_none().px(px(8.0)).py(px(2.0)).rounded_full().bg(hex_a(hue, 0x26)).text_size(px(11.0)).text_color(rgb(hue)).child(label.to_owned())
+    ui::badge(label, hue)
 }
 
 pub(crate) fn chip_button(id: SharedString, label: String, active: bool, hue: u32) -> Stateful<Div> {
@@ -528,11 +522,11 @@ pub(crate) fn chip_button(id: SharedString, label: String, active: bool, hue: u3
         .flex_none()
         .px(px(10.0))
         .py(px(4.0))
-        .rounded_full()
+        .rounded(px(8.0))
         .border_1()
         .border_color(if active { hex_a(hue, 0x99) } else { hex_a(tokens::TEXT, 0x22) })
-        .bg(if active { hex_a(hue, 0x26) } else { hex_a(tokens::TEXT, 0x00) })
-        .text_size(px(12.0))
+        .bg(if active { hex_a(hue, 0x36) } else { hex_a(tokens::TEXT, 0x00) })
+        .text_size(px(12.0)).font_weight(FontWeight::MEDIUM)
         .text_color(if active { rgb(hue) } else { muted(0.8) })
         .cursor_pointer()
         .focus(|s| s.border_color(rgb(tokens::ACCENT)))
@@ -555,7 +549,6 @@ pub(crate) fn note(tone: Tone, text: &str) -> Div {
 
 impl PusherApp {
     fn studio_notice(&self, title: &str, body: &str, cx: &mut Context<Self>) -> AnyElement {
-        let offline = self.studio.load == Load::Offline;
         div()
             .flex()
             .flex_col()
@@ -564,16 +557,13 @@ impl PusherApp {
             .justify_center()
             .gap(px(8.0))
             .p(px(24.0))
-            .child(ui::icon("plug", 26.0, muted(0.6)))
+            .child(ui::icon_tile("plug", 54.0, tokens::ACCENT))
             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(title.to_owned()))
             .child(div().max_w(px(380.0)).text_center().text_size(px(12.5)).text_color(muted(0.7)).child(body.to_owned()))
             .child(
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .children(offline.then(|| {
-                        button("studio-start-daemon", "Start pusherd", true).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.start_daemon(cx)))
-                    }))
                     .child(button("studio-retry", "Retry", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))),
             )
             .into_any_element()
@@ -581,7 +571,7 @@ impl PusherApp {
 
     fn studio_gate(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match &self.studio.load {
-            Load::Offline => Some(self.studio_notice("pusherd is not running", "Templates, variants and models live in the daemon. Start it to continue.", cx)),
+            Load::Offline => Some(self.studio_notice("pusherd is not running", "Retry when the local service is ready.", cx)),
             Load::Failed(e) => Some(self.studio_notice("Could not load", e, cx)),
             Load::Idle | Load::Loading if self.studio.loaded_at.is_none() => {
                 Some(div().flex().flex_1().items_center().justify_center().text_size(px(12.5)).text_color(muted(0.6)).child("Loading…").into_any_element())
@@ -602,7 +592,6 @@ impl PusherApp {
             Field::AccNote => s.accnote_focus.clone(),
             Field::ClientKey => s.key_focus.clone(),
             Field::ClientSecret => s.secret_focus.clone(),
-            Field::Model(i) => s.model_focus[i].clone(),
         };
         let on_focus = focus.clone();
         div()
@@ -619,17 +608,17 @@ impl PusherApp {
                     .items_start()
                     .px(px(10.0))
                     .py(px(7.0))
-                    .min_h(px(if tall { 84.0 } else { 32.0 }))
+                    .min_h(px(if tall { 84.0 } else { 38.0 }))
                     .rounded_md()
-                    .bg(rgb(tokens::FIELD))
+                    .bg(rgb(tokens::SURFACE))
                     .border_1()
-                    .border_color(rgb(tokens::PANEL_BORDER))
+                    .border_color(hex_a(tokens::TEXT, 0x32))
                     .focus(|st| st.border_color(rgb(tokens::ACCENT)))
                     .cursor(CursorStyle::IBeam)
                     .text_size(px(13.0))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&on_focus, cx)))
                     .on_key_down(cx.listener(move |app, e: &KeyDownEvent, window, cx| app.on_studio_key(field, e, window, cx)))
-                    .child(div().min_w_0().w_full().text_color(if value.is_empty() { muted(0.4) } else { rgb(tokens::TEXT) }).child(if value.is_empty() { placeholder.to_owned() } else { value.to_owned() })),
+                    .child(div().min_w_0().w_full().text_color(if value.is_empty() { muted(0.6) } else { rgb(tokens::TEXT) }).child(if value.is_empty() { placeholder.to_owned() } else { value.to_owned() })),
             )
     }
 
@@ -649,8 +638,7 @@ impl PusherApp {
             .flex_none()
             .items_center()
             .gap(px(8.0))
-            .child(ui::icon("flow", 20.0, rgb(tokens::ACCENT)))
-            .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Flow"))
+            .child(ui::page_title("flow", "Flow"))
             .child(tab("flow-tab-board", "Board", Tab::Board, cx))
             .child(tab("flow-tab-templates", &format!("Templates {}", s.templates.len()), Tab::Templates, cx))
             .child(tab("flow-tab-variants", &format!("Variants {}", s.variants.len()), Tab::Variants, cx))
@@ -841,7 +829,7 @@ impl PusherApp {
                 app.studio_command("variant.set_status", json!({ "id": id, "status": status }), "Update", None, cx);
             }))
         };
-        div().flex().flex_col().gap(px(5.0)).p(px(10.0)).rounded_md().border_1().border_color(hex_a(tokens::TEXT, 0x1c)).bg(rgb(tokens::FIELD))
+        ui::glass_card().flex().flex_col().gap(px(8.0)).p(px(14.0))
             .child(div().flex().items_center().gap(px(6.0)).child(pill(&v.status, hue)).child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(v.title.clone())))
             .children((!v.hook.is_empty()).then(|| div().text_size(px(12.5)).text_color(muted(0.9)).child(format!("Hook: {}", v.hook))))
             .children((!v.beats.is_empty()).then(|| div().text_size(px(12.0)).text_color(muted(0.75)).child(v.beats.iter().enumerate().map(|(i, b)| format!("{}. {b}", i + 1)).collect::<Vec<_>>().join("\n"))))

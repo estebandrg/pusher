@@ -68,7 +68,7 @@ pub enum Page {
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 6] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace];
+const RAIL: [Page; 7] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -78,7 +78,7 @@ impl Page {
             Page::Posts => "Posts",
             Page::Accounts => "Accounts",
             Page::Workspace => "Workspace",
-            Page::Decisions => "Marketing memory",
+            Page::Decisions => "Decisions",
             Page::Studio => "Flow",
             Page::Models => "Models",
         }
@@ -98,8 +98,7 @@ impl Page {
     }
 
     fn rail_index(self) -> Option<usize> {
-        let target = if self == Page::Decisions { Page::Workspace } else { self };
-        RAIL.iter().position(|p| *p == target)
+        RAIL.iter().position(|p| *p == self)
     }
 }
 
@@ -170,6 +169,7 @@ pub struct PusherApp {
     spaces: workspaces::Switcher,
     page: Page,
     page_since: Instant,
+    first_frame: bool,
     nav: Tween,
     tweens: HashMap<SharedString, Tween>,
     messages: Vec<Message>,
@@ -179,7 +179,7 @@ pub struct PusherApp {
     drafts: HashMap<u64, String>,
     search: chat_search::SearchQuery,
     search_focus: FocusHandle,
-    focus_search_open: bool,
+
     appearance: appearance::Appearance,
     appearance_path: PathBuf,
     applied_background: Option<WindowBackgroundAppearance>,
@@ -192,7 +192,7 @@ pub struct PusherApp {
     studio: studio::Studio,
     overview: calendar_page::Overview,
     chat_plans: HashMap<u64, chat_planner::ChatPlan>,
-    daemon_starting: bool,
+
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
@@ -208,7 +208,7 @@ pub struct PusherApp {
     notices: Vec<Notice>,
     notif_open: bool,
     compact_sidebar: bool,
-    focus_mode: bool,
+
     widths: Widths,
     splitter_press_x: f32,
     media: drawer::MediaDrawer,
@@ -218,10 +218,10 @@ impl PusherApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let client = DaemonClient::from_env();
         let active = workspaces::Space::restore(&client);
-        Self::in_space(active, cx)
+        Self::in_space(active, true, cx)
     }
 
-    fn in_space(active: workspaces::Space, cx: &mut Context<Self>) -> Self {
+    fn in_space(active: workspaces::Space, startup: bool, cx: &mut Context<Self>) -> Self {
         let client = DaemonClient::from_env().for_workspace(active.id, active.root.clone());
         let library = client.root.join("media");
         let now = Instant::now();
@@ -241,6 +241,7 @@ impl PusherApp {
             spaces: workspaces::Switcher::new(active, cx),
             page: Page::Chat,
             page_since: now,
+            first_frame: true,
             nav: Tween::new(0.0, now, Duration::from_millis(340)),
             tweens: HashMap::new(),
             messages,
@@ -250,7 +251,7 @@ impl PusherApp {
             drafts: HashMap::new(),
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),
-            focus_search_open: false,
+
             appearance: appearance::Appearance::load(&appearance_path),
             appearance_path,
             applied_background: None,
@@ -263,7 +264,7 @@ impl PusherApp {
             studio,
             overview,
             chat_plans: HashMap::new(),
-            daemon_starting: false,
+
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
             search_scroll: ScrollHandle::new(),
@@ -279,37 +280,54 @@ impl PusherApp {
             notices: Vec::new(),
             notif_open: false,
             compact_sidebar: false,
-            focus_mode: false,
+
             widths: Widths::default(),
             splitter_press_x: 0.0,
             media: drawer::MediaDrawer::new(library, cx),
         };
 
+        // Only the initial window starts the service. Replacing a workspace
+        // reattaches to it without launching another process.
         let ping_client = app.client.clone();
         cx.spawn(async move |this, cx| {
+            let mut launch = startup;
             loop {
-                let c = ping_client.clone();
-                let online = cx.background_executor().spawn(async move { c.ping() }).await;
-                let alive = this
-                    .update(cx, |app, cx| {
-                        if app.daemon_online != online {
-                            app.daemon_online = online;
-                            if online {
-                                app.push_notice("plug", tokens::MINT, "pusherd connected", "The local daemon is reachable.".into());
-                            } else {
-                                app.push_notice("triangle-alert", tokens::PEACH, "pusherd disconnected", "Renders cannot be queued until it is back.".into());
-                            }
+                let client = ping_client.clone();
+                let first = std::mem::take(&mut launch);
+                let result = cx.background_executor().spawn(async move {
+                    if first {
+                        daemon_launch::ensure_running(
+                            || client.ping(),
+                            || daemon_launch::start(&client.data_dir()),
+                        ).map(|_| true)
+                    } else {
+                        Ok(client.ping())
+                    }
+                }).await;
+                if this.update(cx, |app, cx| {
+                    let online = match result {
+                        Ok(online) => online,
+                        Err(reason) => {
+                            app.push_notice("triangle-alert", tokens::PEACH, "Could not start the local service", reason);
                             cx.notify();
+                            false
                         }
-                    })
-                    .is_ok();
-                if !alive {
+                    };
+                    if app.daemon_online != online {
+                        app.daemon_online = online;
+                        if online {
+                            app.studio_page_opened(app.page, cx);
+                            app.overview_page_opened(app.page, cx);
+                            if app.spaces.open { app.load_spaces(None, cx); }
+                        }
+                        cx.notify();
+                    }
+                }).is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_secs(4)).await;
             }
-        })
-        .detach();
+        }).detach();
 
         // The "refreshed Xm ago" label only changes once a minute.
         cx.spawn(async move |this, cx| {
@@ -391,7 +409,6 @@ impl PusherApp {
             self.draft_scroll.scroll_to_bottom();
         }
         self.compact_sidebar = false;
-        self.focus_search_open = false;
         self.current = id;
         self.messages = Self::load_messages(&self.store, id, Instant::now());
         self.chat_scroll.scroll_to_bottom();
@@ -768,7 +785,7 @@ impl PusherApp {
     }
 
     fn workspace_layout(&self, viewport: f32) -> Layout {
-        self.widths.resolve(viewport, self.media.open, self.compact_sidebar, self.focus_mode)
+        self.widths.resolve(viewport, self.media.open, self.compact_sidebar)
     }
 
     fn splitter(&self, panel: Panel, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -844,10 +861,6 @@ impl PusherApp {
             match key.key.as_str() {
                 "escape" => {
                     self.search.clear();
-                    if self.focus_search_open {
-                        self.focus_search_open = false;
-                        self.input_focus.focus(window, cx);
-                    }
                 }
                 "backspace" => self.search.backspace(),
                 "space" => self.search.insert(" "),
@@ -1085,13 +1098,9 @@ impl PusherApp {
                     .children(items),
             )
             .child(self.nav_item(Page::Chat, now, cx))
-            .child(self.icon_button("rail-media", "folder-open", self.media.open && !self.focus_mode, now, cx, Self::toggle_media))
+            .child(self.icon_button("rail-media", "folder-open", self.media.open, now, cx, Self::toggle_media))
             .child(div().flex_1())
-            .child(div().pb(px(10.0)).child(ui::pulse_dot(
-                if self.daemon_online { tokens::MINT } else { tokens::ACCENT_STRONG },
-                9.0,
-                self.daemon_online,
-            )))
+
     }
 
     fn nav_item(&self, page: Page, now: Instant, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1121,7 +1130,7 @@ impl PusherApp {
             ))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.compact_sidebar = false;
-                if !this.focus_mode && window.viewport_size().width.as_f32() < layout::MEDIA_INLINE_MIN {
+                if window.viewport_size().width.as_f32() < layout::MEDIA_INLINE_MIN {
                     this.media.open = false;
                 }
                 this.go(page, cx);
@@ -1160,11 +1169,6 @@ impl PusherApp {
     /// Chrome-only strip above the panels, like Gentle Shell's.
     fn top_strip(&self, now: Instant, vw: f32, show_sidebar_toggle: bool, cx: &mut Context<Self>) -> Div {
         let roomy = vw >= WIDE_BAR_MIN;
-        let (label, hue) = if self.daemon_online {
-            ("pusherd · connected", tokens::MINT)
-        } else {
-            ("pusherd · not connected", tokens::ACCENT_STRONG)
-        };
         let unread = self.unread();
         let mut bell = self.icon_button("tb-bell", "bell", self.notif_open, now, cx, |this, cx| {
             this.notif_open = !this.notif_open;
@@ -1213,33 +1217,8 @@ impl PusherApp {
                     .gap(px(7.0))
                     .child(self.workspace_trigger(vw, cx))
                     .child(self.studio_pulse(vw < 800.0, cx))
-                    .child(self.icon_button("tb-new", "plus", false, now, cx, move |this, cx| {
-                        if vw < layout::MEDIA_INLINE_MIN && !this.focus_mode {
-                            this.media.open = false;
-                        }
-                        this.new_session(cx);
-                    }))
-                    .child(div()
-                        .id("workspace-focus-mode")
-                        .tab_index(0)
-                        .flex_none()
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .border_1()
-                        .border_color(rgb(tokens::PANEL_BORDER))
-                        .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-                        .hover(|s| s.bg(rgb(tokens::ROW_ACTIVE)))
-                        .text_size(px(12.0))
-                        .cursor_pointer()
-                        .child(if self.focus_mode { "Exit focus" } else { "Focus" })
-                        .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                            app.focus_mode = !app.focus_mode;
-                            app.focus_search_open = false;
-                            cx.notify();
-                        })))
                     .children(show_sidebar_toggle.then(|| {
-                        let open = if self.focus_mode { self.focus_search_open } else { self.compact_sidebar };
+                        let open = self.compact_sidebar;
                         let label = if open { "Close chats" } else { "Find chats" };
                         Self::control("tb-sessions", if vw >= 525.0 { label } else { "" })
                             .aria_label(label)
@@ -1249,14 +1228,8 @@ impl PusherApp {
                                 rgb(tokens::ACCENT),
                             )))
                             .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                                if app.focus_mode {
-                                    app.focus_search_open = !open;
-                                } else {
-                                    app.compact_sidebar = !open;
-                                    if !open {
-                                        app.media.open = false;
-                                    }
-                                }
+                                app.compact_sidebar = !open;
+                                if !open { app.media.open = false; }
                                 if !open {
                                     app.search_focus.focus(window, cx);
                                 } else if app.page == Page::Chat {
@@ -1280,27 +1253,6 @@ impl PusherApp {
                     .flex_none()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .pr(px(10.0))
-                            .child(ui::pulse_dot(hue, 8.0, self.daemon_online))
-                            .children(roomy.then(|| {
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(hue))
-                                    .child(label)
-                            })),
-                    )
-                    .children((!self.daemon_online).then(|| {
-                        Self::control("tb-start-daemon", if self.daemon_starting { "Starting…" } else { "Start pusherd" })
-                            .aria_label("Start the local pusherd daemon")
-                            .opacity(if self.daemon_starting { 0.6 } else { 1.0 })
-                            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.start_daemon(cx)))
-                    }))
                     .child(self.icon_button("tb-refresh", "refresh-cw", false, now, cx, |this, cx| {
                         this.refreshed_at = Instant::now();
                         this.refresh_media(cx);
@@ -1341,45 +1293,6 @@ impl PusherApp {
             .text_size(px(12.0))
             .cursor_pointer()
             .child(label)
-    }
-
-    /// Launch pusherd detached; the existing 4 s ping notices when it answers.
-    pub(crate) fn start_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.daemon_starting || self.daemon_online {
-            return;
-        }
-        self.daemon_starting = true;
-        let dir = self.client.data_dir();
-        let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    daemon_launch::start(&dir)?;
-                    // The daemon needs a moment to open its socket.
-                    for _ in 0..40 {
-                        if client.ping() {
-                            return Ok(());
-                        }
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                    Err("pusherd started but did not answer in 10 s; see pusherd.log in the data directory.".to_string())
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.daemon_starting = false;
-                match outcome {
-                    Ok(()) => {
-                        app.daemon_online = true;
-                        app.push_notice("plug", tokens::MINT, "pusherd started", "The local daemon is running.".into());
-                    }
-                    Err(reason) => app.push_notice("triangle-alert", tokens::PEACH, "Could not start pusherd", reason),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     fn apply_appearance(&mut self, settings: appearance::Appearance, cx: &mut Context<Self>) {
@@ -1537,6 +1450,10 @@ impl PusherApp {
 impl Render for PusherApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
+        // Loading fonts and opening the native window must not consume the reveal.
+        if std::mem::take(&mut self.first_frame) {
+            self.page_since = now;
+        }
         let transparency = self.appearance.transparency();
         let native_background = match (transparency, self.appearance.blur()) {
             (0, _) => WindowBackgroundAppearance::Opaque,
@@ -1624,16 +1541,6 @@ impl Render for PusherApp {
                         .child(self.splitter(Panel::Media, width, cx))
                         .child(self.media_drawer(cx).flex_none().w(px(width))))),
             )
-            .children((self.focus_mode && self.focus_search_open).then(|| {
-                div()
-                    .absolute()
-                    .left(px(6.0))
-                    .top(px(tokens::TOP_H + 4.0))
-                    .bottom(px(6.0))
-                    .w(px((vw - 12.0).clamp(0.0, 320.0)))
-                    .occlude()
-                    .child(self.left_panel(now, None, cx))
-            }))
             .children(
                 (self.notif_open || notif_m > 0.01).then(|| self.notifications(notif_m, now, cx)),
             )
@@ -1688,4 +1595,15 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn decisions_have_their_own_workspace_scoped_destination() {
+        assert!(RAIL.contains(&Page::Decisions));
+        assert_ne!(Page::Decisions.rail_index(), Page::Workspace.rail_index());
+    }
 }

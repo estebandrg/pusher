@@ -32,6 +32,17 @@ fn mono(text: String) -> Div {
     div().font_family("monospace").child(text)
 }
 
+fn provider_selection<'a>(current: &str, next: &str, model: &'a str) -> &'a str {
+    if current == next { model } else { "" }
+}
+
+fn picker_options(models: &[String]) -> Vec<&str> {
+    let mut options: Vec<_> = models.iter().map(String::as_str).filter(|m| !m.is_empty()).collect();
+    options.sort_unstable();
+    options.dedup();
+    options
+}
+
 impl PusherApp {
     pub(crate) fn models_view(&self, _frame: &Frame, _narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
@@ -52,9 +63,8 @@ impl PusherApp {
         });
         div().id("models-page").flex().flex_col().flex_1().min_h_0().min_w_0().p(px(12.0)).gap(px(10.0))
             .child(div().flex().flex_none().items_center().gap(px(8.0))
-                .child(ui::icon("cpu", 20.0, rgb(tokens::ACCENT)))
-                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Models"))
-                .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Each job runs through your own claude or opencode CLI"))
+                .child(ui::page_title("cpu", "Models"))
+                .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Claude and OpenCode"))
                 .child(div().flex_1())
                 .child(button("models-reload", "Reload", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))))
             .child(body)
@@ -70,9 +80,10 @@ impl PusherApp {
         let cost: Option<f64> = mine.iter().filter_map(|u| u.cost_usd).fold(None, |a, c| Some(a.unwrap_or(0.0) + c));
         let open = s.open_role == Some(i);
         let line = div().id(SharedString::from(format!("model-row-{i}"))).flex().items_center().gap(px(14.0)).px(px(10.0)).py(px(10.0))
-            .rounded_md().cursor_pointer().bg(if open { rgb(tokens::ROW_ACTIVE) } else { hex_a(tokens::TEXT, 0x00) })
-            .hover(|st| st.bg(hex_a(tokens::TEXT, 0x0a)))
+            .rounded(px(10.0)).cursor_pointer().bg(if open { rgb(tokens::ROW_ACTIVE) } else { hex_a(tokens::TEXT, 0x00) })
+            .hover(|st| st.bg(hex_a(tokens::ACCENT, 0x14)))
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.studio.model_menu = None;
                 let was = app.studio.open_role;
                 app.studio.open_role = if was == Some(i) { None } else { Some(i) };
                 if let Some(p) = app.studio.model_provider.get(i).cloned() {
@@ -81,13 +92,13 @@ impl PusherApp {
                 cx.notify();
             }));
         line
-            .child(div().flex().flex_col().w(px(230.0)).flex_none().min_w_0()
-                .child(mono(label.to_lowercase().replace(' ', "-")).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD))
+            .child(div().flex().flex_col().w(px(190.0)).min_w_0()
+                .child(div().child(label.to_owned()).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD))
                 .child(div().text_size(px(12.0)).text_color(muted(0.5)).truncate().child(describe(role))))
             .child(div().flex().flex_1().min_w_0().items_center().gap(px(8.0))
                 .child(match saved {
                     Some(a) => mono(format!("{}/{}", a.provider, a.model)).truncate().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(provider_hue(&a.provider))),
-                    None => mono("not assigned".into()).text_size(px(14.0)).text_color(rgb(tokens::PEACH)),
+                    None => ui::badge("Unassigned", tokens::PEACH),
                 })
                 .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT))))
             .child(div().w(px(150.0)).flex_none().text_size(px(12.5)).text_color(muted(0.7)).child(if calls > 0 { format!("{calls} calls · {}", fmt_tokens(tokens_total)) } else { "no calls yet".into() }))
@@ -104,31 +115,80 @@ impl PusherApp {
             let (name, pick) = (p.name.clone(), p.name.clone());
             chip_button(SharedString::from(format!("prov-{i}-{name}")), format!("{name}{}", if p.installed { "" } else { " · not installed" }), provider == name, provider_hue(&name))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    app.studio.model_provider[i] = pick.clone();
+                    let s = &mut app.studio;
+                    s.model_text[i] = provider_selection(&s.model_provider[i], &pick, &s.model_text[i]).to_owned();
+                    s.model_status[i] = None;
+                    s.model_menu = Some(i);
+                    s.model_provider[i] = pick.clone();
                     app.studio.model_dirty[i] = true;
                     app.studio_suggest(pick.clone(), cx);
                     cx.notify();
                 }))
         }).collect();
-        let list = s.suggestions.get(&provider).cloned().unwrap_or_else(|| if provider == "claude" { vec!["haiku".into(), "sonnet".into(), "opus".into()] } else { vec![] });
-        let hints: Vec<_> = filter_suggestions(&list, &s.model_text[i], 10).into_iter().map(|m| {
-            let (m, pick) = (m.to_owned(), m.to_owned());
-            chip_button(SharedString::from(format!("sug-{i}-{m}")), m.clone(), s.model_text[i] == m, tokens::LILAC).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                app.studio.model_text[i] = pick.clone();
-                app.studio.model_dirty[i] = true;
-                cx.notify();
-            }))
-        }).collect();
         let text = s.model_text[i].clone();
+        let open = s.model_menu == Some(i);
+        let picker = div().flex().flex_col().gap_1()
+            .child(caption("Model"))
+            .child(div().id(SharedString::from(format!("model-{i}")))
+                .tab_index(0).aria_label("Choose model").aria_expanded(open)
+                .flex().items_center().gap_2().px_3().h(px(38.0)).cursor_pointer()
+                .rounded(px(9.0)).bg(rgb(tokens::SURFACE)).border_1()
+                .border_color(if open { rgb(tokens::ACCENT) } else { rgb(tokens::PANEL_BORDER) })
+                .focus(|st| st.border_color(rgb(tokens::ACCENT)))
+                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
+                .child(ui::icon("cpu", 16.0, rgb(provider_hue(&provider))))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0))
+                    .child(if text.is_empty() { "Choose a model".to_owned() } else { text.clone() }))
+                .child(ui::icon("chevron-down", 15.0, muted(0.8)))
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    app.studio.model_menu = (!open).then_some(i);
+                    if !open { app.studio_suggest(app.studio.model_provider[i].clone(), cx); }
+                    cx.notify();
+                })))
+            .children(open.then(|| {
+                let mut menu = ui::glass_card().id(SharedString::from(format!("models-{i}-{provider}")))
+                    .flex().flex_col().max_h(px(210.0)).p_1().overflow_y_scroll();
+                match s.suggestions.get(&provider) {
+                    None => menu = menu.child(note(Tone::Info, "Loading models…")),
+                    Some(models) if models.is_empty() => {
+                        let key = provider.clone();
+                        menu = menu.child(note(Tone::Bad, "No models available from this provider."))
+                            .child(button("retry-models", "Retry", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                app.studio.suggestions.remove(&key);
+                                app.studio_suggest(key.clone(), cx);
+                                cx.notify();
+                            })));
+                    }
+                    Some(models) => {
+                        menu = menu.children(picker_options(models).into_iter().map(|model| {
+                            let pick = model.to_owned();
+                            let selected = text == model;
+                            div().id(SharedString::from(format!("option-{i}-{model}")))
+                                .tab_index(0).flex().flex_none().items_center().gap_2().px_2().py_2()
+                                .rounded_md().text_size(px(12.5)).cursor_pointer()
+                                .bg(hex_a(tokens::ACCENT, if selected { 0x22 } else { 0 }))
+                                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
+                                .focus(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
+                                .child(div().flex_1().min_w_0().child(pick.clone()))
+                                .children(selected.then(|| ui::icon("check", 15.0, rgb(tokens::ACCENT))))
+                                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                    app.studio.model_text[i] = pick.clone();
+                                    app.studio.model_dirty[i] = true;
+                                    app.studio.model_status[i] = None;
+                                    app.studio.model_menu = None;
+                                    cx.notify();
+                                }))
+                        }));
+                    }
+                }
+                menu
+            }));
         let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
-        let (role_save, p2) = (role.to_owned(), provider.clone());
+        let role_save = role.to_owned();
         let empty = text.trim().is_empty();
         div().flex().flex_col().gap(px(10.0)).mx(px(10.0)).mb(px(8.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x33)).bg(rgb(tokens::FIELD))
             .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Provider")).children(chips))
-            .child(self.studio_field(Field::Model(i), SharedString::from(format!("model-{i}")), "Model", &text, if provider == "claude" { "haiku, sonnet, opus or a full model id" } else { "provider/model, e.g. opencode/deepseek-v4.1-flash-free" }, false, cx))
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(hints).children((provider != "claude" && !s.suggestions.contains_key(&provider)).then(|| {
-                button(SharedString::from(format!("sug-load-{i}")), "Load model list", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.studio_suggest(p2.clone(), cx)))
-            })))
+            .child(picker)
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(button(SharedString::from(format!("model-save-{i}")), "Save", true).opacity(if empty || unchanged { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let model = app.studio.model_text[i].trim().to_owned();
@@ -204,5 +264,23 @@ impl PusherApp {
                 .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child("By model"))
                 .children(model_rows)))
             .child(div().px(px(10.0)).text_size(px(11.5)).text_color(muted(0.5)).child("Costs are what each CLI reports; on a subscription they are an estimate, not a bill. Remaining quota is not shown because the CLIs do not report it."))
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn switching_provider_never_reuses_another_providers_model() {
+        assert_eq!(provider_selection("claude", "opencode", "opus"), "");
+        assert_eq!(provider_selection("claude", "claude", "opus"), "opus");
+    }
+
+    #[test]
+    fn picker_shows_the_entire_provider_catalog_without_manual_input() {
+        let models: Vec<_> = (0..30).map(|n| format!("vendor/model-{n}")).collect();
+        assert_eq!(picker_options(&models).len(), 30);
+        assert!(picker_options(&models).contains(&"vendor/model-29"));
     }
 }

@@ -362,8 +362,8 @@ impl Engram {
     fn listing(&self, path: &str) -> Result<Vec<Memory>, Error> {
         match self.request("GET", path, None) {
             Ok(mut v) => {
-                // Some versions omit the project on scoped responses. Never
-                // display a record explicitly attributed to another project.
+                // A workspace decision must be positively attributed. Search
+                // and recent use different envelopes, but share this guard.
                 let list = if v.is_array() { &mut v } else if v.get("observations").is_some() {
                     &mut v["observations"]
                 } else if v.get("results").is_some() {
@@ -372,7 +372,10 @@ impl Engram {
                     return Ok(Vec::new());
                 };
                 if let Some(rows) = list.as_array_mut() {
-                    rows.retain(|row| row["project"].as_str().is_none_or(|p| p == self.project));
+                    rows.retain(|row| {
+                        row["project"].as_str() == Some(self.project.as_str())
+                            && row["type"].as_str().or_else(|| row["kind"].as_str()) == Some("decision")
+                    });
                 }
                 Ok(parse_memories(&v))
             }
@@ -658,15 +661,23 @@ mod tests {
 
     #[test]
     fn marketing_reads_exclude_other_workspaces_and_development() {
-        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 146\r\nConnection: close\r\n\r\n[{\"id\":1,\"title\":\"Build\",\"project\":\"pusher\"},{\"id\":2,\"title\":\"Campaign\",\"project\":\"marketing-2\"},{\"id\":3,\"title\":\"Other\",\"project\":\"marketing-3\"}]");
+        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[{\"id\":1,\"type\":\"decision\",\"title\":\"Build\",\"project\":\"pusher\"},{\"id\":2,\"type\":\"decision\",\"title\":\"Campaign\",\"project\":\"marketing-2\"},{\"id\":3,\"type\":\"decision\",\"title\":\"Other\",\"project\":\"marketing-3\"}]");
         let notes = Engram::new(endpoint, None, "marketing-2").recent(10).unwrap();
         assert_eq!(notes.iter().map(|note| note.id).collect::<Vec<_>>(), [2]);
         assert!(server.join().unwrap().contains("project=marketing-2&"));
     }
 
     #[test]
+    fn unscoped_and_non_decision_records_stay_out_of_workspace_decisions() {
+        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[{\"id\":1,\"title\":\"No project\",\"type\":\"decision\"},{\"id\":2,\"title\":\"Other\",\"project\":\"pusher-marketing-test-2\",\"type\":\"bugfix\"}]");
+        let notes = Engram::new(endpoint, None, "pusher-marketing-test-2").recent(10).unwrap();
+        assert!(notes.is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn recent_sends_a_project_scoped_get_and_parses_the_list() {
-        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n[{\"id\":9,\"type\":\"decision\",\"title\":\"A\"}]  ");
+        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[{\"id\":9,\"type\":\"decision\",\"title\":\"A\",\"project\":\"pusher\"}]");
         let engram = Engram::new(endpoint, Some("secret".into()), "pusher");
         let list = engram.recent(5).unwrap();
         assert_eq!(list.len(), 1);
@@ -786,6 +797,25 @@ mod tests {
         assert_eq!(engram.search("render", 5).unwrap().len(), 1);
         let one = engram.memory(list[0].id).unwrap().expect("by id");
         assert_eq!(one.id, list[0].id);
+
+        // Reopening a workspace builds a new client. The same title in
+        // another campaign or the repository must not replace its decision.
+        let campaign = |id| Engram::new(Endpoint::loopback(port), None,
+            &marketing_project(std::path::Path::new("/test-store"), id));
+        for (client, audience) in [
+            (campaign(1), "Runners"),
+            (campaign(2), "Designers"),
+            (Engram::new(Endpoint::loopback(port), None, "pusher"), "Developers"),
+        ] {
+            client.save(&Decision::new(&new_operation_id(), "Audience", audience, "").unwrap()).unwrap();
+        }
+        for (id, audience) in [(2, "Designers"), (1, "Runners"), (2, "Designers")] {
+            let reopened = campaign(id);
+            for notes in [reopened.recent(10).unwrap(), reopened.search("Audience", 10).unwrap()] {
+                assert_eq!(notes.len(), 1, "workspace {id}");
+                assert!(notes[0].content.contains(audience));
+            }
+        }
 
         // Other projects stay empty: Pusher never reads across projects.
         assert!(Engram::new(Endpoint::loopback(port), None, "someone-else").recent(5).unwrap().is_empty());

@@ -532,7 +532,7 @@ pub fn stage(template: &TemplateView, variants: &[VariantView]) -> usize {
 /// Why the Analyse button cannot be used, or `None` when it can.
 pub fn analyse_blocker(online: bool, assigned: bool, status: &str) -> Option<&'static str> {
     if !online {
-        return Some("pusherd is not running. Use Start pusherd.");
+        return Some("The local service is unavailable. Try again shortly.");
     }
     if !assigned {
         return Some("Assign a model to Template analyst in Models.");
@@ -545,7 +545,7 @@ pub fn analyse_blocker(online: bool, assigned: bool, status: &str) -> Option<&'s
 
 pub fn variants_blocker(online: bool, assigned: bool, analysed: bool) -> Option<&'static str> {
     if !online {
-        return Some("pusherd is not running. Use Start pusherd.");
+        return Some("The local service is unavailable. Try again shortly.");
     }
     if !analysed {
         return Some("Analyse the template first.");
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn disabled_buttons_always_say_why_and_in_the_order_the_owner_can_fix_them() {
-        assert!(analyse_blocker(false, false, "draft").unwrap().contains("Start pusherd"));
+        assert!(analyse_blocker(false, false, "draft").unwrap().contains("local service"));
         assert!(analyse_blocker(true, false, "draft").unwrap().contains("Template analyst"));
         assert_eq!(analyse_blocker(true, true, "analyzing"), Some("Analysing…"));
         assert_eq!(analyse_blocker(true, true, "failed"), None, "a failed analysis can be retried");

@@ -53,9 +53,9 @@ impl PusherApp {
                     .bg(linear_gradient(
                         135.0,
                         linear_color_stop(rgb(tokens::ACCENT), 0.0),
-                        linear_color_stop(rgb(0xee7f93), 1.0),
+                        linear_color_stop(rgb(tokens::ACCENT_STRONG), 1.0),
                     ))
-                    .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.30, 26.0)])
+                    .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.15, 16.0)])
                     .text_size(px(14.0))
                     .text_color(rgb(tokens::BG))
                     .child(m.text.clone())
@@ -124,17 +124,17 @@ impl PusherApp {
 
         let send = chat_stage::face_button_base("chat-send")
             .aria_label("Send note")
-            .size(px(36.0)).rounded_full()
-            .bg(rgb(if can_send { 0xff9db9 } else { 0x49313c }))
-            .hover(move |style| style.bg(rgb(if can_send { 0xffb8cb } else { 0x49313c })))
+            .size(px(36.0)).rounded(px(10.0))
+            .bg(rgb(if can_send { tokens::ACCENT } else { tokens::PANEL_BORDER }))
+            .hover(move |style| style.bg(rgb(if can_send { 0xffa3c6 } else { tokens::PANEL_BORDER })))
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.submit(cx)))
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })));
 
         let card = div().flex().flex_col().flex_none().gap_2()
-            .w(relative(if compact { 0.94 } else { 0.83 })).max_w(px(900.0)).min_w_0()
-            .px_3().pt_3().pb_2().rounded_xl().border_1()
+            .w(relative(if compact { 0.94 } else { 0.83 })).max_w(px(780.0)).min_w_0()
+            .px_4().pt_4().pb_3().rounded(px(16.0)).border_1()
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
-            .bg(hex_a(0x21151d, 0xee))
+            .bg(hex_a(0x21151d, 0xf5))
             .shadow(vec![ui::shadow(0.32, 24.0, 8.0, -4.0)])
             .children((!self.media.selected.is_empty()).then(|| {
                 div().flex().flex_wrap().items_center().gap_2().text_size(px(12.0))
@@ -146,11 +146,12 @@ impl PusherApp {
             }))
             .child(input_line)
             .child(div().flex().items_center().gap_1().w_full()
+                .border_t_1().border_color(rgb(tokens::PANEL_BORDER)).pt_2()
                 .child(attach)
                 .child(chat_stage::LocalMode {
                     session: self.current,
                     status: if self.daemon_online { "pusherd is connected. Ask for posts in plain words; you review the proposed slots before anything is scheduled." }
-                        else { "pusherd is not running, so the planner cannot answer. Start it from the top bar." },
+                        else { "The planner is unavailable. Try again shortly." },
                 })
                 .child(div().flex_1())
                 .child(send));
@@ -236,11 +237,12 @@ impl PusherApp {
                     None => ("No model assigned yet".to_string(), tokens::ACCENT),
                 };
                 let card = glass_card()
+                    .border_color(hex_a(hue, 0x38))
                     .flex()
                     .items_center()
                     .gap_3()
                     .p_4()
-                    .child(icon_tile("cpu", 42.0, hue))
+                    .child(icon_tile("cpu", 38.0, hue))
                     .child(
                         div()
                             .flex()
@@ -249,7 +251,7 @@ impl PusherApp {
                             .flex_col()
                             .gap(px(4.0))
                             .child(div().text_size(px(14.5)).font_weight(FontWeight::BOLD).child(label.clone()))
-                            .child(div().text_size(px(12.5)).text_color(if assigned.is_some() { muted(0.85) } else { muted(0.5) }).child(text)),
+                            .child(div().text_size(px(12.5)).text_color(if assigned.is_some() { muted(0.85) } else { muted(0.72) }).child(text)),
                     );
                 reveal(div().child(self.lift_card(card, format!("role-{i}"), f.now, cx)), f.t(2 + i)).into_any_element()
             })
@@ -269,20 +271,17 @@ impl PusherApp {
                     crate::calendar_page::Load::Failed(e) => format!("Could not read the model assignments: {e}"),
                     crate::calendar_page::Load::Ready => "pusherd did not report any model assignments.".to_string(),
                 }))
-                .children((o.load == crate::calendar_page::Load::Offline).then(|| {
-                    crate::decisions::button("workspace-start-daemon", "Start pusherd", true).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.start_daemon(cx)))
-                }))
                 .into_any_element()
         };
         let link = |id: &'static str, label: &'static str, page: crate::Page, cx: &mut Context<Self>| {
             crate::decisions::button(id, label, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.go(page, cx)))
         };
         page_body("workspace-scroll")
-            .child(section_header("decisions", "Marketing memory", "local to this workspace"))
+            .child(section_header("decisions", "Decisions", "local to this workspace"))
             .child(div().flex().items_center().gap_2()
                 .child(div().min_w_0().flex_1().text_size(px(13.0)).text_color(muted(0.75))
                     .child("Keep audience notes, brand voice and campaign decisions here."))
-                .child(link("ws-memory", "Open memory", crate::Page::Decisions, cx)))
+                .child(link("ws-memory", "Open decisions", crate::Page::Decisions, cx)))
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(section_header("folder", "Media library", "local files the renderer can pull from"))
                 .child(self.workspace_media_button(cx)))

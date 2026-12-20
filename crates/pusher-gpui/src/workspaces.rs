@@ -78,7 +78,7 @@ impl Switcher {
 }
 
 impl PusherApp {
-    fn load_spaces(&mut self, create: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn load_spaces(&mut self, create: Option<String>, cx: &mut Context<Self>) {
         if self.spaces.busy {
             return;
         }
@@ -121,7 +121,7 @@ impl PusherApp {
                     }
                     Err(e) => {
                         s.error = Some(if e.starts_with("connect") {
-                            "Start pusherd to manage workspaces.".into()
+                            "The local service is unavailable. Try again shortly.".into()
                         } else {
                             e
                         })
@@ -232,7 +232,7 @@ impl PusherApp {
                         app.spaces.error = Some(format!("Could not switch: {e}"));
                     } else {
                         let space = next.clone();
-                        window.replace_root(cx, |_, cx| Self::in_space(space, cx));
+                        window.replace_root(cx, |_, cx| Self::in_space(space, false, cx));
                     }
                     cx.notify();
                 }))

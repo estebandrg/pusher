@@ -40,12 +40,23 @@ pub(super) struct Lockup {
     pub compact: bool,
 }
 
+const MARK_DELAY_MS: f32 = 180.;
+const LAYER_GAP_MS: f32 = 65.;
+const FADE_MS: f32 = 500.;
+const MARK_END_MS: f32 = MARK_DELAY_MS + (ART.len() - 1) as f32 * LAYER_GAP_MS + FADE_MS;
+
+fn layer_progress(ms: f32, layer: usize, reduced: bool) -> f32 {
+    if reduced { return 1.; }
+    let start = MARK_DELAY_MS + layer as f32 * LAYER_GAP_MS;
+    crate::logic::ease_out(((ms - start) / FADE_MS).clamp(0., 1.))
+}
+
 impl RenderOnce for Lockup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let reduced = cx.reduce_motion()
             || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1");
         let ms = self.elapsed.as_secs_f32() * 1000.;
-        if !reduced && ms < 420. {
+        if !reduced && ms < MARK_END_MS {
             window.request_animation_frame();
         }
         div().relative().w(relative(0.88))
@@ -53,9 +64,7 @@ impl RenderOnce for Lockup {
             .max_h(relative(0.84)).aspect_ratio(240. / 72.)
             .children(ART.into_iter().enumerate().map(|(i, (path, tint))| {
                 // The shadow settles first, then the ribbon and pearl ink register.
-                let t = if reduced { 1. } else {
-                    crate::logic::ease_out(((ms - i as f32 * 40.) / 300.).clamp(0., 1.))
-                };
+                let t = layer_progress(ms, i, reduced);
                 svg().absolute().size_full().top(px((1. - t) * 4.))
                     .left(px((t - 1.) * (8. + 2. * i as f32)))
                     .path(path).text_color(rgb(tint)).opacity(t)
@@ -93,9 +102,10 @@ impl RenderOnce for LocalMode {
                 }
             })
             .child(face_button("chat-local-mode-trigger").track_focus(&trigger).aria_expanded(open)
+                .bg(hex_a(tokens::ACCENT, if open { 0x29 } else { 0x10 }))
                 .text_size(px(12.0)).text_color(rgb(tokens::TEXT))
                 .child("Planner")
-                .child(icon("chevron-down", 12.0, muted(0.80)))
+                .child(icon("chevron-down", 12.0, if open { rgb(tokens::ACCENT) } else { muted(0.80) }))
                 .on_click(move |_: &ClickEvent, window, cx| {
                     window.focus(&trigger, cx);
                     toggle_state.update(cx, |state, cx| { state.open = !state.open; cx.notify(); });
@@ -112,11 +122,28 @@ impl RenderOnce for LocalMode {
             .children(open.then(|| {
                 div().id("chat-local-mode-popover").absolute().bottom(px(43.0))
                     .left(px(-43.0)).w(px(218.0)).p_3().rounded_lg()
-                    .border_1().border_color(hex_a(tokens::TEXT, 0x40)).bg(rgb(tokens::SURFACE))
-                    .text_size(px(12.0)).flex().flex_col().gap_1()
-                    .child("Planner")
+                    .border_1().border_color(hex_a(tokens::ACCENT, 0x52)).bg(rgb(tokens::SURFACE))
+                    .text_size(px(12.0)).flex().flex_col().gap_2()
+                    .child(div().flex().items_center().gap_2().text_color(rgb(tokens::TEXT))
+                        .child(div().w(px(3.0)).h(px(12.0)).rounded_full().bg(rgb(tokens::ACCENT)))
+                        .child("Planner"))
                     .child(div().text_color(muted(0.80)).child("Messages go to the model assigned to Planner in Models. It proposes slots from your approved variants and accounts; nothing is scheduled until you accept."))
-                    .child(div().text_color(muted(0.80)).child(self.status))
+                    .child(div().border_t_1().border_color(hex_a(tokens::TEXT, 0x22))
+                        .pt_2().text_color(rgb(tokens::TEXT)).child(self.status))
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_waits_then_reveals_in_layers_unless_motion_is_reduced() {
+        assert_eq!(layer_progress(120., 0, false), 0.);
+        assert!(layer_progress(420., 0, false) > layer_progress(420., 3, false));
+        assert!(layer_progress(420., 3, false) < 1.);
+        assert_eq!(layer_progress(950., 3, false), 1.);
+        assert_eq!(layer_progress(0., 3, true), 1.);
     }
 }

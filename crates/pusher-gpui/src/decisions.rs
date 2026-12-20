@@ -1,7 +1,4 @@
-//! The Decisions tab: the project's memories from the owner's local Engram,
-//! plus a form to record a decision. Layout and states follow Gentle Shell's
-//! Memory view (list and detail, per-type colors, honest empty and error
-//! states); the multi-machine parts are left out.
+//! Marketing decisions for the active workspace, backed by local Engram.
 
 use crate::chat_search::{self, SearchQuery};
 use crate::engram::{self, Decision, Engram, Memory, Section};
@@ -12,7 +9,6 @@ use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton,
     SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const PAGE: usize = 40;
@@ -61,7 +57,6 @@ pub(crate) struct Decisions {
     selected: Option<i64>,
     show_detail: bool,
     query: SearchQuery,
-    kind: Option<String>,
     limit: usize,
     has_more: bool,
     load: Load,
@@ -89,7 +84,6 @@ impl Decisions {
             selected: None,
             show_detail: false,
             query: SearchQuery::default(),
-            kind: None,
             limit: PAGE,
             has_more: false,
             load: Load::Idle,
@@ -106,24 +100,32 @@ impl Decisions {
             why_focus: cx.focus_handle().tab_stop(true),
         }
     }
-
-    fn visible(&self) -> Vec<&Memory> {
-        self.items.iter().filter(|m| self.kind.as_deref().is_none_or(|k| m.kind == k)).collect()
-    }
 }
 
-// ------------------------------------------------------------- pure bits --
-
-pub(crate) fn kind_hue(kind: &str) -> u32 {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "bugfix" | "bug" => tokens::ACCENT_STRONG,
-        "decision" => tokens::LILAC,
-        "architecture" => tokens::SKY_BLUE,
-        "discovery" | "learning" | "pattern" => tokens::MINT,
-        "config" | "preference" => tokens::PEACH,
-        "session_summary" | "summary" => tokens::WARN,
-        _ => tokens::ACCENT,
-    }
+/// Negative IDs only identify pending rows in this workspace; Engram assigns
+/// the durable IDs on sync. Show the newest edit of each topic first.
+fn pending_decisions(outbox: &Outbox, query: &str) -> Vec<Memory> {
+    let Ok(snapshot) = outbox.snapshot() else { return Vec::new() };
+    let query = query.trim().to_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    snapshot.pending.into_iter().enumerate().rev().filter_map(|(index, note)| {
+        let key = note.topic_key();
+        if !seen.insert(key.clone()) { return None; }
+        let content = note.content();
+        if !note.title.to_lowercase().contains(&query) && !content.to_lowercase().contains(&query) {
+            return None;
+        }
+        Some(Memory {
+            id: -(index as i64 + 1),
+            kind: "decision".into(),
+            title: note.title,
+            content,
+            topic_key: Some(key),
+            created_at: String::new(),
+            updated_at: String::new(),
+            revisions: 0,
+        })
+    }).collect()
 }
 
 fn section_hue(section: Section) -> u32 {
@@ -144,19 +146,9 @@ fn tone_hue(tone: Tone) -> u32 {
     }
 }
 
-/// Types present in the loaded memories, `decision` first, then by count.
-fn kinds(items: &[Memory]) -> Vec<(String, usize)> {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for m in items {
-        *counts.entry(m.kind.as_str()).or_default() += 1;
-    }
-    let mut list: Vec<(String, usize)> = counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect();
-    list.sort_by(|a, b| (a.0 != "decision", std::cmp::Reverse(a.1), &a.0).cmp(&(b.0 != "decision", std::cmp::Reverse(b.1), &b.0)));
-    list
-}
-
 /// `2026-12-16T19:34:14Z` -> `2026-12-16 19:34`.
 fn when(memory: &Memory) -> String {
+    if memory.id < 0 { return "Saved offline".into(); }
     let stamp = if memory.updated_at.is_empty() { &memory.created_at } else { &memory.updated_at };
     stamp.get(..16).unwrap_or(stamp).replace('T', " ")
 }
@@ -176,47 +168,20 @@ fn push_line(field: &mut String, text: &str, max: usize) {
 // ----------------------------------------------------------- small views --
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    let (bg, border) = if primary {
-        (hex_a(tokens::ACCENT, 0x2e), hex_a(tokens::ACCENT, 0x80))
+    let (bg, border, ink) = if primary {
+        (rgb(tokens::ACCENT), rgb(0xff94bd), tokens::BG)
     } else {
-        (hex_a(tokens::TEXT, 0x00), rgb_border())
+        (hex_a(tokens::TEXT, 0x0d), hex_a(tokens::TEXT, 0x26), tokens::TEXT)
     };
-    div()
-        .id(id)
-        .tab_index(0)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .h(px(30.0))
-        .px(px(12.0))
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_size(px(12.0))
+    div().id(id).tab_index(0).flex_none().flex().items_center().justify_center()
+        .gap(px(6.0)).h(px(32.0)).px(px(12.0)).rounded(px(9.0))
+        .border_1().border_color(border).bg(bg)
+        .text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ink))
         .cursor_pointer()
-        .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-        .hover(move |s| s.bg(hex_a(tokens::ACCENT, if primary { 0x44 } else { 0x20 })))
+        .focus(|s| s.border_color(rgb(tokens::TEXT)))
+        .hover(move |s| s.bg(if primary { rgb(0xff94bd) } else { hex_a(tokens::ACCENT, 0x25) }))
+        .active(|s| s.opacity(0.78))
         .child(label.into())
-}
-
-fn rgb_border() -> gpui::Rgba {
-    rgb(tokens::PANEL_BORDER)
-}
-
-pub(crate) fn type_chip(kind: &str) -> Div {
-    let hue = kind_hue(kind);
-    div()
-        .flex_none()
-        .px(px(7.0))
-        .py(px(1.0))
-        .rounded_full()
-        .bg(hex_a(hue, 0x26))
-        .text_size(px(10.5))
-        .text_color(rgb(hue))
-        .child(kind.to_owned())
 }
 
 // ------------------------------------------------------------------ app --
@@ -254,11 +219,20 @@ impl PusherApp {
         d.load = Load::Loading;
         let query = d.query.text().trim().to_owned();
         let limit = d.limit;
+        let outbox = d.outbox.clone();
         cx.spawn(async move |this, cx| {
             let searching = !query.is_empty();
             let result = cx
                 .background_executor()
-                .spawn(async move { if searching { engram.search(&query, 40) } else { engram.recent(limit + 1) } })
+                .spawn(async move {
+                    let result = if searching { engram.search(&query, 40) } else { engram.recent(limit + 1) };
+                    match result {
+                        Err(engram::Error::NotRunning | engram::Error::NoAnswer(_)) if outbox.path().exists() => {
+                            Ok(pending_decisions(&outbox, &query))
+                        }
+                        other => other,
+                    }
+                })
                 .await;
             let _ = this.update(cx, |app, cx| app.decisions_loaded(generation, searching, limit, result, cx));
         })
@@ -506,6 +480,7 @@ impl PusherApp {
                     self.push_notice("circle-check", tokens::MINT, "Decision saved", format!("“{title}” is in Engram."));
                     self.decisions_reload(cx);
                 } else if let Outcome::Queued(why) = outcome {
+                    self.decisions_reload(cx);
                     self.push_notice(
                         "triangle-alert",
                         tokens::PEACH,
@@ -546,8 +521,7 @@ impl PusherApp {
             .items_center()
             .gap(px(8.0))
             .min_w_0()
-            .child(ui::icon("decisions", 20.0, rgb(tokens::ACCENT)))
-            .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Marketing memory"))
+            .child(ui::page_title("decisions", "Decisions"))
             .child(
                 div()
                     .min_w_0()
@@ -614,50 +588,6 @@ impl PusherApp {
     fn decisions_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.decisions;
         let query = d.query.text();
-        let kinds = kinds(&d.items);
-        let all_active = d.kind.is_none();
-        let chip = |id: SharedString, label: String, hue: u32, active: bool, value: Option<String>, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .tab_index(0)
-                .flex_none()
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded_full()
-                .border_1()
-                .border_color(if active { hex_a(hue, 0x99) } else { hex_a(tokens::TEXT, 0x22) })
-                .bg(if active { hex_a(hue, 0x26) } else { hex_a(tokens::TEXT, 0x00) })
-                .text_size(px(11.5))
-                .text_color(if active { rgb(hue) } else { muted(0.75).into() })
-                .cursor_pointer()
-                .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-                .hover(|s| s.bg(hex_a(hue, 0x1c)))
-                .child(label)
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    app.decisions.kind = value.clone();
-                    cx.notify();
-                }))
-        };
-        let chips: Vec<_> = std::iter::once(chip(
-            "decisions-kind-all".into(),
-            format!("All {}", d.items.len()),
-            tokens::ACCENT,
-            all_active,
-            None,
-            cx,
-        ))
-        .chain(kinds.into_iter().map(|(kind, n)| {
-            let active = d.kind.as_deref() == Some(kind.as_str());
-            chip(
-                format!("decisions-kind-{kind}").into(),
-                format!("{kind} {n}"),
-                kind_hue(&kind),
-                active,
-                Some(kind),
-                cx,
-            )
-        }))
-        .collect();
         div()
             .flex()
             .flex_col()
@@ -674,9 +604,9 @@ impl PusherApp {
                     .h(px(34.0))
                     .px(px(10.0))
                     .rounded_md()
-                    .bg(rgb(tokens::FIELD))
+                    .bg(rgb(tokens::SURFACE))
                     .border_1()
-                    .border_color(rgb(tokens::PANEL_BORDER))
+                    .border_color(hex_a(tokens::TEXT, 0x32))
                     .focus(|s| s.border_color(rgb(tokens::ACCENT)))
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
@@ -717,7 +647,6 @@ impl PusherApp {
                             }))
                     })),
             )
-            .children((!d.items.is_empty()).then(|| div().flex().flex_wrap().gap(px(6.0)).children(chips)))
     }
 
     fn decisions_notice(&self, icon: &str, title: &str, body: &str, cx: &mut Context<Self>) -> Div {
@@ -741,7 +670,7 @@ impl PusherApp {
 
     fn decisions_body(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let d = &self.decisions;
-        let items = d.visible();
+        let items: Vec<_> = d.items.iter().collect();
         let left: Div = match (&d.engram, &d.load) {
             (Err(reason), _) => self.decisions_notice("triangle-alert", "Engram is not configured", reason, cx),
             (_, Load::Unavailable(reason)) => self.decisions_notice(
@@ -787,8 +716,6 @@ impl PusherApp {
             Some(("Loading decisions…".into(), false))
         } else if !query.is_empty() {
             Some((format!("No decisions match “{query}”."), true))
-        } else if let Some(kind) = &d.kind {
-            Some((format!("None of the loaded memories is of type {kind}."), false))
         } else {
             Some(("Save your audience, positioning or brand voice for future campaigns.".into(), false))
         };
@@ -842,31 +769,28 @@ impl PusherApp {
         let active = d.selected == Some(id) && !d.form.open;
         let bg: Hsla = if active { rgb(tokens::ROW_ACTIVE).into() } else { gpui::transparent_black() };
         let border: Hsla = if active { hex_a(tokens::ACCENT, 0x66).into() } else { gpui::transparent_black() };
-        let meta = match &m.topic_key {
-            Some(key) => format!("{} · {key}", when(m)),
-            None => when(m),
-        };
+        let meta = when(m);
         div()
             .id(SharedString::from(format!("decision-{id}")))
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(3.0))
+            .gap(px(6.0))
             .px(px(10.0))
-            .py(px(7.0))
-            .rounded_md()
+            .py(px(10.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(border)
             .bg(bg)
             .cursor_pointer()
-            .hover(|s| s.bg(hex_a(tokens::TEXT, 0x0d)))
+            .hover(|s| s.bg(hex_a(tokens::ACCENT, 0x14)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .min_w_0()
-                    .child(type_chip(&m.kind))
+                    .child(ui::icon("decisions", 15.0, rgb(tokens::ACCENT)))
                     .child(
                         div()
                             .flex_1()
@@ -922,11 +846,9 @@ impl PusherApp {
                 .gap(px(8.0))
                 .text_size(px(11.5))
                 .text_color(muted(0.6))
-                .child(type_chip(&m.kind))
-                .children(m.topic_key.clone())
-                .child(format!("updated {}", when(m)))
-                .child(format!("revision {}", m.revisions))
-                .child(format!("#{}", m.id)),
+                .child(self.spaces.name().to_owned())
+                .child(when(m))
+                .children((m.id > 0).then(|| format!("revision {}", m.revisions))),
         )
         .children((!lead.is_empty()).then(|| div().text_size(px(13.0)).text_color(muted(0.9)).child(lead.clone())))
         .children(parts.into_iter().map(|(section, text)| {
@@ -1016,9 +938,9 @@ impl PusherApp {
                     .py(px(8.0))
                     .min_h(px(if multiline { 88.0 } else { 34.0 }))
                     .rounded_md()
-                    .bg(rgb(tokens::FIELD))
+                    .bg(rgb(tokens::SURFACE))
                     .border_1()
-                    .border_color(rgb(tokens::PANEL_BORDER))
+                    .border_color(hex_a(tokens::TEXT, 0x32))
                     .focus(|s| s.border_color(rgb(tokens::ACCENT)))
                     .cursor(CursorStyle::IBeam)
                     .text_size(px(13.0))
@@ -1066,10 +988,22 @@ mod tests {
     }
 
     #[test]
-    fn kinds_put_decision_first_then_most_common() {
-        let items = [memory(1, "bugfix"), memory(2, "architecture"), memory(3, "architecture"), memory(4, "decision")];
-        let order: Vec<_> = kinds(&items).into_iter().map(|(k, n)| (k, n)).collect();
-        assert_eq!(order, [("decision".into(), 1), ("architecture".into(), 2), ("bugfix".into(), 1)]);
+    fn pending_workspace_decisions_survive_reopening_offline() {
+        let dir = std::env::temp_dir().join(engram::new_operation_id());
+        let client = crate::client::DaemonClient::for_data_dir(dir.clone());
+        let other = client.for_workspace(2, dir.join("other"));
+        for (space, what) in [(&client, "Sports"), (&other, "Music")] {
+            let outbox = Outbox::new(space.local_dir().join("marketing-outbox.jsonl"));
+            outbox.push(&Decision::new(&engram::new_operation_id(), "Audience", what, "").unwrap()).unwrap();
+        }
+        for (space, what) in [(&other, "Music"), (&client, "Sports")] {
+            let outbox = Outbox::new(space.local_dir().join("marketing-outbox.jsonl"));
+            let notes = pending_decisions(&outbox, "audience");
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].content.contains(what));
+            assert!(pending_decisions(&outbox, "missing").is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1091,11 +1025,4 @@ mod tests {
         assert_eq!(title.chars().count(), 10);
     }
 
-    #[test]
-    fn every_memory_type_has_a_color() {
-        for kind in ["decision", "architecture", "bugfix", "discovery", "config", "preference", "session_summary", "other"] {
-            assert_ne!(kind_hue(kind), 0);
-        }
-        assert_eq!(kind_hue("Decision"), kind_hue("decision"));
-    }
 }

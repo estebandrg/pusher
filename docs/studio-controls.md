@@ -2,19 +2,19 @@
 
 ## Switch campaigns
 
-Start the matching workspace-aware pusherd. Click the workspace name by the Pusher mark at the top left. Enter a name and press **Create**, then select the new row. Pusher remembers the selected workspace. Finish unsent drafts before switching.
+Pusher starts the local daemon automatically if it is not already running. Startup failures appear in notifications. Click the workspace name by the Pusher mark at the top left. Enter a name and press **Create**, then select the new row. Pusher remembers the selected workspace. Finish unsent drafts before switching.
 
 **Default** keeps existing chats and files. Each new workspace has its own chat history, media, variants, calendar and [marketing memory](engram-integration.md). In **Accounts**, choose **Add to workspace** to reuse a TikTok account. **Remove from workspace** only detaches it; disconnecting TikTok affects every linked workspace. Model assignments and appearance are shared.
 
 ## Chat
 
-Start typing in a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
+Use the plus beside **Chats** to start a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
 
 ## Arrange the workspace
 
 - Drag the divider beside **Chats** or the media library. Pusher reserves room for the composer instead of letting the panels squeeze it away.
 - With the keyboard, **Tab** to a divider. **Left** and **Right** move it horizontally; **Home** restores that panel’s default width.
-- Use **Focus** to hide the side panels temporarily. At narrow widths, open chats or media as a single panel instead of dragging a divider. Changing the layout does not clear the draft or selected media.
+- At narrow widths, open chats or media as a single panel instead of dragging a divider. Changing the layout does not clear the draft or selected media.
 - Panel widths apply to the current app session. Restarting restores the defaults.
 
 ## Find a chat and tune the surface

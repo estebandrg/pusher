@@ -498,9 +498,9 @@ impl PusherApp {
                     .py(px(7.0))
                     .min_h(px(32.0))
                     .rounded_md()
-                    .bg(rgb(tokens::FIELD))
+                    .bg(rgb(tokens::SURFACE))
                     .border_1()
-                    .border_color(rgb(tokens::PANEL_BORDER))
+                    .border_color(hex_a(tokens::TEXT, 0x32))
                     .focus(|st| st.border_color(rgb(tokens::ACCENT)))
                     .cursor(CursorStyle::IBeam)
                     .text_size(px(13.0))
@@ -532,20 +532,18 @@ impl PusherApp {
     /// The notice that stands in for a page when the daemon cannot answer.
     pub(crate) fn overview_gate(&self, what: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let o = &self.overview;
-        let (title, body, offline): (&str, String, bool) = match &o.load {
+        let (title, body): (&str, String) = match &o.load {
             Load::Offline => (
                 "pusherd is not running",
-                format!("{what} live in the daemon. Start it to continue."),
-                true,
+                format!("Retry when the local service is ready to load {what}."),
             ),
             Load::Unsupported => (
                 "This pusherd is older than the app",
                 format!(
                     "It does not know “slots.overview”, so {what} cannot be shown. Restart pusherd with the current build, then retry."
                 ),
-                false,
             ),
-            Load::Failed(e) => ("Could not load", e.clone(), false),
+            Load::Failed(e) => ("Could not load", e.clone()),
             Load::Idle | Load::Loading if !o.loaded => {
                 return Some(
                     div()
@@ -570,7 +568,7 @@ impl PusherApp {
                 .justify_center()
                 .gap(px(8.0))
                 .p(px(24.0))
-                .child(ui::icon("plug", 26.0, muted(0.6)))
+                .child(ui::icon_tile("plug", 54.0, tokens::ACCENT))
                 .child(
                     div()
                         .text_size(px(14.0))
@@ -589,11 +587,6 @@ impl PusherApp {
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .children(offline.then(|| {
-                            button("overview-start-daemon", "Start pusherd", true).on_click(
-                                cx.listener(|app, _: &ClickEvent, _, cx| app.start_daemon(cx)),
-                            )
-                        }))
                         .child(button("overview-retry", "Retry", false).on_click(
                             cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx)),
                         )),
@@ -613,14 +606,7 @@ impl PusherApp {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(ui::icon("calendar", 20.0, rgb(tokens::ACCENT)))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Calendar"),
-            )
+            .child(ui::page_title("calendar", "Calendar"))
             .child(button("cal-prev", "‹", false).on_click(cx.listener(
                 |app, _: &ClickEvent, _, cx| {
                     app.overview.week -= 1;
@@ -753,18 +739,14 @@ impl PusherApp {
                     .rounded_md()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(if today {
-                        hex_a(tokens::ACCENT, 0x2e)
-                    } else {
-                        hex_a(tokens::TEXT, 0x08)
-                    })
-                    .text_color(if today {
-                        rgb(tokens::ACCENT_STRONG)
-                    } else {
-                        muted(0.8)
-                    })
+                    .bg(hex_a(tokens::ACCENT, if today { 0x16 } else { 0x00 }))
+                    .text_color(if today { rgb(tokens::ACCENT) } else { muted(0.75) })
                     .child(name)
-                    .child(num);
+                    .child(div().flex().items_center().justify_center()
+                        .size(px(22.0)).rounded_full()
+                        .bg(hex_a(tokens::ACCENT, if today { 0xff } else { 0x00 }))
+                        .text_color(rgb(if today { tokens::BG } else { tokens::TEXT }))
+                        .child(num));
                 let entries: Vec<_> = idx
                     .iter()
                     .map(|&i| self.slot_entry(&o.slots[i], zone, cx))

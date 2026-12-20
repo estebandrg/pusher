@@ -58,7 +58,7 @@ impl PusherApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if this.update(cx, |app, cx| {
-                    if app.page == Page::Studio && app.studio.tab == Tab::Media {
+                    if app.media.open || (app.page == Page::Studio && app.studio.tab == Tab::Media) {
                         app.studio_make_thumbs(cx);
                     }
                 }).is_err() {
@@ -70,7 +70,7 @@ impl PusherApp {
     }
 
     /// The picture for a media file at a given size, or why there is none.
-    fn media_picture(&self, p: &Path, fit: ObjectFit, big: bool) -> AnyElement {
+    pub(crate) fn media_picture(&self, p: &Path, fit: ObjectFit, big: bool) -> AnyElement {
         let (icon, hue) = crate::drawer::kind_of(p);
         let placeholder = |text: &str| -> AnyElement {
             div().flex().flex_col().size_full().items_center().justify_center().gap(px(4.0))
@@ -101,21 +101,27 @@ impl PusherApp {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let on = s.media_selected.as_ref() == Some(p);
             let pick = p.clone();
-            div().id(SharedString::from(format!("tile-{}", p.display()))).flex().flex_col().gap(px(4.0)).w(px(TILE_W)).flex_none().cursor_pointer()
+            ui::glass_card().id(SharedString::from(format!("tile-{}", p.display())))
+                .flex().flex_col().gap_2().w(px(TILE_W)).flex_none().cursor_pointer()
+                .p(px(5.0)).border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x20) })
+                .hover(|st| st.border_color(hex_a(tokens::ACCENT, 0x90)))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.studio.media_selected = if app.studio.media_selected.as_ref() == Some(&pick) { None } else { Some(pick.clone()) };
                     cx.notify();
                 }))
-                .child(div().w(px(TILE_W)).h(px(TILE_H)).rounded_md().overflow_hidden().bg(rgb(tokens::FIELD)).border_1().border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x1c) })
+                .child(div().w_full().h(px(TILE_H)).rounded(px(10.0)).overflow_hidden().bg(rgb(tokens::FIELD)).border_1().border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x1c) })
                     .child(self.media_picture(p, ObjectFit::Cover, false)))
-                .child(div().w_full().truncate().text_size(px(12.0)).text_color(if on { rgb(tokens::ACCENT) } else { muted(0.85) }).child(name))
+                 .child(div().flex().items_center().gap_1().px_1().pb_1()
+                    .child(ui::icon(crate::drawer::kind_of(p).0, 14.0, rgb(crate::drawer::kind_of(p).1)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
+                        .text_color(if on { rgb(tokens::ACCENT) } else { muted(0.85) }).child(name)))
         }).collect();
 
         let big = s.media_selected.as_ref().filter(|p| self.media.entries().contains(*p)).map(|p| {
             let size = std::fs::metadata(p).map(|m| crate::thumbs::human_size(m.len())).unwrap_or_default();
             let (icon, _) = crate::drawer::kind_of(p);
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ui::panel().flex().flex_col().flex_none().gap(px(8.0)).p(px(12.0))
+            ui::glass_card().flex().flex_col().flex_none().gap(px(8.0)).p(px(12.0))
                 .child(div().h(px(300.0)).w_full().rounded_md().overflow_hidden().bg(rgb(tokens::FIELD)).child(self.media_picture(p, ObjectFit::Contain, true)))
                 .child(div().flex().items_center().gap(px(8.0))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
@@ -126,7 +132,7 @@ impl PusherApp {
 
         ui::panel().id("media-pane").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).p(px(12.0)).overflow_y_scroll()
             .child(div().flex().items_center().gap(px(8.0))
-                .child(div().flex_1().text_size(px(12.0)).text_color(muted(0.65)).child("Your uploaded images, videos and sounds. Select one to see it larger."))
+                .child(div().flex_1().text_size(px(12.0)).text_color(muted(0.65)).child("Select a file to preview it."))
                 .child(button("flow-open-library", "Open library", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     if !app.media.open { app.toggle_media(cx); }
                 }))))

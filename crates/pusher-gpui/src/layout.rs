@@ -106,18 +106,16 @@ impl Widths {
         }
     }
 
-    pub fn resolve(&self, viewport: f32, media_open: bool, sessions_open: bool, focused: bool) -> Layout {
+    pub fn resolve(&self, viewport: f32, media_open: bool, sessions_open: bool) -> Layout {
         let sessions_min = if media_open { BOTH_INLINE_MIN } else { SESSIONS_INLINE_MIN };
-        let compact = if focused {
-            None
-        } else if sessions_open && viewport < sessions_min {
+        let compact = if sessions_open && viewport < sessions_min {
             Some(Panel::Sessions)
         } else if media_open && viewport < MEDIA_INLINE_MIN {
             Some(Panel::Media)
         } else {
             None
         };
-        let inline = !focused && compact.is_none();
+        let inline = compact.is_none();
         let sessions = inline && viewport >= sessions_min;
         let media = inline && media_open;
         // Outer padding, the fixed rail, and one gap per added sibling (the
@@ -142,19 +140,19 @@ impl Widths {
 mod tests {
     use super::*;
 
-    fn resolve(viewport: f32, media: bool, sessions: bool, focused: bool) -> Layout {
-        Widths::default().resolve(viewport, media, sessions, focused)
+    fn resolve(viewport: f32, media: bool, sessions: bool) -> Layout {
+        Widths::default().resolve(viewport, media, sessions)
     }
 
     #[test]
     fn breakpoints_switch_between_navigation_and_split_panes() {
-        assert_eq!(resolve(739.0, false, true, false).compact, Some(Panel::Sessions));
-        assert!(resolve(740.0, false, true, false).sessions.is_some());
-        assert_eq!(resolve(759.0, true, false, false).compact, Some(Panel::Media));
-        assert!(resolve(760.0, true, false, false).media.is_some());
-        assert_eq!(resolve(1049.0, true, true, false).compact, Some(Panel::Sessions));
-        assert!(resolve(1050.0, true, true, false).sessions.is_some());
-        assert!(resolve(1050.0, true, true, false).media.is_some());
+        assert_eq!(resolve(739.0, false, true).compact, Some(Panel::Sessions));
+        assert!(resolve(740.0, false, true).sessions.is_some());
+        assert_eq!(resolve(759.0, true, false).compact, Some(Panel::Media));
+        assert!(resolve(760.0, true, false).media.is_some());
+        assert_eq!(resolve(1049.0, true, true).compact, Some(Panel::Sessions));
+        assert!(resolve(1050.0, true, true).sessions.is_some());
+        assert!(resolve(1050.0, true, true).media.is_some());
     }
 
     #[test]
@@ -163,7 +161,7 @@ mod tests {
         widths.set(Panel::Sessions, 10_000.0);
         widths.set(Panel::Media, 10_000.0);
         for (viewport, media) in [(740.0, false), (760.0, true), (1050.0, true), (1300.0, true)] {
-            let layout = widths.resolve(viewport, media, false, false);
+            let layout = widths.resolve(viewport, media, false);
             assert!(layout.composer >= 440.0);
             for (panel, width) in [(Panel::Sessions, layout.sessions), (Panel::Media, layout.media)] {
                 if let Some(width) = width {
@@ -171,51 +169,47 @@ mod tests {
                 }
             }
         }
-        assert_eq!(widths.resolve(1600.0, true, false, false).sessions, Some(Panel::Sessions.max()));
-        assert_eq!(widths.resolve(1600.0, true, false, false).media, Some(Panel::Media.max()));
+        assert_eq!(widths.resolve(1600.0, true, false).sessions, Some(Panel::Sessions.max()));
+        assert_eq!(widths.resolve(1600.0, true, false).media, Some(Panel::Media.max()));
     }
 
     #[test]
     fn resize_clamps_and_reset_restores_each_default_independently() {
         let mut widths = Widths::default();
-        let roomy = widths.resolve(1600.0, true, false, false);
+        let roomy = widths.resolve(1600.0, true, false);
         widths.resize(Panel::Sessions, -1000.0, roomy);
         widths.resize(Panel::Media, 10_000.0, roomy);
-        let changed = widths.resolve(1600.0, true, false, false);
+        let changed = widths.resolve(1600.0, true, false);
         assert_eq!(changed.sessions, Some(Panel::Sessions.min()));
         assert_eq!(changed.media, Some(Panel::Media.max()));
 
         widths.reset(Panel::Sessions);
-        assert_eq!(widths.resolve(1600.0, true, false, false).sessions, Some(252.0));
-        assert_eq!(widths.resolve(1600.0, true, false, false).media, changed.media);
+        assert_eq!(widths.resolve(1600.0, true, false).sessions, Some(252.0));
+        assert_eq!(widths.resolve(1600.0, true, false).media, changed.media);
         widths.reset(Panel::Media);
-        assert_eq!(widths.resolve(1600.0, true, false, false), roomy);
+        assert_eq!(widths.resolve(1600.0, true, false), roomy);
     }
 
     #[test]
     fn left_splitter_can_retrace_its_path_at_the_two_panel_breakpoint() {
         let mut widths = Widths::default();
-        let original = widths.resolve(1050.0, true, false, false);
+        let original = widths.resolve(1050.0, true, false);
         widths.resize(Panel::Sessions, 225.0, original);
-        let narrower = widths.resolve(1050.0, true, false, false);
+        let narrower = widths.resolve(1050.0, true, false);
         assert_eq!(narrower.sessions, Some(225.0));
         assert!(narrower.media > original.media);
         widths.resize(Panel::Sessions, 252.0, narrower);
-        assert_eq!(widths.resolve(1050.0, true, false, false), original);
+        assert_eq!(widths.resolve(1050.0, true, false), original);
     }
 
     #[test]
-    fn focus_mode_and_narrow_navigation_do_not_rewrite_preferences() {
+    fn narrow_navigation_do_not_rewrite_preferences() {
         let mut widths = Widths::default();
         widths.set(Panel::Sessions, 301.0);
         widths.set(Panel::Media, 390.0);
-        let wide = widths.resolve(1600.0, true, true, false);
-        let focused = widths.resolve(600.0, true, true, true);
-        assert_eq!(focused.compact, None);
-        assert_eq!(focused.sessions, None);
-        assert_eq!(focused.media, None);
-        assert_eq!(widths.resolve(600.0, true, false, false).compact, Some(Panel::Media));
-        assert_eq!(widths.resolve(1600.0, true, true, false), wide);
+        let wide = widths.resolve(1600.0, true, true);
+        assert_eq!(widths.resolve(600.0, true, false).compact, Some(Panel::Media));
+        assert_eq!(widths.resolve(1600.0, true, true), wide);
     }
 
     #[test]

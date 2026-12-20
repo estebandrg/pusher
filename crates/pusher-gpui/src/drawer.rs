@@ -70,17 +70,13 @@ fn label(path: &Path) -> String {
 }
 
 fn button(id: &'static str, title: &'static str) -> Stateful<Div> {
-    div().id(id).flex_none().px_3().py_2().rounded_md()
-        .text_size(px(12.0)).bg(rgb(tokens::ROW_ACTIVE))
-        .hover(|s| s.bg(tokens::hex_a(tokens::ACCENT, 0x38)))
-        .cursor_pointer().child(title)
+    crate::decisions::button(id, title, false)
 }
 
 impl PusherApp {
     pub(crate) fn toggle_media(&mut self, cx: &mut Context<Self>) {
         let was_open = self.media.open;
-        self.media.open = self.focus_mode || !was_open;
-        self.focus_mode = false;
+        self.media.open = !was_open;
         if self.media.open {
             self.compact_sidebar = false;
             if !was_open {
@@ -189,23 +185,32 @@ impl PusherApp {
             if !media::matches_query(path, filter) {
                 return None;
             }
-            let selected = self.media.selected.contains(path);
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            let (icon, hue) = match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" => ("image", tokens::LILAC),
-                "mp3" | "wav" | "ogg" | "aac" | "m4a" | "opus" | "flac" => ("music", tokens::SKY_BLUE),
-                "mp4" | "mov" | "webm" | "m4v" => ("video", tokens::ACCENT),
-                _ => ("file", tokens::PEACH),
-            };
+            let position = self.media.selected.iter().position(|item| item == path);
+            let (icon, hue) = kind_of(path);
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("file").to_uppercase();
             let id: gpui::SharedString = path.to_string_lossy().into_owned().into();
             let path = path.clone();
-            Some(div().id(id).flex_none().flex().items_center().gap_2().px_2().py_2()
-                .rounded_md().cursor_pointer()
-                .bg(rgb(if selected { tokens::ROW_ACTIVE } else { tokens::FIELD }))
-                .hover(|s| s.bg(rgb(tokens::SURFACE)))
-                .child(ui::icon(icon, 16.0, rgb(hue)))
-                .child(div().min_w_0().flex_1().truncate().child(name))
-                .children(selected.then(|| ui::icon("check", 15.0, rgb(tokens::ACCENT))))
+            let preview = if matches!(icon, "image" | "video") {
+                self.media_picture(&path, gpui::ObjectFit::Cover, false)
+            } else {
+                ui::icon_tile(icon, 48.0, hue).into_any_element()
+            };
+            Some(div().id(id).flex_none().flex().items_center().gap_2().p_2()
+                .rounded(px(12.0)).border_1().cursor_pointer()
+                .border_color(tokens::hex_a(tokens::ACCENT, if position.is_some() { 0xb0 } else { 0x22 }))
+                .bg(rgb(if position.is_some() { tokens::ROW_ACTIVE } else { tokens::SURFACE }))
+                .hover(|s| s.border_color(rgb(tokens::ACCENT)))
+                .child(div().flex_none().size(px(52.0)).rounded(px(8.0)).overflow_hidden()
+                    .flex().items_center().justify_center().child(preview))
+                .child(div().flex().flex_col().min_w_0().flex_1().gap_1()
+                    .child(div().truncate().text_size(px(12.5)).child(name))
+                    .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext)))
+                .child(div().flex().flex_none().items_center().justify_center()
+                    .size(px(20.0)).rounded_full().border_1()
+                    .border_color(tokens::hex_a(tokens::TEXT, 0x42))
+                    .bg(tokens::hex_a(tokens::ACCENT, if position.is_some() { 255 } else { 0 }))
+                    .text_color(rgb(tokens::BG)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD)
+                    .children(position.map(|index| (index + 1).to_string())))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     if let Some(index) = app.media.selected.iter().position(|p| p == &path) {
                         app.media.selected.remove(index);
@@ -221,10 +226,10 @@ impl PusherApp {
         let query = if self.media.query.is_empty() { "Search by name or type…".into() } else { self.media.query.clone() };
         ui::panel().flex().flex_col().min_w_0().min_h_0().gap_2().p_3().text_size(px(13.0))
             .child(div().flex_none().flex().items_center().justify_between().gap_2()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Media library"))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Media library"))
                 .child(button("close-media", "Close").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
             .child(div().flex_none().flex().flex_wrap().gap_2()
-                .child(button("import-media", "Import files…").opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(crate::decisions::button("import-media", "Import files…", true).opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_media(cx))))
                 .child(button("refresh-media", "Refresh").opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.refresh_media(cx); cx.notify(); }))))
@@ -236,8 +241,10 @@ impl PusherApp {
                 .on_key_down(cx.listener(Self::on_media_search))
                 .child(ui::icon("search", 15.0, tokens::muted(0.6)))
                 .child(div().min_w_0().flex_1().truncate().child(query)))
-            .child(div().id("media-list").flex().flex_col().flex_1().min_h_0().gap_1().overflow_y_scroll()
-                .children(rows.is_empty().then(|| div().text_color(tokens::muted(0.6)).child(empty)))
+            .child(div().id("media-list").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
+                .children(rows.is_empty().then(|| ui::glass_card().p_3().flex().flex_col()
+                    .items_center().gap_2().child(ui::icon_tile("folder-open", 40.0, tokens::ACCENT))
+                    .child(div().text_color(tokens::muted(0.78)).child(empty))))
                 .children(rows))
             .children((!self.media.status.is_empty()).then(|| div().id("media-status").max_h(px(72.0))
                 .overflow_y_scroll().text_color(tokens::muted(0.7)).child(self.media.status.clone())))
@@ -269,7 +276,7 @@ impl PusherApp {
 
     pub(crate) fn workspace_media_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         button("workspace-media", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-            if !app.media.open || app.focus_mode {
+            if !app.media.open {
                 app.toggle_media(cx);
             }
         }))

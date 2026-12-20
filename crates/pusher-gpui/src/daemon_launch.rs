@@ -1,4 +1,4 @@
-//! Starts the local `pusherd` on the owner's request (the "Start pusherd" button).
+//! Start the local daemon when Pusher opens, reusing a running instance.
 //!
 //! The daemon outlives the window: it is launched detached, in its own process
 //! group, with its output in the data directory.
@@ -37,7 +37,30 @@ pub fn locate(exe: &Path, path_var: Option<&std::ffi::OsStr>) -> Option<Found> {
     Some(Found { binary, workdir })
 }
 
-pub fn start(data_dir: &Path) -> Result<u32, String> {
+/// Called on the background executor, never on GPUI's render thread.
+pub fn ensure_running(ping: impl Fn() -> bool, launch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if ping() {
+        return Ok(());
+    }
+    launch()?;
+    for _ in 0..40 {
+        if ping() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err("The local service did not respond within 10 seconds. Check pusherd.log.".into())
+}
+
+pub fn start(data_dir: &Path) -> Result<(), String> {
+    // A slow daemon can miss a ping while initializing. Never start a
+    // competing process if its socket is accepting connections.
+    use std::io::ErrorKind;
+    match std::os::unix::net::UnixStream::connect(data_dir.join("pusherd.sock")) {
+        Ok(_) => return Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+        Err(e) => return Err(format!("Cannot reach the local daemon: {e}")),
+    }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this app: {e}"))?;
     let found = locate(&exe, std::env::var_os("PATH").as_deref())
         .ok_or("pusherd was not found next to Pusher or on PATH. Build it with `cargo build -p pusherd`.")?;
@@ -49,6 +72,7 @@ pub fn start(data_dir: &Path) -> Result<u32, String> {
         .map_err(|e| format!("cannot open the daemon log: {e}"))?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&found.binary);
+    cmd.env("PUSHER_DATA_DIR", data_dir);
     cmd.stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(err));
     if let Some(dir) = found.workdir {
         cmd.current_dir(dir);
@@ -58,8 +82,8 @@ pub fn start(data_dir: &Path) -> Result<u32, String> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0); // closing the window must not stop the daemon
     }
-    let child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", found.binary.display()))?;
-    Ok(child.id())
+    cmd.spawn().map_err(|e| format!("cannot start {}: {e}", found.binary.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -112,5 +136,22 @@ mod tests {
         assert_eq!(locate(&exe, Some(&path)), Some(Found { binary: daemon, workdir: None }));
         let empty = std::env::join_paths([t.0.join("nowhere")]).unwrap();
         assert_eq!(locate(&exe, Some(&empty)), None);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_reuses_an_existing_daemon_or_launches_once() {
+        ensure_running(|| true, || panic!("already running")).unwrap();
+        let ready = std::cell::Cell::new(false);
+        ensure_running(|| ready.get(), || {
+            assert!(!ready.replace(true));
+            Ok(())
+        }).unwrap();
+        assert!(ready.get());
+        assert_eq!(ensure_running(|| false, || Err("missing".into())), Err("missing".into()));
     }
 }
