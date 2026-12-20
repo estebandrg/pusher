@@ -21,10 +21,10 @@ S6 — Migration: an existing `pusher.db` opens with every row in a default work
 
 ## Tasks
 
-T1 S2 S6 — Store: `workspaces` and `workspace_accounts` tables, `workspace_id` columns, idempotent migration from the current schema; tested on a database created with the old schema. Route: inline (parent). Commit: pending (single slice; store signature changes do not compile split).
-T2 S1 S3 — Protocol: `workspace.*` commands, account linking, `account.list` scoping. Route: parent (flow.rs) + gentle-ai-worker (control.rs, tests). Commit: pending.
-T3 S2 S3 S5 — Scope every existing command (template, variants, ai.job, board, slots, plans, publish) by `workspace`, linked-account checks, per-workspace project/render paths. Route: parent + gentle-ai-worker. Commit: pending.
-T4 S1-S6 — Docs (`docs/daemon-protocol.md`), integrated checks, independent verification of the migration (risk item 1) and the contract (item 3). Route: worker (docs) + gentle-ai-verify. Commit: pending.
+T1 S2 S6 — Store: `workspaces` and `workspace_accounts` tables, `workspace_id` columns, idempotent migration from the current schema; tested on a database created with the old schema. Route: inline (parent). Commit: 571d5ce (single slice; store signature changes do not compile split).
+T2 S1 S3 — Protocol: `workspace.*` commands, account linking, `account.list` scoping. Route: parent (flow.rs) + gentle-ai-worker (control.rs, tests). Commit: 571d5ce.
+T3 S2 S3 S5 — Scope every existing command (template, variants, ai.job, board, slots, plans, publish) by `workspace`, linked-account checks, per-workspace project/render paths. Route: parent + gentle-ai-worker. Commit: 571d5ce.
+T4 S1-S6 — Docs (`docs/daemon-protocol.md`), integrated checks, independent verification of the migration (risk item 1) and the contract (item 3). Route: worker (docs) + gentle-ai-verify. Commit: 571d5ce.
 
 ## Log
 
