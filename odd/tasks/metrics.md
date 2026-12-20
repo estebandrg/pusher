@@ -20,11 +20,11 @@ S7 — Learning. The Planner prompt and the Variant writer prompt get a short "w
 
 ## Tasks
 
-T1 S2 S3 S4 — pusher-core: parse video query response and status post ids; `video.list` in known/default scopes; tests on captured-shape JSON. Route: worker. Commit: -.
-T2 S2 S3 S5 — pusherd store + workers: post ids, post visibility, video and account snapshot tables (migrations idempotent), post-id follow-up, metrics refresh loop with the cadence; fake-TikTok tests. Route: worker. Commit: -.
-T3 S4 S6 — Protocol: `metrics.post`, `metrics.overview`, `metrics` on rows, `metrics_scope` on accounts; docs. Route: worker. Commit: -.
-T4 S7 — Planner and Variant writer "what worked" block; tests. Route: worker. Commit: -.
-T5 S1-S7 — Integrated checks and independent verification (contract item 3, data item 1, credentials path item 2). Route: parent + gentle-ai-verify. Commit: -.
+T1 S2 S3 S4 — pusher-core: parse video query response and status post ids; `video.list` in known/default scopes; tests on captured-shape JSON. Route: worker. Commit: 808c97e.
+T2 S2 S3 S5 — pusherd store + workers: post ids, post visibility, video and account snapshot tables (migrations idempotent), post-id follow-up, metrics refresh loop with the cadence; fake-TikTok tests. Route: worker. Commit: 808c97e.
+T3 S4 S6 — Protocol: `metrics.post`, `metrics.overview`, `metrics` on rows, `metrics_scope` on accounts; docs. Route: worker. Commit: 808c97e.
+T4 S7 — Planner and Variant writer "what worked" block; tests. Route: worker. Commit: cefc841.
+T5 S1-S7 — Integrated checks and independent verification (contract item 3, data item 1, credentials path item 2). Route: parent + gentle-ai-verify + worker (advisory fixes). Commit: 15c18c4.
 
 ## Log
 
