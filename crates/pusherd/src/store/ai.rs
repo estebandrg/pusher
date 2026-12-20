@@ -224,10 +224,10 @@ impl Store {
 
     // ------------------------------------------------------------ templates --
 
-    pub fn create_template(&self, name: &str, notes: &str, media: &[String], now: i64) -> rusqlite::Result<i64> {
+    pub fn create_template(&self, workspace: i64, name: &str, notes: &str, media: &[String], now: i64) -> rusqlite::Result<i64> {
         self.conn.execute(
-            "INSERT INTO templates (name, notes, media, status, created_at, updated_at) VALUES (?1, ?2, ?3, 'draft', ?4, ?4)",
-            params![name, notes, serde_json::to_string(media).unwrap_or_else(|_| "[]".into()), now],
+            "INSERT INTO templates (name, notes, media, status, created_at, updated_at, workspace_id) VALUES (?1, ?2, ?3, 'draft', ?4, ?4, ?5)",
+            params![name, notes, serde_json::to_string(media).unwrap_or_else(|_| "[]".into()), now, workspace],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -251,10 +251,10 @@ impl Store {
         self.conn.query_row(&sql, [id], Self::template_from).optional()
     }
 
-    pub fn list_templates(&self) -> rusqlite::Result<Vec<Template>> {
-        let sql = format!("SELECT {} FROM templates ORDER BY id DESC", Self::TEMPLATE_COLUMNS);
+    pub fn list_templates(&self, workspace: i64) -> rusqlite::Result<Vec<Template>> {
+        let sql = format!("SELECT {} FROM templates WHERE workspace_id = ?1 ORDER BY id DESC", Self::TEMPLATE_COLUMNS);
         let mut stmt = self.conn.prepare(&sql)?;
-        stmt.query_map([], Self::template_from)?.collect()
+        stmt.query_map([workspace], Self::template_from)?.collect()
     }
 
     pub fn set_template_state(&self, id: i64, status: &str, analysis: Option<&Value>, error: Option<&str>, now: i64) -> Result<(), String> {
@@ -299,12 +299,13 @@ impl Store {
         })
     }
 
-    pub fn list_variants(&self, template_id: Option<i64>) -> rusqlite::Result<Vec<Variant>> {
+    pub fn list_variants(&self, workspace: i64, template_id: Option<i64>) -> rusqlite::Result<Vec<Variant>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants
-             WHERE (?1 IS NULL OR template_id = ?1) ORDER BY id",
+             WHERE (?1 IS NULL OR template_id = ?1)
+               AND template_id IN (SELECT id FROM templates WHERE workspace_id = ?2) ORDER BY id",
         )?;
-        stmt.query_map([template_id], Self::variant_from)?.collect()
+        stmt.query_map(params![template_id, workspace], Self::variant_from)?.collect()
     }
 
     pub fn get_variant(&self, id: i64) -> rusqlite::Result<Option<Variant>> {
@@ -356,10 +357,10 @@ impl Store {
 
     // ------------------------------------------------------------- ai jobs --
 
-    pub fn create_ai_job(&self, kind: &str, ref_id: Option<i64>, now: i64) -> rusqlite::Result<i64> {
+    pub fn create_ai_job(&self, workspace: i64, kind: &str, ref_id: Option<i64>, now: i64) -> rusqlite::Result<i64> {
         self.conn.execute(
-            "INSERT INTO ai_jobs (kind, ref_id, state, created_at, updated_at) VALUES (?1, ?2, 'queued', ?3, ?3)",
-            params![kind, ref_id, now],
+            "INSERT INTO ai_jobs (kind, ref_id, state, created_at, updated_at, workspace_id) VALUES (?1, ?2, 'queued', ?3, ?3, ?4)",
+            params![kind, ref_id, now, workspace],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -376,11 +377,11 @@ impl Store {
     }
 
     /// The newest jobs, for the board.
-    pub fn board_jobs(&self, limit: i64) -> rusqlite::Result<Vec<BoardJob>> {
+    pub fn board_jobs(&self, workspace: i64, limit: i64) -> rusqlite::Result<Vec<BoardJob>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, state, error, role, provider, model, label, created_at, updated_at FROM ai_jobs ORDER BY id DESC LIMIT ?1",
+            "SELECT id, kind, state, error, role, provider, model, label, created_at, updated_at FROM ai_jobs WHERE workspace_id = ?2 ORDER BY id DESC LIMIT ?1",
         )?;
-        stmt.query_map([limit], |r| {
+        stmt.query_map(params![limit, workspace], |r| {
             Ok(BoardJob { id: r.get(0)?, kind: r.get(1)?, state: r.get(2)?, error: r.get(3)?, role: r.get(4)?, provider: r.get(5)?, model: r.get(6)?, label: r.get(7)?, created_at: r.get(8)?, updated_at: r.get(9)? })
         })?
         .collect()
@@ -408,6 +409,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_WORKSPACE;
     use pusher_core::models::{Assignment, Provider, Role, Usage};
     use serde_json::json;
 
@@ -452,7 +454,7 @@ mod tests {
     #[test]
     fn templates_keep_their_last_analysis_when_a_later_attempt_fails() {
         let s = Store::open_in_memory().unwrap();
-        let id = s.create_template("Night montage", "fast cuts", &["/m/a.mp4".into(), "/m/b b.png".into()], 10).unwrap();
+        let id = s.create_template(DEFAULT_WORKSPACE, "Night montage", "fast cuts", &["/m/a.mp4".into(), "/m/b b.png".into()], 10).unwrap();
         let t = s.get_template(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.media.len(), t.analysis.is_none()), ("draft", 2, true));
         assert_eq!(t.media[1], "/m/b b.png");
@@ -463,24 +465,24 @@ mod tests {
         assert_eq!((t.status.as_str(), t.error.as_deref(), t.analysis), ("failed", Some("timeout"), Some(analysis)));
         assert!(s.set_template_state(id, "bogus", None, None, 1).is_err());
         assert!(s.set_template_state(99, "draft", None, None, 1).is_err());
-        assert_eq!(s.list_templates().unwrap().len(), 1);
+        assert_eq!(s.list_templates(DEFAULT_WORKSPACE).unwrap().len(), 1);
     }
 
     #[test]
     fn a_batch_of_variants_is_all_or_nothing_and_listed_per_template() {
         let mut s = Store::open_in_memory().unwrap();
-        let a = s.create_template("A", "", &[], 1).unwrap();
-        let b = s.create_template("B", "", &[], 1).unwrap();
+        let a = s.create_template(DEFAULT_WORKSPACE, "A", "", &[], 1).unwrap();
+        let b = s.create_template(DEFAULT_WORKSPACE, "B", "", &[], 1).unwrap();
         let ids = s.add_variants(a, &[("v1".into(), json!({"hook": "x"})), ("v2".into(), json!({}))], 5).unwrap();
         s.add_variants(b, &[("w1".into(), json!({}))], 5).unwrap();
         assert_eq!(ids.len(), 2);
-        assert_eq!(s.list_variants(Some(a)).unwrap().len(), 2);
-        assert_eq!(s.list_variants(None).unwrap().len(), 3);
-        assert_eq!(s.list_variants(Some(a)).unwrap()[0].brief, json!({"hook": "x"}));
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, Some(a)).unwrap().len(), 2);
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, None).unwrap().len(), 3);
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, Some(a)).unwrap()[0].brief, json!({"hook": "x"}));
         // A batch that cannot be stored leaves nothing behind (unknown template).
-        let before = s.list_variants(None).unwrap().len();
+        let before = s.list_variants(DEFAULT_WORKSPACE, None).unwrap().len();
         assert!(s.add_variants(999, &[("ok".into(), json!({}))], 5).is_err());
-        assert_eq!(s.list_variants(None).unwrap().len(), before);
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, None).unwrap().len(), before);
         s.set_variant_status(ids[0], "approved").unwrap();
         assert!(s.set_variant_status(ids[0], "weird").is_err());
         assert!(s.set_variant_status(12345, "approved").is_err());
@@ -489,11 +491,11 @@ mod tests {
     #[test]
     fn interrupted_ai_work_fails_loudly_on_restart_and_can_be_retried() {
         let s = Store::open_in_memory().unwrap();
-        let t = s.create_template("T", "", &[], 1).unwrap();
+        let t = s.create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
         s.set_template_state(t, "analyzing", None, None, 2).unwrap();
-        let job = s.create_ai_job("analyze_template", Some(t), 2).unwrap();
+        let job = s.create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(t), 2).unwrap();
         s.set_ai_job(job, "running", None, 3).unwrap();
-        let done = s.create_ai_job("generate_variants", Some(t), 2).unwrap();
+        let done = s.create_ai_job(DEFAULT_WORKSPACE, "generate_variants", Some(t), 2).unwrap();
         s.set_ai_job(done, "done", None, 3).unwrap();
         assert_eq!(s.recover_ai(10).unwrap(), 1);
         assert_eq!(s.get_ai_job(job).unwrap().unwrap().state, "failed");
@@ -520,7 +522,7 @@ mod tests {
     #[test]
     fn a_variant_follows_its_slot_and_is_freed_when_the_slot_will_not_happen() {
         let mut s = Store::open_in_memory().unwrap();
-        let t = s.create_template("T", "", &[], 1).unwrap();
+        let t = s.create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
         let ids = s.add_variants(t, &[("v".into(), json!({"hook": "h"})), ("w".into(), json!({}))], 1).unwrap();
         s.conn.execute("INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@a', 1, 1, 't', '/p', '/o', 'planned')", []).unwrap();
         let slot = s.conn.last_insert_rowid();

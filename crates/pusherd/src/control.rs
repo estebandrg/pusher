@@ -7,7 +7,7 @@
 //! `slot.run_now`, `slot.mark_published`, `rules.check`. Replies are
 //! `ok <json>` or `error: <reason>`. See docs/daemon-protocol.md.
 
-use crate::store::Store;
+use crate::store::{DEFAULT_WORKSPACE, Owned, Store};
 use pusher_core::render::{Quality, RenderJob};
 use pusher_core::slots::{self, NewSlot, Rule, Slot, SlotState};
 use serde_json::{Value, json};
@@ -67,24 +67,35 @@ fn new_slot(obj: &serde_json::Map<String, Value>) -> Result<NewSlot, String> {
 
 fn slot_command(store: &Mutex<Store>, name: &str, body: &str) -> Result<Value, String> {
     let value: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(body).map_err(|e| format!("invalid JSON: {e}"))? };
-    let obj = value.as_object().ok_or("expected a JSON object")?;
+    let mut map = value.as_object().ok_or("expected a JSON object")?.clone();
+    // The workspace is read (and checked) before the store is held.
+    let ws = crate::flow::take_workspace(store, &mut map)?.unwrap_or(DEFAULT_WORKSPACE);
+    let obj = &map;
+    if matches!(name, "slot.get" | "slot.cancel" | "slot.discard" | "slot.mark_published" | "slot.reschedule" | "slot.run_now") {
+        // Another workspace's slot answers like a missing one. Unknown fields and a
+        // bad id keep their own errors below.
+        if let Some(id) = obj.get("id").and_then(Value::as_i64) {
+            crate::flow::mine(store, ws, Owned::Slot, id, "There is no such slot.")?;
+        }
+    }
     let store = lock(store);
     let id_of = |obj: &serde_json::Map<String, Value>| int(obj, "id");
     match name {
         "slot.add" | "rules.check" => {
             let candidate = new_slot(obj)?;
+            store.linked_account_by_handle(ws, &candidate.account)?;
             let existing = store.list_slots().map_err(|e| e.to_string())?;
             slots::check_rules(&RULES, &existing, &candidate).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
             if name == "rules.check" {
                 return Ok(json!({"accepted": true}));
             }
-            let id = store.add_slot(&candidate).map_err(|e| e.to_string())?;
+            let id = store.add_slot(ws, &candidate).map_err(|e| e.to_string())?;
             Ok(json!({"id": id}))
         }
         "slot.list" => {
             fields(obj, &["from", "to"])?;
             let (from, to) = (obj.get("from").and_then(Value::as_i64), obj.get("to").and_then(Value::as_i64));
-            let list = store.list_slots().map_err(|e| e.to_string())?;
+            let list = store.list_slots_in(ws).map_err(|e| e.to_string())?;
             let shown: Vec<Value> = list.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(slot_json).collect();
             Ok(json!({"slots": shown}))
         }
@@ -231,8 +242,12 @@ pub fn serve_with(listener: UnixListener, store: Arc<Mutex<Store>>, runner: Arc<
 mod tests {
     use super::*;
 
+    /// A store with the account "@a" registered and linked to the default workspace.
     fn store() -> Mutex<Store> {
-        Mutex::new(Store::open_in_memory().unwrap())
+        let st = Store::open_in_memory().unwrap();
+        let a = st.add_account("@a", "", 0, 1).unwrap();
+        st.link_account(DEFAULT_WORKSPACE, a).unwrap();
+        Mutex::new(st)
     }
 
     fn sock(name: &str) -> std::path::PathBuf {

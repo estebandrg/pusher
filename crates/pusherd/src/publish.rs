@@ -239,6 +239,7 @@ pub fn resume_processing(store: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_WORKSPACE;
     use crate::tiktok::{Endpoints, SERIAL, set_endpoints};
     use pusher_core::slots::NewSlot;
     use serde_json::{Value, json};
@@ -407,7 +408,7 @@ mod tests {
             std::fs::File::create(&file).unwrap().set_len(size).unwrap();
         }
         let s = lock(&e.store);
-        let slot = s.add_slot(&NewSlot { account: "@cuenta".into(), at: crate::scheduler::unix_now() + 600, local_hour: 12, title: "Night cut".into(), project_dir: e.dir.clone(), output: file.clone() }).unwrap();
+        let slot = s.add_slot(DEFAULT_WORKSPACE, &NewSlot { account: "@cuenta".into(), at: crate::scheduler::unix_now() + 600, local_hour: 12, title: "Night cut".into(), project_dir: e.dir.clone(), output: file.clone() }).unwrap();
         s.transition_slot(slot, SlotState::Creating, None).unwrap();
         s.transition_slot(slot, SlotState::Ready, None).unwrap();
         (slot, file)
@@ -559,7 +560,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(start(&e.store, slot, opts("SELF_ONLY"), now).unwrap_err().contains("not linked"));
         // A slot that is only planned has no video to post.
-        let planned = lock(&e.store).add_slot(&NewSlot { account: "@cuenta".into(), at: now + 9000, local_hour: 3, title: "later".into(), project_dir: e.dir.clone(), output: file.clone() }).unwrap();
+        let planned = lock(&e.store).add_slot(DEFAULT_WORKSPACE, &NewSlot { account: "@cuenta".into(), at: now + 9000, local_hour: 3, title: "later".into(), project_dir: e.dir.clone(), output: file.clone() }).unwrap();
         assert!(start(&e.store, planned, opts("SELF_ONLY"), now).unwrap_err().contains("rendered video"));
     }
 

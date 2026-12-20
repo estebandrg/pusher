@@ -89,6 +89,8 @@ esac
 
     daemon = start()
     try:
+        # Slots need a registered account linked to the workspace (the default one here).
+        ok(cmd('account.add', {'handle': '@a'}))
         # 1. A slot inside its lead time is accepted, rendered by the real worker, and becomes ready.
         first = ok(cmd('slot.add', slot(now + 600, 18, name='first')))['id']
         got = wait_state(first, 'ready')

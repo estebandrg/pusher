@@ -12,6 +12,8 @@ mod accounts;
 mod ai;
 mod plans;
 mod publish;
+mod workspaces;
+pub use workspaces::{DEFAULT as DEFAULT_WORKSPACE, Owned, Workspace};
 pub use accounts::Account;
 pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, UsageRow, Variant};
@@ -87,6 +89,7 @@ impl Store {
         accounts::migrate(&conn)?;
         conn.execute_batch(publish::SCHEMA)?;
         ai::migrate(&conn)?;
+        workspaces::migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -173,17 +176,18 @@ impl Store {
 
     // ---------------------------------------------------------------- slots --
 
-    pub fn add_slot(&self, slot: &NewSlot) -> rusqlite::Result<i64> {
+    pub fn add_slot(&self, workspace: i64, slot: &NewSlot) -> rusqlite::Result<i64> {
         self.conn.execute(
-            "INSERT INTO slots (account, at, local_hour, title, project_dir, output, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned')",
+            "INSERT INTO slots (account, at, local_hour, title, project_dir, output, state, workspace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'planned', ?7)",
             params![
                 slot.account.trim(),
                 slot.at,
                 slot.local_hour,
                 slot.title.trim(),
                 slot.project_dir.to_string_lossy(),
-                slot.output.to_string_lossy()
+                slot.output.to_string_lossy(),
+                workspace
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -212,6 +216,13 @@ impl Store {
         let sql = format!("SELECT {} FROM slots ORDER BY at, id", Self::SLOT_COLUMNS);
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_map([], Self::slot_from)?.collect()
+    }
+
+    /// The slots of one workspace. Rules and the scheduler use `list_slots`.
+    pub fn list_slots_in(&self, workspace: i64) -> rusqlite::Result<Vec<Slot>> {
+        let sql = format!("SELECT {} FROM slots WHERE workspace_id = ?1 ORDER BY at, id", Self::SLOT_COLUMNS);
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_map([workspace], Self::slot_from)?.collect()
     }
 
     pub fn get_slot(&self, id: i64) -> rusqlite::Result<Option<Slot>> {

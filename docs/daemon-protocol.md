@@ -13,9 +13,40 @@ A Unix socket (`$PUSHER_DATA_DIR/pusherd.sock`, mode 600). One request per line,
 
 `ping`, `enqueue <project_dir> <output>`, `status <id>`. Paths cannot contain spaces here.
 
+## Workspaces
+
+A workspace is one project: its own media, templates, variants, plans and calendar. Accounts are global (one row, one OAuth token) and are linked to the workspaces that use them. Models and usage stay global.
+
+| Command | Fields | Reply |
+|---------|--------|-------|
+| `workspace.list` | none | `{"workspaces":[...]}` |
+| `workspace.get` | `id` | the workspace |
+| `workspace.create` | `name`, optional `root` (absolute) | the workspace; makes `media/`, `projects/` and `renders/` under its root |
+| `workspace.rename` | `id`, `name` | `{}` |
+| `workspace.remove` | `id` | `{}`; refused while it has templates, variants, slots or plans, and for the default workspace. Files on disk are never deleted |
+| `workspace.link_account` | `workspace`, `account` (id) | `{}`; linking twice is a no-op |
+| `workspace.unlink_account` | `workspace`, `account` (id) | `{}`; refused while the workspace has planned, creating or ready slots for that account |
+
+A workspace: `id, name, root, media_dir, default, accounts (ids linked to it), created_at`. Without `root`, a new workspace lives in `<data_dir>/workspaces/<id>`; a relative `root` is refused with `root must be an absolute path.`. An unknown workspace answers `There is no such workspace.`.
+
+**The `workspace` field.** Every command that works on workspace-owned rows takes an optional integer `workspace`; when omitted it means the default workspace (id 1), so clients that know nothing about workspaces keep working. These are: `template.*`, `variants.*`, `variant.*`, `ai.job`, `board.get`, `chat.plan`, `plan.get`, `plan.accept`, `slots.overview`, `slot.*` (including `slot.add`, `slot.list` and `slot.publish`), `rules.check`, `publish.status`, `models.test`, `account.add` and `account.list`. Every other command (`models.get`, `models.set`, `usage.*`, `account.update`, `account.remove`, `account.link_*`, ...) is global and refuses `workspace` as an unknown field.
+
+**Isolation.** A command never reads or changes a row of another workspace. A template, variant, AI job, plan or slot id from another workspace answers exactly like one that does not exist (`There is no such template.`, `...variant.`, `...job.`, `...plan.`, `...slot.`), and lists only show the workspace's own rows. A refused request changes nothing. Variants follow their template, plans their AI job and publishes their slot.
+
+**Accounts.**
+- `account.add` links the new account to `workspace` (the default one when omitted).
+- `account.list {"workspace"}` lists the accounts linked to that workspace; `account.list {}` lists every account. Each row carries `workspaces`, the ids it is linked to.
+- Slots, scheduling (`variant.schedule`, `slot.add`, `rules.check`) and planning only accept accounts linked to the workspace; otherwise `<handle> is not linked to this workspace.` and nothing is created. `slot.add` and `rules.check` identify the account by `account` (its handle), which must be registered.
+- The posting rule is per account, not per workspace: it checks the account's slots in every workspace.
+- `account.remove` also removes the account's links.
+
+**Folders.** A workspace keeps `media/`, `projects/` and `renders/` under its `root`. `variant.schedule` builds the variant's project and render in the workspace's own `projects/` and `renders/`.
+
+**Migration.** A `pusher.db` from before workspaces opens with all templates, AI jobs and slots in a default workspace named `Default` whose root is the data directory (so `media/`, `projects/` and `renders/` keep their paths), and every existing account linked to it. Opening it again changes nothing.
+
 ## Slot commands
 
-The argument is one JSON object on the same line, so paths may contain spaces. Unknown fields are errors. Replies are `ok <json>` or `error: <reason>`.
+The argument is one JSON object on the same line, so paths may contain spaces. Unknown fields are errors. Each command also takes an optional `workspace` (default workspace when omitted); a slot of another workspace answers `There is no such slot.`. `slot.add` and `rules.check` need `account` to be a registered account linked to the workspace; the rules still look at the account's slots in every workspace. `slot.list` lists the workspace's slots. Replies are `ok <json>` or `error: <reason>`.
 
 | Command | Fields | Reply |
 |---------|--------|-------|

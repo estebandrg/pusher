@@ -2,7 +2,7 @@
 //! one model request. Commands return a job id at once; the work runs on a
 //! thread and the GUI polls `ai.job`, so no request waits minutes on a socket.
 
-use crate::store::{Store, Template, UsageEntry};
+use crate::store::{DEFAULT_WORKSPACE, Owned, Store, Template, UsageEntry, Workspace};
 use pusher_core::models::{self, Assignment, ModelError, ModelRunner, Provider, Request, Role, Usage};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,57 @@ pub(crate) fn write_private(path: &std::path::Path, body: &str) -> Result<(), St
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(body.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Where a workspace keeps its files: its own root, or the data directory
+/// for the default workspace (the paths it had before workspaces).
+pub(crate) fn workspace_root(w: &Workspace) -> Result<std::path::PathBuf, String> {
+    match &w.root {
+        Some(r) => Ok(r.into()),
+        None => data_dir(),
+    }
+}
+
+fn workspace_json(st: &Store, w: &Workspace) -> Result<Value, String> {
+    let root = workspace_root(w)?;
+    let accounts: Vec<i64> = st.linked_accounts(w.id).map_err(|e| e.to_string())?.iter().map(|a| a.id).collect();
+    Ok(json!({"id": w.id, "name": w.name, "root": root, "media_dir": root.join("media"), "default": w.id == DEFAULT_WORKSPACE,
+              "accounts": accounts, "created_at": w.created_at}))
+}
+
+/// Make the folders a workspace keeps its files in.
+fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
+    for sub in ["media", "projects", "renders"] {
+        std::fs::create_dir_all(root.join(sub)).map_err(|e| format!("Could not create {}: {e}", root.join(sub).display()))?;
+    }
+    Ok(())
+}
+
+/// Commands whose rows belong to a workspace. They take an optional
+/// `workspace`; without it they mean the default workspace.
+const SCOPED: [&str; 19] = [
+    "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
+    "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
+    "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan",
+];
+const SCOPED_PLANS: [&str; 2] = ["plan.get", "plan.accept"];
+
+/// Take `workspace` out of a request, checking it exists.
+pub(crate) fn take_workspace(store: &Mutex<Store>, o: &mut serde_json::Map<String, Value>) -> Result<Option<i64>, String> {
+    match o.remove("workspace") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let id = v.as_i64().ok_or("workspace must be an integer")?;
+            lock(store).get_workspace(id).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
+            Ok(Some(id))
+        }
+    }
+}
+
+/// `missing` unless `id` is a row of this workspace: another workspace's row
+/// answers exactly like one that does not exist.
+pub(crate) fn mine(store: &Mutex<Store>, ws: i64, kind: Owned, id: i64, missing: &str) -> Result<(), String> {
+    if lock(store).owns(ws, kind, id).map_err(|e| e.to_string())? { Ok(()) } else { Err(missing.to_owned()) }
 }
 
 fn account_json(a: &crate::store::Account) -> Value {
@@ -327,13 +378,13 @@ pub(crate) fn post_options(auto: &Value) -> pusher_core::tiktok::PostOptions {
 
 /// Compose a variant's video project and take a slot for it, under the owner's
 /// rules. The one path for `variant.schedule` and for accepting a plan.
-pub(crate) fn schedule_variant(store: &Shared, id: i64, account_id: i64, at: i64, local_hour: u8, auto: Option<Value>, now: i64) -> Result<Value, String> {
+pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64, at: i64, local_hour: u8, auto: Option<Value>, now: i64) -> Result<Value, String> {
     if at < now - 60 {
         return Err("Pick a time in the future.".into());
     }
-    let (variant, template, account) = {
+    let (variant, template, account, root) = {
         let st = lock(store);
-        let v = st.get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
+        let v = st.get_variant(id).map_err(|e| e.to_string())?.filter(|_| st.owns(ws, Owned::Variant, id).unwrap_or(false)).ok_or("There is no such variant.")?;
         if v.status != "approved" {
             return Err(match v.status.as_str() {
                 "draft" => "Approve the variant first.".to_owned(),
@@ -342,14 +393,18 @@ pub(crate) fn schedule_variant(store: &Shared, id: i64, account_id: i64, at: i64
         }
         let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
         let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
-        (v, t, a)
+        if !st.is_linked(ws, a.id).map_err(|e| e.to_string())? {
+            return Err(format!("{} is not linked to this workspace.", a.handle));
+        }
+        let w = st.get_workspace(ws).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
+        (v, t, a, workspace_root(&w)?)
     };
     let pick = |key: &str| variant.brief[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut media: Vec<std::path::PathBuf> = pick("media").into_iter().map(Into::into).collect();
     if media.is_empty() {
         media = template.media.iter().map(std::path::PathBuf::from).collect(); // the model picked none: use the template's own
     }
-    let dir = data_dir()?;
+    let dir = root;
     let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
     std::fs::create_dir_all(dir.join("renders")).map_err(|e| e.to_string())?;
     let new = pusher_core::slots::NewSlot { account: account.handle.clone(), at, local_hour, title: variant.title.clone(), project_dir: project.clone(), output: dir.join("renders").join(format!("variant-{id}-{at}.mp4")) };
@@ -358,7 +413,7 @@ pub(crate) fn schedule_variant(store: &Shared, id: i64, account_id: i64, at: i64
         let st = lock(store);
         let existing = st.list_slots().map_err(|e| e.to_string())?;
         pusher_core::slots::check_rules(&RULES, &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
-        let slot = st.add_slot(&new).map_err(|e| e.to_string())?;
+        let slot = st.add_slot(ws, &new).map_err(|e| e.to_string())?;
         if let Some(a) = &auto {
             st.set_slot_auto_publish(slot, Some(a))?;
         }
@@ -389,7 +444,8 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 36] = [
+    const OURS: [&str; 43] = [
+        "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
@@ -402,9 +458,76 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
     }
     Some((|| {
         let value: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(body).map_err(|e| format!("invalid JSON: {e}"))? };
-        let o = value.as_object().ok_or("expected a JSON object")?;
+        let mut map = value.as_object().ok_or("expected a JSON object")?.clone();
+        // Scoped commands take `workspace`; the rest refuse it as an unknown field.
+        let picked = if SCOPED.contains(&name) || SCOPED_PLANS.contains(&name) { take_workspace(store, &mut map)? } else { None };
+        let ws = picked.unwrap_or(DEFAULT_WORKSPACE);
+        let o = &map;
         let clock = crate::scheduler::unix_now;
         match name {
+            "workspace.list" => {
+                only(o, &[])?;
+                let st = lock(store);
+                let all = st.list_workspaces().map_err(|e| e.to_string())?;
+                Ok(json!({"workspaces": all.iter().map(|w| workspace_json(&st, w)).collect::<Result<Vec<_>, _>>()?}))
+            }
+            "workspace.get" => {
+                only(o, &["id"])?;
+                let st = lock(store);
+                let w = st.get_workspace(int(o, "id")?).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
+                workspace_json(&st, &w)
+            }
+            "workspace.create" => {
+                only(o, &["name", "root"])?;
+                let root = match o.get("root") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let r = v.as_str().ok_or("root must be a string")?.trim();
+                        if !r.starts_with('/') || r.len() > 1024 || r.chars().any(char::is_control) {
+                            return Err("root must be an absolute path.".into());
+                        }
+                        Some(r.to_owned())
+                    }
+                };
+                let st = lock(store);
+                let id = st.create_workspace(text(o, "name")?, root.as_deref(), clock())?;
+                let made = (|| -> Result<(), String> {
+                    let path = match &root {
+                        Some(r) => std::path::PathBuf::from(r),
+                        None => {
+                            let p = data_dir()?.join("workspaces").join(id.to_string());
+                            st.set_workspace_root(id, &p.to_string_lossy())?;
+                            p
+                        }
+                    };
+                    make_workspace_dirs(&path)
+                })();
+                if let Err(e) = made {
+                    // Nothing half-made: the new, empty workspace goes again.
+                    let _ = st.remove_workspace(id);
+                    return Err(e);
+                }
+                let w = st.get_workspace(id).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
+                workspace_json(&st, &w)
+            }
+            "workspace.rename" => {
+                only(o, &["id", "name"])?;
+                lock(store).rename_workspace(int(o, "id")?, text(o, "name")?).map(|()| json!({}))
+            }
+            "workspace.remove" => {
+                only(o, &["id"])?;
+                lock(store).remove_workspace(int(o, "id")?).map(|()| json!({}))
+            }
+            "workspace.link_account" => {
+                only(o, &["workspace", "account"])?;
+                lock(store).link_account(int(o, "workspace")?, int(o, "account")?).map(|()| json!({}))
+            }
+            "workspace.unlink_account" => {
+                only(o, &["workspace", "account"])?;
+                let st = lock(store);
+                st.get_workspace(int(o, "workspace")?).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
+                st.unlink_account(int(o, "workspace")?, int(o, "account")?).map(|()| json!({}))
+            }
             "models.get" => {
                 only(o, &[])?;
                 let assigned = lock(store).assignments().map_err(|e| e.to_string())?;
@@ -440,7 +563,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let model = text(o, "model")?.trim().to_owned();
                 models::valid_model(&model)?;
                 let a = Assignment { role: Role::Planner, provider, model };
-                let job = lock(store).create_ai_job("test_model", None, clock()).map_err(|e| e.to_string())?;
+                let job = lock(store).create_ai_job(ws, "test_model", None, clock()).map_err(|e| e.to_string())?;
                 let _ = lock(store).describe_ai_job(job, "connection_test", a.provider.as_str(), &a.model, "Connection test");
                 let (store, runner) = (store.clone(), runner.clone());
                 let _ = lock(&store).set_ai_job(job, "running", None, clock());
@@ -461,20 +584,22 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if media.len() > MAX_MEDIA || media.iter().any(|m| !m.starts_with('/') || m.len() > 1024 || m.chars().any(char::is_control)) {
                     return Err(format!("Media must be at most {MAX_MEDIA} absolute paths."));
                 }
-                let id = lock(store).create_template(name, notes, &media, clock()).map_err(|e| e.to_string())?;
+                let id = lock(store).create_template(ws, name, notes, &media, clock()).map_err(|e| e.to_string())?;
                 Ok(json!({"id": id}))
             }
             "template.list" => {
                 only(o, &[])?;
-                Ok(json!({"templates": lock(store).list_templates().map_err(|e| e.to_string())?.iter().map(template_json).collect::<Vec<_>>()}))
+                Ok(json!({"templates": lock(store).list_templates(ws).map_err(|e| e.to_string())?.iter().map(template_json).collect::<Vec<_>>()}))
             }
             "template.get" => {
                 only(o, &["id"])?;
+                mine(store, ws, Owned::Template, int(o, "id")?, "There is no such template.")?;
                 lock(store).get_template(int(o, "id")?).map_err(|e| e.to_string())?.map(|t| template_json(&t)).ok_or_else(|| "There is no such template.".into())
             }
             "template.analyze" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
+                mine(store, ws, Owned::Template, id, "There is no such template.")?;
                 let a = assignment_for(store, Role::TemplateAnalyst)?;
                 let job = {
                     let s = lock(store);
@@ -483,7 +608,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                         return Err("This template is already being analysed.".into());
                     }
                     s.set_template_state(id, "analyzing", None, None, clock())?;
-                    let job = s.create_ai_job("analyze_template", Some(id), clock()).map_err(|e| e.to_string())?;
+                    let job = s.create_ai_job(ws, "analyze_template", Some(id), clock()).map_err(|e| e.to_string())?;
                     let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Analysing “{}”", t.name));
                     s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
                     job
@@ -499,6 +624,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if !(1..=MAX_VARIANTS).contains(&count) {
                     return Err(format!("count must be 1-{MAX_VARIANTS}."));
                 }
+                mine(store, ws, Owned::Template, id, "There is no such template.")?;
                 let a = assignment_for(store, Role::VariantWriter)?;
                 let job = {
                     let s = lock(store);
@@ -506,7 +632,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     if t.analysis.is_none() {
                         return Err("Analyse the template first.".into());
                     }
-                    let job = s.create_ai_job("generate_variants", Some(id), clock()).map_err(|e| e.to_string())?;
+                    let job = s.create_ai_job(ws, "generate_variants", Some(id), clock()).map_err(|e| e.to_string())?;
                     let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Writing {count} variant(s) of “{}”", t.name));
                     s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
                     job
@@ -518,7 +644,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "variants.list" => {
                 only(o, &["template_id"])?;
                 let st = lock(store);
-                let list = st.list_variants(o.get("template_id").and_then(Value::as_i64)).map_err(|e| e.to_string())?;
+                let list = st.list_variants(ws, o.get("template_id").and_then(Value::as_i64)).map_err(|e| e.to_string())?;
                 let rows = list.iter().map(|v| {
                     // Where the variant is in its slot and in TikTok, so a card can show it.
                     let slot = v.slot_id.and_then(|id| st.get_slot(id).ok().flatten());
@@ -536,6 +662,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if !["draft", "approved", "discarded"].contains(&status) {
                     return Err("The owner can set draft, approved or discarded.".into());
                 }
+                mine(store, ws, Owned::Variant, int(o, "id")?, "There is no such variant.")?;
                 lock(store).set_variant_status(int(o, "id")?, status).map(|()| json!({}))
             }
             "usage.summary" => {
@@ -556,19 +683,34 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "ai.job" => {
                 only(o, &["id"])?;
+                mine(store, ws, Owned::AiJob, int(o, "id")?, "There is no such job.")?;
                 lock(store).get_ai_job(int(o, "id")?).map_err(|e| e.to_string())?
                     .map(|j| json!({"id": j.id, "kind": j.kind, "ref_id": j.ref_id, "state": j.state, "error": j.error}))
                     .ok_or_else(|| "There is no such job.".into())
             }
             "account.add" => {
                 only(o, &["handle", "note", "hue"])?;
-                let id = lock(store).add_account(text(o, "handle")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0), clock())?;
+                let st = lock(store);
+                let id = st.add_account(text(o, "handle")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0), clock())?;
+                // A new account is linked where it was added (the default workspace without `workspace`).
+                st.link_account(ws, id)?;
                 Ok(json!({"id": id}))
             }
             "account.list" => {
                 only(o, &[])?;
-                let list = lock(store).list_accounts().map_err(|e| e.to_string())?;
-                Ok(json!({"accounts": list.iter().map(account_json).collect::<Vec<_>>()}))
+                // With `workspace`: the accounts linked to it. Without: every account.
+                let st = lock(store);
+                let list = match picked {
+                    Some(w) => st.linked_accounts(w),
+                    None => st.list_accounts(),
+                }
+                .map_err(|e| e.to_string())?;
+                let rows = list.iter().map(|a| {
+                    let mut row = account_json(a);
+                    row["workspaces"] = json!(st.account_workspaces(a.id).unwrap_or_default());
+                    row
+                }).collect::<Vec<_>>();
+                Ok(json!({"accounts": rows}))
             }
             "account.update" => {
                 only(o, &["id", "note", "hue"])?;
@@ -660,7 +802,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     None | Some(Value::Null) => None,
                     Some(v) => Some(parse_auto_publish(v)?),
                 };
-                schedule_variant(store, int(o, "id")?, int(o, "account_id")?, int(o, "at")?, local_hour, auto, clock())
+                schedule_variant(store, ws, int(o, "id")?, int(o, "account_id")?, int(o, "at")?, local_hour, auto, clock())
             }
             "slot.set_auto_publish" => {
                 only(o, &["id", "auto_publish"])?;
@@ -668,13 +810,14 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     Value::Null => None,
                     v => Some(parse_auto_publish(v)?),
                 };
+                mine(store, ws, Owned::Slot, int(o, "id")?, "There is no such slot.")?;
                 lock(store).set_slot_auto_publish(int(o, "id")?, auto.as_ref()).map(|()| json!({}))
             }
             "slots.overview" => {
                 only(o, &["from", "to"])?;
                 let (from, to) = (o.get("from").and_then(Value::as_i64), o.get("to").and_then(Value::as_i64));
                 let st = lock(store);
-                let rows = st.list_slots().map_err(|e| e.to_string())?.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(|s| {
+                let rows = st.list_slots_in(ws).map_err(|e| e.to_string())?.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(|s| {
                     let variant = st.variant_for_slot(s.id).ok().flatten();
                     let template = variant.as_ref().and_then(|v| st.get_template(v.template_id).ok().flatten());
                     let publish = st.latest_publish(s.id).ok().flatten();
@@ -697,17 +840,18 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let a = assignment_for(store, Role::Planner)?;
                 let job = {
                     let s = lock(store);
-                    let job = s.create_ai_job("chat_plan", None, clock()).map_err(|e| e.to_string())?;
+                    let job = s.create_ai_job(ws, "chat_plan", None, clock()).map_err(|e| e.to_string())?;
                     let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, "Planning the calendar");
                     s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
                     job
                 };
                 let (store, runner) = (store.clone(), runner.clone());
-                spawn(move || crate::planner::run_plan(&store, runner.as_ref(), job, &message, &zone, crate::scheduler::unix_now));
+                spawn(move || crate::planner::run_plan(&store, runner.as_ref(), ws, job, &message, &zone, crate::scheduler::unix_now));
                 Ok(json!({"job": job}))
             }
             "plan.get" => {
                 only(o, &["job"])?;
+                mine(store, ws, Owned::AiJob, int(o, "job")?, "There is no such plan.")?;
                 crate::planner::plan_json(store, int(o, "job")?)
             }
             "plan.accept" => {
@@ -717,10 +861,12 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if indexes.len() > crate::planner::MAX_PROPOSALS {
                     return Err(format!("At most {} indexes.", crate::planner::MAX_PROPOSALS));
                 }
-                crate::planner::accept(store, int(o, "job")?, &indexes, clock())
+                mine(store, ws, Owned::AiJob, int(o, "job")?, "There is no such plan.")?;
+                crate::planner::accept(store, ws, int(o, "job")?, &indexes, clock())
             }
             "variant.unschedule" => {
                 only(o, &["id"])?;
+                mine(store, ws, Owned::Variant, int(o, "id")?, "There is no such variant.")?;
                 let st = lock(store);
                 let v = st.get_variant(int(o, "id")?).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
                 let slot = v.slot_id.ok_or("This variant is not scheduled.")?;
@@ -740,10 +886,16 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     // The definition requires AI-generated content to be labelled; the owner may turn it off.
                     ai_label: flag("ai_label", true),
                 };
+                mine(store, ws, Owned::Slot, int(o, "id")?, "There is no such slot.")?;
                 Ok(json!({"publish": crate::publish::start(store, int(o, "id")?, opts, clock())?}))
             }
             "publish.status" => {
                 only(o, &["slot_id"])?;
+                // A slot that does not exist keeps answering "none" (as before workspaces);
+                // one that belongs to another workspace answers as missing.
+                if lock(store).owner(Owned::Slot, int(o, "slot_id")?).map_err(|e| e.to_string())?.is_some_and(|w| w != ws) {
+                    return Err("There is no such slot.".into());
+                }
                 match lock(store).latest_publish(int(o, "slot_id")?).map_err(|e| e.to_string())? {
                     None => Ok(json!({"status": "none"})),
                     Some(p) => Ok(json!({"id": p.id, "status": p.status, "publish_id": p.publish_id, "privacy": p.privacy, "error": p.error, "retry": p.retry, "updated_at": p.updated_at})),
@@ -751,7 +903,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "board.get" => {
                 only(o, &[])?;
-                let jobs = lock(store).board_jobs(80).map_err(|e| e.to_string())?;
+                let jobs = lock(store).board_jobs(ws, 80).map_err(|e| e.to_string())?;
                 let one = |j: &crate::store::BoardJob| json!({"id": j.id, "kind": j.kind, "state": j.state, "error": j.error, "provider": j.provider, "model": j.model, "label": j.label, "created_at": j.created_at, "updated_at": j.updated_at});
                 let mut columns: Vec<Value> = Role::ALL.iter().map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
                     let mine: Vec<&crate::store::BoardJob> = jobs.iter().filter(|j| j.role.as_deref() == Some(role)).collect();
@@ -809,7 +961,7 @@ mod tests {
     }
 
     fn template(s: &Shared) -> i64 {
-        lock(s).create_template("Night montage", "fast cuts, no voice", &["/m/clip a.mp4".into(), "/m/beat.mp3".into()], 1).unwrap()
+        lock(s).create_template(DEFAULT_WORKSPACE, "Night montage", "fast cuts, no voice", &["/m/clip a.mp4".into(), "/m/beat.mp3".into()], 1).unwrap()
     }
 
     fn call(s: &Shared, r: &Arc<Fake>, name: &str, body: Value) -> Result<Value, String> {
@@ -848,7 +1000,7 @@ mod tests {
         assign(&s, Role::TemplateAnalyst, Provider::Opencode, "opencode/deepseek-v4.1-flash-free");
         let id = template(&s);
         let fake = Fake::new(vec![Ok(analysis())]);
-        let job = lock(&s).create_ai_job("analyze_template", Some(id), 1).unwrap();
+        let job = lock(&s).create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(id), 1).unwrap();
         run_analysis(&s, fake.as_ref(), id, job, || 50);
         let t = lock(&s).get_template(id).unwrap().unwrap();
         assert_eq!((t.status.as_str(), t.analysis), ("analyzed", Some(analysis())));
@@ -866,7 +1018,7 @@ mod tests {
         let id = template(&s);
         lock(&s).set_template_state(id, "analyzed", Some(&analysis()), None, 2).unwrap();
         let fake = Fake::new(vec![Err(ModelError::Timeout)]);
-        let job = lock(&s).create_ai_job("analyze_template", Some(id), 1).unwrap();
+        let job = lock(&s).create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(id), 1).unwrap();
         run_analysis(&s, fake.as_ref(), id, job, || 60);
         let t = lock(&s).get_template(id).unwrap().unwrap();
         assert_eq!(t.status, "failed");
@@ -905,7 +1057,7 @@ mod tests {
         let fake = Fake::new(vec![Ok(reply)]);
         let job = call(&s, &fake, "variants.generate", json!({"template_id": id, "count": 2})).unwrap()["job"].as_i64().unwrap();
         assert_eq!(wait_job(&s, job).state, "done");
-        let list = lock(&s).list_variants(Some(id)).unwrap();
+        let list = lock(&s).list_variants(DEFAULT_WORKSPACE, Some(id)).unwrap();
         assert_eq!(list.len(), 2, "asked for 2, the extra one is not stored");
         assert_eq!(list[0].brief["media"], json!(["/m/clip a.mp4", "/m/beat.mp3"]), "only the template's own media, as full paths");
         assert_eq!(list[1].brief["media"], json!([]));
@@ -1029,13 +1181,13 @@ mod tests {
         // A job in flight appears under its role with its target and model.
         {
             let st = lock(&s);
-            let job = st.create_ai_job("analyze_template", Some(id), 100).unwrap();
+            let job = st.create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(id), 100).unwrap();
             st.describe_ai_job(job, "template_analyst", "claude", "haiku", "Analysing “Night montage”").unwrap();
             st.set_ai_job(job, "running", None, 101).unwrap();
-            let old = st.create_ai_job("generate_variants", Some(id), 50).unwrap();
+            let old = st.create_ai_job(DEFAULT_WORKSPACE, "generate_variants", Some(id), 50).unwrap();
             st.describe_ai_job(old, "variant_writer", "opencode", "x", "Writing 2 variant(s)").unwrap();
             st.set_ai_job(old, "failed", Some("timeout"), 60).unwrap();
-            st.create_ai_job("analyze_template", Some(id), 10).unwrap(); // from before roles were recorded
+            st.create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(id), 10).unwrap(); // from before roles were recorded
         }
         let board = call(&s, &fake, "board.get", json!({})).unwrap();
         let analyst = &board["columns"][0];
@@ -1053,8 +1205,9 @@ mod tests {
         let img = dir.join("media").join("neon street.png");
         std::fs::write(&img, b"png").unwrap();
         let s = store();
-        let t = lock(&s).create_template("Night montage", "", &[img.to_string_lossy().into_owned()], 1).unwrap();
+        let t = lock(&s).create_template(DEFAULT_WORKSPACE, "Night montage", "", &[img.to_string_lossy().into_owned()], 1).unwrap();
         let account = lock(&s).add_account("@cuenta", "", 0, 1).unwrap();
+        lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
         (s, t, account, dir)
     }
 
@@ -1176,7 +1329,7 @@ mod tests {
         let v = approved_variant(&s, t, "Neon", "hook", json!([]));
         let slot = call(&s, &fake, "variant.schedule", json!({"id": v, "account_id": account, "at": at + 3600, "local_hour": 18, "auto_publish": AUTO()})).unwrap()["slot_id"].as_i64().unwrap();
         // A slot made by hand has no variant, and sorts before the other by time.
-        lock(&s).add_slot(&pusher_core::slots::NewSlot { account: "@cuenta".into(), at, local_hour: 9, title: "By hand".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        lock(&s).add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at, local_hour: 9, title: "By hand".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
         let all = call(&s, &fake, "slots.overview", json!({})).unwrap();
         let rows = all["slots"].as_array().unwrap();
         assert_eq!(rows.iter().map(|r| r["title"].as_str().unwrap()).collect::<Vec<_>>(), ["By hand", "Neon"]);
@@ -1367,7 +1520,7 @@ mod tests {
             assert!(lock(&s).get_plan(job).unwrap().is_none());
         }
         assert!(call(&s, &Fake::new(vec![]), "plan.get", json!({"job": 999})).unwrap_err().contains("no such plan"));
-        let other = lock(&s).create_ai_job("analyze_template", Some(1), 1).unwrap();
+        let other = lock(&s).create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(1), 1).unwrap();
         assert!(call(&s, &Fake::new(vec![]), "plan.get", json!({"job": other})).unwrap_err().contains("no such plan"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1404,7 +1557,7 @@ mod tests {
         assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
 
         // Between the plan and the accept the owner scheduled the same hour next to proposal 2: the rule is checked again.
-        lock(&s).add_slot(&pusher_core::slots::NewSlot { account: "@cuenta".into(), at: at + 86_400 + 3600, local_hour: 20, title: "Manual".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        lock(&s).add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: at + 86_400 + 3600, local_hour: 20, title: "Manual".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
         let late = call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [2]})).unwrap();
         assert_eq!(late["results"][0]["ok"], json!(false));
         assert!(late["results"][0]["reason"].as_str().unwrap().starts_with("rule never_same_hour_twice_in_row"), "{late}");
@@ -1412,6 +1565,269 @@ mod tests {
         assert!(call(&s, &fake, "plan.accept", json!({"job": 999, "indexes": [0]})).unwrap_err().contains("no such plan"));
         assert!(call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [-1]})).is_err());
         assert!(call(&s, &fake, "plan.accept", json!({"job": job})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ workspaces --
+
+    fn ctl(s: &Shared, name: &str, body: Value) -> String {
+        crate::control::handle(s, &format!("{name} {body}"))
+    }
+
+    fn new_ws(s: &Shared, f: &Arc<Fake>, name: &str) -> i64 {
+        call(s, f, "workspace.create", json!({"name": name})).unwrap()["id"].as_i64().unwrap()
+    }
+
+    fn slot_body(account: &str, at: i64, hour: u8, ws: Option<i64>) -> Value {
+        let mut b = json!({"account": account, "at": at, "local_hour": hour, "title": "Night cut", "project_dir": "/p", "output": "/o.mp4"});
+        if let Some(w) = ws {
+            b["workspace"] = json!(w);
+        }
+        b
+    }
+
+    // S1
+    #[test]
+    fn a_workspace_gets_its_folders_a_root_must_be_absolute_and_the_default_lives_in_the_data_dir() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, _account, dir) = variant_env("ws-create");
+        let f = Fake::new(vec![]);
+        let made = call(&s, &f, "workspace.create", json!({"name": "  Cocina  "})).unwrap();
+        let id = made["id"].as_i64().unwrap();
+        let root = dir.join("workspaces").join(id.to_string());
+        assert_eq!((made["name"].as_str(), made["root"].as_str(), made["media_dir"].as_str(), made["default"].as_bool()),
+                   (Some("Cocina"), root.to_str(), root.join("media").to_str(), Some(false)));
+        for sub in ["media", "projects", "renders"] {
+            assert!(root.join(sub).is_dir(), "{sub}");
+        }
+        assert_eq!(call(&s, &f, "workspace.get", json!({"id": id})).unwrap(), made);
+        // A chosen root is used as given and gets the same folders.
+        let chosen = dir.join("elsewhere");
+        let other = call(&s, &f, "workspace.create", json!({"name": "Otro", "root": chosen.to_str()})).unwrap();
+        assert_eq!((other["root"].as_str(), other["media_dir"].as_str()), (chosen.to_str(), chosen.join("media").to_str()));
+        assert!(chosen.join("projects").is_dir() && chosen.join("renders").is_dir());
+        // A relative root is refused and nothing is created.
+        let before = call(&s, &f, "workspace.list", json!({})).unwrap();
+        assert_eq!(call(&s, &f, "workspace.create", json!({"name": "Mal", "root": "relative/dir"})).unwrap_err(), "root must be an absolute path.");
+        assert_eq!(call(&s, &f, "workspace.list", json!({})).unwrap(), before);
+        // The default workspace keeps the data dir as its root.
+        let def = call(&s, &f, "workspace.get", json!({"id": 1})).unwrap();
+        assert_eq!((def["name"].as_str(), def["root"].as_str(), def["media_dir"].as_str(), def["default"].as_bool()), (Some("Default"), dir.to_str(), dir.join("media").to_str(), Some(true)));
+        assert_eq!(call(&s, &f, "workspace.get", json!({"id": 99})).unwrap_err(), "There is no such workspace.");
+        call(&s, &f, "workspace.rename", json!({"id": id, "name": "Cocina 2"})).unwrap();
+        assert_eq!(call(&s, &f, "workspace.get", json!({"id": id})).unwrap()["name"], "Cocina 2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S1, S4
+    #[test]
+    fn removing_never_touches_a_default_or_a_workspace_with_work_and_global_commands_refuse_workspace() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, _account, dir) = variant_env("ws-remove");
+        let f = Fake::new(vec![]);
+        assert!(call(&s, &f, "workspace.remove", json!({"id": 1})).unwrap_err().contains("default"));
+        assert!(call(&s, &f, "workspace.get", json!({"id": 1})).is_ok());
+        let b = new_ws(&s, &f, "B");
+        call(&s, &f, "template.create", json!({"name": "T", "workspace": b})).unwrap();
+        let err = call(&s, &f, "workspace.remove", json!({"id": b})).unwrap_err();
+        assert!(err.contains("1 template(s)") && err.contains("only be removed when empty"), "{err}");
+        assert!(call(&s, &f, "workspace.get", json!({"id": b})).is_ok(), "a refused removal leaves it");
+        // Folders stay on disk after a removal, which is only for an empty workspace.
+        let empty = new_ws(&s, &f, "Vacío");
+        let root = dir.join("workspaces").join(empty.to_string());
+        call(&s, &f, "workspace.remove", json!({"id": empty})).unwrap();
+        assert_eq!(call(&s, &f, "workspace.get", json!({"id": empty})).unwrap_err(), "There is no such workspace.");
+        assert!(root.join("media").is_dir(), "files on disk are never deleted");
+        assert_eq!(call(&s, &f, "workspace.remove", json!({"id": 99})).unwrap_err(), "There is no such workspace.");
+        // Models and usage are global: `workspace` is an unknown field there.
+        for (name, body) in [("models.get", json!({"workspace": 1})), ("models.set", json!({"workspace": 1, "role": "planner", "provider": "claude", "model": "x"})),
+                             ("usage.summary", json!({"workspace": 1})), ("usage.daily", json!({"workspace": 1}))] {
+            let e = call(&s, &f, name, body).unwrap_err();
+            assert!(e.contains("unknown field") && e.contains("workspace"), "{name}: {e}");
+        }
+        assert!(call(&s, &f, "models.get", json!({})).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S2, S5
+    #[test]
+    fn a_template_variant_job_and_slot_of_one_workspace_are_missing_from_another_and_stay_unchanged() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("ws-iso");
+        let f = Fake::new(vec![]);
+        let b = new_ws(&s, &f, "B");
+        lock(&s).link_account(b, account).unwrap();
+        let v = approved_variant(&s, t, "One", "hook", json!([]));
+        let at = crate::scheduler::unix_now() + 86_400;
+        let slot = call(&s, &f, "variant.schedule", json!({"id": v, "account_id": account, "at": at, "local_hour": 18})).unwrap()["slot_id"].as_i64().unwrap();
+        let job = lock(&s).create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(t), 1).unwrap();
+        let in_b = |name: &str, mut body: Value| {
+            body["workspace"] = json!(b);
+            call(&s, &f, name, body)
+        };
+        // Missing from B...
+        assert_eq!(in_b("template.get", json!({"id": t})).unwrap_err(), "There is no such template.");
+        assert_eq!(in_b("template.analyze", json!({"id": t})).unwrap_err(), "There is no such template.");
+        assert_eq!(in_b("variants.generate", json!({"template_id": t, "count": 1})).unwrap_err(), "There is no such template.");
+        assert_eq!(in_b("variant.set_status", json!({"id": v, "status": "discarded"})).unwrap_err(), "There is no such variant.");
+        assert_eq!(in_b("variant.unschedule", json!({"id": v})).unwrap_err(), "There is no such variant.");
+        assert_eq!(in_b("ai.job", json!({"id": job})).unwrap_err(), "There is no such job.");
+        assert_eq!(in_b("slot.set_auto_publish", json!({"id": slot, "auto_publish": null})).unwrap_err(), "There is no such slot.");
+        assert_eq!(in_b("slot.publish", json!({"id": slot, "privacy_level": "SELF_ONLY"})).unwrap_err(), "There is no such slot.");
+        assert_eq!(in_b("publish.status", json!({"slot_id": slot})).unwrap_err(), "There is no such slot.");
+        // ...and so are the slot commands of the control channel.
+        for (name, body) in [("slot.get", json!({"id": slot})), ("slot.cancel", json!({"id": slot})), ("slot.discard", json!({"id": slot})),
+                             ("slot.mark_published", json!({"id": slot})), ("slot.reschedule", json!({"id": slot, "at": at + 7200, "local_hour": 19})),
+                             ("slot.run_now", json!({"id": slot, "at": at + 7200, "local_hour": 19}))] {
+            let mut body = body;
+            body["workspace"] = json!(b);
+            assert_eq!(ctl(&s, name, body), "error: There is no such slot.", "{name}");
+        }
+        // B's lists show none of A's rows.
+        assert_eq!(in_b("template.list", json!({})).unwrap()["templates"], json!([]));
+        assert_eq!(in_b("variants.list", json!({})).unwrap()["variants"], json!([]));
+        assert_eq!(in_b("slots.overview", json!({})).unwrap()["slots"], json!([]));
+        let id = {
+            let l = lock(&s);
+            let j = l.create_ai_job(DEFAULT_WORKSPACE, "generate_variants", Some(t), 5).unwrap();
+            l.describe_ai_job(j, "variant_writer", "claude", "haiku", "Writing").unwrap();
+            l.set_ai_job(j, "running", None, 6).unwrap();
+            j
+        };
+        let board_ids = |v: &Value| v["columns"].as_array().unwrap().iter().flat_map(|c| c["active"].as_array().unwrap().iter().chain(c["recent"].as_array().unwrap())).map(|j| j["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(board_ids(&call(&s, &f, "board.get", json!({})).unwrap()), [id], "the default workspace's board shows its job");
+        assert!(board_ids(&in_b("board.get", json!({})).unwrap()).is_empty(), "B's board shows none of A's jobs");
+        assert_eq!(ctl(&s, "slot.list", json!({"workspace": b})), "ok {\"slots\":[]}");
+        // A scheduling request for A's variant from B refuses and leaves it as it was.
+        assert_eq!(in_b("variant.schedule", json!({"id": v, "account_id": account, "at": at + 9 * 86_400, "local_hour": 9})).unwrap_err(), "There is no such variant.");
+        // Every refused request left A's rows unchanged.
+        let sl = lock(&s).get_slot(slot).unwrap().unwrap();
+        assert_eq!((sl.state, sl.at, sl.local_hour), (pusher_core::slots::SlotState::Planned, at, 18));
+        assert_eq!(lock(&s).get_variant(v).unwrap().unwrap().status, "scheduled");
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
+        assert_eq!(lock(&s).get_ai_job(job).unwrap().unwrap().state, "queued");
+        // A itself still sees all of it (S5: no `workspace` means the default one).
+        assert_eq!(call(&s, &f, "template.get", json!({"id": t})).unwrap()["id"], t);
+        assert_eq!(call(&s, &f, "template.list", json!({"workspace": 1})).unwrap()["templates"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&s, &f, "variants.list", json!({})).unwrap()["variants"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&s, &f, "ai.job", json!({"id": job})).unwrap()["id"], job);
+        assert_eq!(call(&s, &f, "slots.overview", json!({})).unwrap()["slots"].as_array().unwrap().len(), 1);
+        assert!(ctl(&s, "slot.get", json!({"id": slot})).starts_with("ok {"));
+        assert!(ctl(&s, "slot.list", json!({})).contains("\"title\":\"One\""));
+        // An unknown workspace is refused by every scoped command and creates nothing.
+        for name in ["template.list", "slots.overview", "board.get", "account.list"] {
+            assert_eq!(call(&s, &f, name, json!({"workspace": 99})).unwrap_err(), "There is no such workspace.", "{name}");
+        }
+        assert_eq!(call(&s, &f, "template.create", json!({"name": "X", "workspace": 99})).unwrap_err(), "There is no such workspace.");
+        assert_eq!(ctl(&s, "slot.list", json!({"workspace": 99})), "error: There is no such workspace.");
+        assert_eq!(ctl(&s, "slot.add", slot_body("@cuenta", at + 5 * 86_400, 9, Some(99))), "error: There is no such workspace.");
+        assert_eq!(call(&s, &f, "template.list", json!({})).unwrap()["templates"].as_array().unwrap().len(), 1);
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S2
+    #[test]
+    fn a_plan_of_one_workspace_is_missing_from_another() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _fake, account, v, dir) = plan_env("ws-plan", vec![]);
+        let fake = Fake::new(vec![plan_reply("One post.", &[(v[0], account, day(10), "18:00")])]);
+        let job = run_plan_job(&s, &fake, "UTC");
+        let b = new_ws(&s, &fake, "B");
+        lock(&s).link_account(b, account).unwrap();
+        assert_eq!(call(&s, &fake, "plan.get", json!({"job": job, "workspace": b})).unwrap_err(), "There is no such plan.");
+        assert_eq!(call(&s, &fake, "plan.accept", json!({"job": job, "indexes": [0], "workspace": b})).unwrap_err(), "There is no such plan.");
+        assert!(lock(&s).list_slots().unwrap().is_empty(), "the refused accept scheduled nothing");
+        assert_eq!(lock(&s).get_variant(v[0]).unwrap().unwrap().status, "approved");
+        assert!(call(&s, &fake, "plan.get", json!({"job": job})).is_ok());
+        assert_eq!(call(&s, &fake, "ai.job", json!({"id": job, "workspace": b})).unwrap_err(), "There is no such job.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S3
+    #[test]
+    fn scheduling_and_adding_slots_need_an_account_linked_to_the_workspace_but_the_posting_rule_spans_all() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, account, dir) = variant_env("ws-link");
+        let f = Fake::new(vec![]);
+        let b = new_ws(&s, &f, "B");
+        let tb = call(&s, &f, "template.create", json!({"name": "TB", "workspace": b, "media": [dir.join("media").join("neon street.png").to_str().unwrap()]})).unwrap()["id"].as_i64().unwrap();
+        let vb = approved_variant(&s, tb, "Bee", "hook", json!([]));
+        let at = crate::scheduler::unix_now() + 86_400;
+        // @cuenta is linked to the default workspace only.
+        let e = call(&s, &f, "variant.schedule", json!({"id": vb, "account_id": account, "at": at, "local_hour": 18, "workspace": b})).unwrap_err();
+        assert_eq!(e, "@cuenta is not linked to this workspace.");
+        assert!(lock(&s).list_slots().unwrap().is_empty());
+        assert_eq!(lock(&s).get_variant(vb).unwrap().unwrap().status, "approved");
+        assert_eq!(ctl(&s, "slot.add", slot_body("@cuenta", at, 18, Some(b))), "error: @cuenta is not linked to this workspace.");
+        assert_eq!(ctl(&s, "rules.check", slot_body("@cuenta", at, 18, Some(b))), "error: @cuenta is not linked to this workspace.");
+        assert!(lock(&s).list_slots().unwrap().is_empty());
+        assert!(ctl(&s, "slot.add", slot_body("@ghost", at, 18, None)).starts_with("error: @ghost is not a registered account."));
+        // Linked in B: it works, and the slot belongs to B.
+        call(&s, &f, "workspace.link_account", json!({"workspace": b, "account": account})).unwrap();
+        assert_eq!(ctl(&s, "rules.check", slot_body("@cuenta", at, 18, Some(b))), "ok {\"accepted\":true}");
+        let ok = call(&s, &f, "variant.schedule", json!({"id": vb, "account_id": account, "at": at, "local_hour": 18, "workspace": b})).unwrap();
+        let slot = ok["slot_id"].as_i64().unwrap();
+        let root_b = dir.join("workspaces").join(b.to_string());
+        assert!(lock(&s).get_slot(slot).unwrap().unwrap().output.starts_with(root_b.join("renders")), "a workspace renders into its own folder");
+        assert_eq!(ctl(&s, "slot.list", json!({})), "ok {\"slots\":[]}");
+        assert!(ctl(&s, "slot.list", json!({"workspace": b})).contains("\"title\":\"Bee\""));
+        // The posting rule sees the same account's slots in every workspace.
+        let clash = ctl(&s, "slot.add", slot_body("@cuenta", at + 90_000, 18, None));
+        assert!(clash.starts_with("error: rule never_same_hour_twice_in_row:"), "{clash}");
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1, "the clash created nothing");
+        assert_eq!(ctl(&s, "slot.add", slot_body("@cuenta", at + 90_000, 19, None)), "ok {\"id\":2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S3, S5
+    #[test]
+    fn accounts_are_linked_where_they_are_added_and_listed_per_workspace_or_all_with_their_workspaces() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, account, dir) = variant_env("ws-acc");
+        let f = Fake::new(vec![]);
+        let b = new_ws(&s, &f, "B");
+        let handles = |v: &Value| v["accounts"].as_array().unwrap().iter().map(|a| a["handle"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let x = call(&s, &f, "account.add", json!({"handle": "@x", "workspace": b})).unwrap()["id"].as_i64().unwrap();
+        let y = call(&s, &f, "account.add", json!({"handle": "@y"})).unwrap()["id"].as_i64().unwrap();
+        assert_eq!(handles(&call(&s, &f, "account.list", json!({"workspace": b})).unwrap()), ["@x"]);
+        assert_eq!(handles(&call(&s, &f, "account.list", json!({"workspace": 1})).unwrap()), ["@cuenta", "@y"]);
+        assert_eq!(handles(&call(&s, &f, "account.list", json!({})).unwrap()), ["@cuenta", "@x", "@y"]);
+        let all = call(&s, &f, "account.list", json!({})).unwrap();
+        let ws_of = |id: i64| all["accounts"].as_array().unwrap().iter().find(|a| a["id"] == id).unwrap()["workspaces"].clone();
+        assert_eq!((ws_of(account), ws_of(x), ws_of(y)), (json!([1]), json!([b]), json!([1])));
+        // One more link, then the account is in both.
+        call(&s, &f, "workspace.link_account", json!({"workspace": b, "account": y})).unwrap();
+        assert_eq!(handles(&call(&s, &f, "account.list", json!({"workspace": b})).unwrap()), ["@x", "@y"]);
+        let all = call(&s, &f, "account.list", json!({})).unwrap();
+        assert_eq!(all["accounts"].as_array().unwrap().iter().find(|a| a["id"] == y).unwrap()["workspaces"], json!([1, b]));
+        assert_eq!(call(&s, &f, "workspace.get", json!({"id": b})).unwrap()["accounts"], json!([x, y]));
+        assert_eq!(call(&s, &f, "workspace.link_account", json!({"workspace": 99, "account": y})).unwrap_err(), "There is no such workspace.");
+        assert_eq!(call(&s, &f, "workspace.link_account", json!({"workspace": b, "account": 999})).unwrap_err(), "There is no such account.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S3
+    #[test]
+    fn unlinking_an_account_is_refused_while_the_workspace_has_planned_slots_for_it() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, _t, account, dir) = variant_env("ws-unlink");
+        let f = Fake::new(vec![]);
+        let b = new_ws(&s, &f, "B");
+        call(&s, &f, "workspace.link_account", json!({"workspace": b, "account": account})).unwrap();
+        let at = crate::scheduler::unix_now() + 86_400;
+        assert_eq!(ctl(&s, "slot.add", slot_body("@cuenta", at, 10, Some(b))), "ok {\"id\":1}");
+        let e = call(&s, &f, "workspace.unlink_account", json!({"workspace": b, "account": account})).unwrap_err();
+        assert!(e.contains("@cuenta has 1 planned slot(s)"), "{e}");
+        assert_eq!(call(&s, &f, "account.list", json!({"workspace": b})).unwrap()["accounts"].as_array().unwrap().len(), 1, "still linked");
+        // Another workspace's slots do not hold it: the default one can unlink.
+        call(&s, &f, "workspace.unlink_account", json!({"workspace": 1, "account": account})).unwrap();
+        assert_eq!(call(&s, &f, "account.list", json!({"workspace": 1})).unwrap()["accounts"], json!([]));
+        // Once the slot is cancelled, B can unlink too.
+        assert_eq!(ctl(&s, "slot.cancel", json!({"id": 1, "workspace": b})), "ok {}");
+        call(&s, &f, "workspace.unlink_account", json!({"workspace": b, "account": account})).unwrap();
+        assert_eq!(call(&s, &f, "account.list", json!({"workspace": b})).unwrap()["accounts"], json!([]));
+        assert_eq!(call(&s, &f, "workspace.unlink_account", json!({"workspace": 99, "account": account})).unwrap_err(), "There is no such workspace.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

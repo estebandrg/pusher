@@ -170,8 +170,10 @@ impl Store {
         if open > 0 {
             return Err(format!("{} has {open} planned slot(s). Cancel or move them first.", account.handle));
         }
-        self.conn.execute("DELETE FROM accounts WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
-        Ok(())
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM workspace_accounts WHERE account_id = ?1", [id]).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM accounts WHERE id = ?1", [id]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 }
 

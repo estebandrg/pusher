@@ -5,7 +5,7 @@
 //! as `variant.schedule`.
 
 use crate::flow::{RULES, Shared, assignment_for, lock, run_recorded, schedule_variant};
-use crate::store::Store;
+use crate::store::{Owned, Store};
 use pusher_core::models::{ModelRunner, Role, check_shape};
 use pusher_core::slots::{self, NewSlot, Slot, SlotState};
 use serde_json::{Value, json};
@@ -73,21 +73,21 @@ fn local_text(tz: &jiff::tz::TimeZone, at: i64, pattern: &str) -> String {
 
 fn prompt(
     store: &Mutex<Store>,
+    ws: i64,
     tz: &jiff::tz::TimeZone,
     tz_name: &str,
     now: i64,
     message: &str,
 ) -> Result<String, String> {
     let s = lock(store);
-    let accounts: Vec<String> = s
-        .list_accounts()
-        .map_err(|e| e.to_string())?
+    let linked = s.linked_accounts(ws).map_err(|e| e.to_string())?;
+    let accounts: Vec<String> = linked
         .iter()
         .filter(|a| a.auth_state == "linked")
         .map(|a| format!("- id {}: {}", a.id, a.handle))
         .collect();
     let variants: Vec<String> = s
-        .list_variants(None)
+        .list_variants(ws, None)
         .map_err(|e| e.to_string())?
         .iter()
         .filter(|v| v.status == "approved")
@@ -105,6 +105,8 @@ fn prompt(
         .list_slots()
         .map_err(|e| e.to_string())?
         .iter()
+        // The accounts' slots in every workspace: the rules are per account.
+        .filter(|x| linked.iter().any(|a| a.handle == x.account))
         .filter(|x| {
             matches!(
                 x.state,
@@ -152,6 +154,7 @@ fn prompt(
 /// for the ones after it, so a plan cannot break the owner's rules with itself.
 fn validate(
     store: &Mutex<Store>,
+    ws: i64,
     tz: &jiff::tz::TimeZone,
     now: i64,
     raw: &[Value],
@@ -176,6 +179,7 @@ fn validate(
             let variant = s
                 .get_variant(variant_id)
                 .map_err(|e| plain(e.to_string()))?
+                .filter(|_| s.owns(ws, Owned::Variant, variant_id).unwrap_or(false))
                 .ok_or_else(|| plain(format!("There is no variant {variant_id}.")))?;
             item["variant_title"] = json!(variant.title);
             let account = s
@@ -183,6 +187,9 @@ fn validate(
                 .map_err(|e| plain(e.to_string()))?
                 .ok_or_else(|| plain(format!("There is no account {account_id}.")))?;
             item["account"] = json!(account.handle);
+            if !s.is_linked(ws, account_id).map_err(|e| plain(e.to_string()))? {
+                return Err(plain(format!("{} is not linked to this workspace.", account.handle)));
+            }
             if variant.status != "approved" {
                 return Err(plain(format!(
                     "Variant \"{}\" is {}; only an approved variant can be scheduled.",
@@ -293,6 +300,7 @@ fn correction_prompt(first: &str, reply: &str, raw: &[Value], checked: &[Value])
 pub fn run_plan(
     store: &Mutex<Store>,
     runner: &dyn ModelRunner,
+    ws: i64,
     job: i64,
     message: &str,
     tz_name: &str,
@@ -301,16 +309,16 @@ pub fn run_plan(
     let outcome = (|| -> Result<(String, Vec<Value>), String> {
         let tz = parse_zone(tz_name)?;
         let a = assignment_for(store, Role::Planner)?;
-        let first = prompt(store, &tz, tz_name, now(), message)?;
+        let first = prompt(store, ws, &tz, tz_name, now(), message)?;
         let (reply, raw) = ask(store, runner, &a, job, &first, now())?;
-        let mut checked = validate(store, &tz, now(), &raw)?;
+        let mut checked = validate(store, ws, &tz, now(), &raw)?;
         let mut reply = reply;
         if checked.iter().any(|p| p["rule"] == json!(true)) {
             // S3: the model is told why, and corrects.
             let again = correction_prompt(&first, &reply, &raw, &checked);
             match ask(store, runner, &a, job, &again, now()) {
                 Ok((r2, p2)) => {
-                    checked = validate(store, &tz, now(), &p2)?;
+                    checked = validate(store, ws, &tz, now(), &p2)?;
                     reply = r2;
                 }
                 Err(e) => reply = format!("{reply}\n(The correction attempt failed: {e})"),
@@ -366,7 +374,7 @@ pub fn plan_json(store: &Mutex<Store>, job: i64) -> Result<Value, String> {
 }
 
 /// `plan.accept`: schedule the chosen proposals, one result per index.
-pub fn accept(store: &Shared, job: i64, indexes: &[usize], now: i64) -> Result<Value, String> {
+pub fn accept(store: &Shared, ws: i64, job: i64, indexes: &[usize], now: i64) -> Result<Value, String> {
     let _one_at_a_time = ACCEPTING.lock().unwrap_or_else(|e| e.into_inner());
     let plan = lock(store)
         .get_plan(job)
@@ -406,6 +414,7 @@ pub fn accept(store: &Shared, job: i64, indexes: &[usize], now: i64) -> Result<V
         .and_then(|(at, hour)| {
             schedule_variant(
                 store,
+                ws,
                 p["variant_id"].as_i64().unwrap_or(0),
                 p["account_id"].as_i64().unwrap_or(0),
                 at,

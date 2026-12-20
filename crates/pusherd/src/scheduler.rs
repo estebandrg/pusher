@@ -91,6 +91,7 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_WORKSPACE;
     use pusher_core::slots::{DEFAULT_LEAD_SECS, NewSlot};
 
     const LEAD: i64 = DEFAULT_LEAD_SECS;
@@ -107,8 +108,8 @@ mod tests {
     fn a_slot_inside_its_lead_time_is_rendered_once_and_follows_its_job() {
         let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let now = 1_000_000;
-        let soon = lock(&s).add_slot(&new(now + 600, 10)).unwrap();
-        let later = lock(&s).add_slot(&new(now + 7200, 12)).unwrap();
+        let soon = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now + 600, 10)).unwrap();
+        let later = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now + 7200, 12)).unwrap();
         assert_eq!(tick(&s, now, LEAD).unwrap(), Pass { started: 1, ..Pass::default() });
         assert_eq!((state(&s, soon), state(&s, later)), (SlotState::Creating, SlotState::Planned));
         // A second pass does not render it again.
@@ -127,7 +128,7 @@ mod tests {
     fn a_failed_render_fails_the_slot_with_the_reason() {
         let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let now = 5_000;
-        let id = lock(&s).add_slot(&new(now + 60, 9)).unwrap();
+        let id = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now + 60, 9)).unwrap();
         tick(&s, now, LEAD).unwrap();
         let (job, _) = lock(&s).claim_next().unwrap().unwrap();
         lock(&s).mark_failed(job, "no ffmpeg").unwrap();
@@ -141,7 +142,7 @@ mod tests {
     fn slots_that_passed_while_the_daemon_was_off_become_missed_and_are_never_rendered() {
         let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         let now = 9_000_000;
-        let old = lock(&s).add_slot(&new(now - 3 * 3600, 8)).unwrap();
+        let old = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now - 3 * 3600, 8)).unwrap();
         assert_eq!(tick(&s, now, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() });
         assert_eq!(state(&s, old), SlotState::Missed);
         assert!(lock(&s).claim_next().unwrap().is_none(), "no job was created for it");
@@ -155,7 +156,7 @@ mod tests {
     #[test]
     fn illegal_moves_and_stale_requests_are_refused() {
         let s = Store::open_in_memory().unwrap();
-        let id = s.add_slot(&new(100, 1)).unwrap();
+        let id = s.add_slot(DEFAULT_WORKSPACE, &new(100, 1)).unwrap();
         assert!(s.transition_slot(id, SlotState::Published, None).unwrap_err().contains("planned slot cannot become published"));
         assert!(s.transition_slot(999, SlotState::Cancelled, None).is_err());
         s.transition_slot(id, SlotState::Cancelled, None).unwrap();
@@ -180,7 +181,7 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(s.state(1).unwrap().unwrap().0, JobState::Ready);
         assert!(s.list_slots().unwrap().is_empty());
-        s.add_slot(&new(1, 1)).unwrap();
+        s.add_slot(DEFAULT_WORKSPACE, &new(1, 1)).unwrap();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
@@ -197,7 +198,7 @@ mod tests {
         let st = lock(s);
         let mut slot = new(at, hour);
         slot.output = file.to_path_buf();
-        let id = st.add_slot(&slot).unwrap();
+        let id = st.add_slot(DEFAULT_WORKSPACE, &slot).unwrap();
         st.transition_slot(id, SlotState::Creating, None).unwrap();
         st.transition_slot(id, SlotState::Ready, None).unwrap();
         if auto {
