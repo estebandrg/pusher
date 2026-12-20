@@ -264,7 +264,7 @@ impl PusherApp {
             appearance: appearance::Appearance::load(&appearance_path),
             appearance_path,
             applied_background: None,
-            settings_open: false,
+            settings_open: std::env::var("PUSHER_START_PAGE").as_deref() == Ok("settings"),
             settings_gear_focus: cx.focus_handle().tab_stop(true),
             settings_close_focus: cx.focus_handle().tab_stop(true),
             appearance_save_failed: false,
@@ -498,6 +498,10 @@ impl PusherApp {
     // --- actions ------------------------------------------------------------
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
         if self.notif_open {
             self.notif_open = false;
             cx.notify();
@@ -1119,6 +1123,8 @@ impl PusherApp {
                         .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                             app.settings_open = !app.settings_open;
                             if app.settings_open {
+                                app.compact_sidebar = false;
+                                app.media.open = false;
                                 app.notif_open = false;
                                 app.settings_close_focus.focus(window, cx);
                             }
@@ -1154,32 +1160,40 @@ impl PusherApp {
         cx.notify();
     }
 
-    fn settings(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    fn settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let prefs = self.appearance;
         let level = prefs.transparency();
         div()
-            .absolute()
-            .top(px(tokens::TOP_H + 4.0))
-            .right(px(10.0))
-            .w(px((width - 20.0).clamp(0.0, 330.0)))
-            .occlude()
+            .id("settings-page").flex_1().min_h_0().overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(rgb(tokens::PANEL_BORDER))
-            .bg(rgb(tokens::SURFACE))
-            .shadow(vec![ui::shadow(0.65, 44.0, 16.0, -8.0)])
+            .text_color(rgb(tokens::TEXT))
             .child(div().flex().items_center().justify_between()
-                .child(Self::label("Appearance").text_color(rgb(tokens::TEXT)))
+                .child(ui::page_title("settings", "Settings"))
                 .child(Self::control("settings-close", "Close").track_focus(&self.settings_close_focus)
                     .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                         app.settings_open = false;
                         app.settings_gear_focus.focus(window, cx);
                         cx.notify();
                     }))))
+            .child(ui::glass_card().flex_none().flex().flex_col().gap_3().p_4()
+                .child(Self::label("Motion"))
+                .child(div().flex().items_center().justify_between().gap_2()
+                    .child(div().flex_1().min_w_0().child("Animations")
+                        .child(div().text_size(px(12.)).text_color(muted(0.68))
+                            .child(if prefs.animations && ui::reduced_motion() { "Paused by system preferences" } else { "Logo, transitions and background effects" })))
+                    .child(Self::control("animations", if prefs.animations { "On" } else { "Off" })
+                        .bg(rgb(if prefs.animations { tokens::ROW_ACTIVE } else { tokens::FIELD }))
+                        .aria_label("Toggle animations")
+                        .on_click(cx.listener(move |a, _, _, c| {
+                            let mut next = prefs;
+                            next.animations = !next.animations;
+                            a.apply_appearance(next, c)
+                        })))))
+            .child(ui::glass_card().flex_none().flex().flex_col().gap_3().p_4()
+            .child(Self::label("Appearance"))
             .child(div().flex().items_center().justify_between().gap_2()
                 .child(div().text_size(px(13.0)).child(format!("Transparency · {level}%")))
                 .child(div().flex().gap_1()
@@ -1203,6 +1217,8 @@ impl PusherApp {
             .child(div().text_size(px(12.0)).text_color(muted(0.75)).child(
                 "Blur needs transparency above 0% and a compositor that supports background blur.",
             ))
+            .child(Self::control("reset-appearance", "Restore defaults")
+                .on_click(cx.listener(|a, _, _, c| a.apply_appearance(Default::default(), c)))))
             .children(self.appearance_save_failed.then(|| {
                 div().text_size(px(12.0)).text_color(rgb(tokens::PEACH))
                     .child("Applied for this run, but could not save appearance.")
@@ -1323,16 +1339,18 @@ impl Render for PusherApp {
         self.set_tween("notif-open", if self.notif_open { 1.0 } else { 0.0 }, now);
         let notif_m = self.mix("notif-open", now);
 
+        ui::set_reduced_motion(!self.appearance.animations || cx.reduce_motion()
+            || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1"));
         let frame = Frame {
             now,
-            since: now.saturating_duration_since(self.page_since),
+            since: if ui::reduced_motion() { Duration::from_secs(3600) } else { now.saturating_duration_since(self.page_since) },
         };
         let viewport = window.viewport_size();
         let (vw, vh) = (viewport.width.as_f32(), viewport.height.as_f32());
 
         let layout = self.workspace_layout(vw);
         let page_t = logic::progress(frame.since, Duration::ZERO, Duration::from_millis(260));
-        let content = match self.page {
+        let content = if self.settings_open { self.settings(cx).into_any_element() } else { match self.page {
             Page::Chat => self.chat_view(&frame, focused, layout.composer < 580.0, cx),
             Page::Calendar => self.calendar_view(&frame, cx),
             Page::Posts => self.posts_view(&frame, cx),
@@ -1341,9 +1359,9 @@ impl Render for PusherApp {
             Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
             Page::Studio => self.studio_view(&frame, layout.composer < 700.0, cx),
             Page::Models => self.models_view(&frame, layout.composer < 700.0, cx),
-        };
+        }};
 
-        if self.motion_active(now) {
+        if !ui::reduced_motion() && self.motion_active(now) {
             window.request_animation_frame();
         }
 
@@ -1397,7 +1415,7 @@ impl Render for PusherApp {
             .children(
                 (self.notif_open || notif_m > 0.01).then(|| self.notifications(notif_m, now, cx)),
             )
-            .children(self.settings_open.then(|| self.settings(vw, cx)))
+
             .children(self.spaces.open.then(|| self.workspace_menu(vw, vh, cx)))
     }
 }

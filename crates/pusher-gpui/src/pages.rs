@@ -33,7 +33,7 @@ impl PusherApp {
     pub(crate) fn chat_view(
         &self, f: &Frame, focused: bool, compact: bool, cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reduced_motion = cx.reduce_motion() || std::env::var_os("PUSHER_REDUCED_MOTION")
+        let reduced_motion = crate::ui::reduced_motion() || cx.reduce_motion() || std::env::var_os("PUSHER_REDUCED_MOTION")
             .is_some_and(|value| value == "1");
         // Hide only the synthetic opening message, not real transcript content.
         let messages = match self.messages.as_slice() {

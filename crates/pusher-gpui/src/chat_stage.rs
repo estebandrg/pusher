@@ -53,7 +53,7 @@ fn layer_progress(ms: f32, layer: usize, reduced: bool) -> f32 {
 
 impl RenderOnce for Lockup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let reduced = cx.reduce_motion()
+        let reduced = crate::ui::reduced_motion() || cx.reduce_motion()
             || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1");
         let ms = self.elapsed.as_secs_f32() * 1000.;
         if !reduced && ms < MARK_END_MS {

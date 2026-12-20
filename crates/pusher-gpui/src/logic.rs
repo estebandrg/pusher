@@ -81,7 +81,7 @@ impl Tween {
     }
     /// Current eased value.
     pub fn value(&self, now: Instant) -> f32 {
-        let _ = now;
+        if crate::ui::reduced_motion() { return self.to; }
         let elapsed = now.saturating_duration_since(self.since);
         if self.dur.is_zero() || elapsed >= self.dur {
             return self.to;

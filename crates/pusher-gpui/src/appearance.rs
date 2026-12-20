@@ -16,11 +16,12 @@ static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub struct Appearance {
     transparency: u8,
     blur: bool,
+    pub animations: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { transparency: 24, blur: false }
+        Self { transparency: 24, blur: false, animations: true }
     }
 }
 
@@ -47,22 +48,25 @@ impl Appearance {
     }
 
     fn encode(self) -> String {
-        format!("v1 {} {}\n", self.transparency, u8::from(self.blur))
+        format!("v2 {} {} {}\n", self.transparency, u8::from(self.blur), u8::from(self.animations))
     }
 
     fn decode(text: &str) -> Option<Self> {
         let mut fields = text.split_ascii_whitespace();
-        if fields.next()? != "v1" {
-            return None;
-        }
+        let version = fields.next()?;
         let transparency = fields.next()?.parse::<u8>().ok()?;
         let blur = match fields.next()? {
             "0" => false,
             "1" => true,
             _ => return None,
         };
+        let animations = match version {
+            "v1" => true,
+            "v2" => match fields.next()? { "1" => true, "0" => false, _ => return None },
+            _ => return None,
+        };
         (transparency <= MAX_TRANSPARENCY && fields.next().is_none())
-            .then_some(Self { transparency, blur })
+            .then_some(Self { transparency, blur, animations })
     }
 
     pub fn load(path: &Path) -> Self {
@@ -134,6 +138,10 @@ mod tests {
 
     #[test]
     fn round_trips_and_rejects_invalid_records() {
+        let legacy = Appearance::decode("v1 24 1").unwrap();
+        assert!(legacy.animations);
+        let off = Appearance { animations: false, ..legacy };
+        assert_eq!(Appearance::decode(&off.encode()), Some(off));
         let settings = Appearance::default().adjust(12).toggle_blur();
         assert!(settings.blur());
         assert_eq!(Appearance::decode(&settings.encode()), Some(settings));

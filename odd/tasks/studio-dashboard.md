@@ -11,9 +11,9 @@ S5 "quita el texto de arriba que dice que pantalla tengo abierta en elmomento, n
 S6 "Y implementa lo ultimo de metricas en UI." Follow docs/ui-handoff.md, section 2. No real account actions.
 
 ## Tasks
-T1 S1 S4 S5 inline · tested · sidebar and chat titles. Risk 1/4: stored title, async previews.
-T2 S2 inline · active · appearance and motion. Risk 1: backward-compatible preference.
-T3 S3 S6 inline · pending · account cards and reported post numbers. Risk 2: consent scopes.
+T1 S1 S4 S5 inline · 26312f5 · sidebar and chat titles. Risk 1/4: stored title, async previews.
+T2 S2 inline · tested · appearance and motion. Risk 1: backward-compatible preference.
+T3 S3 S6 inline · active · account cards and reported post numbers. Risk 2: consent scopes.
 T4 S6 inline · pending · metrics overview and post history. Risk 4: stale results.
 T5 S1–S6 verify · pending · focused tests, build and suite.
 
@@ -21,3 +21,4 @@ T5 S1–S6 verify · pending · focused tests, build and suite.
 L1 Los nombres dechats n oson modificables. mejorame la parte esa, haceme cambios drasticos. Me gustaria que hagas una screen para settings, neceisto activar o desactivar animaciones. tambien me gustaria. en account aplica filtros y marca las cuentas de donde son, tiktok, youtube o instagram. Por otra parte haceme un split, en la sidebar del chat. mitad destinado a chat y otra mtiad destinado a Videos recientes. donde aparece una imagen preview del video, duracion y nombre. quita el texto de arriba que dice que pantalla tengo abierta en elmomento, nome gusta.Y implementa lo ultimo de metricas en UI.
 L2 Original edits preserved in 9e92b55. Integrated local feat/metrics commits. Clone RDD disabled.
 L3 T1 missing rename and timing helpers RED; both tests passed. 7 socket tests sandbox-denied; retry with suite.
+L4 T2 missing preference RED; all 3 appearance tests passed after adding v2 and v1 compatibility.

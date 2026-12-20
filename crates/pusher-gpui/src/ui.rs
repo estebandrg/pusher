@@ -18,6 +18,13 @@ use std::time::Duration;
 /// Cap for retained-scene presents while only sprites animate.
 pub const SPRITE_FPS: f32 = 30.0;
 
+thread_local! {
+    static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_reduced_motion(value: bool) { REDUCED.set(value); }
+pub fn reduced_motion() -> bool { REDUCED.get() }
+
 pub fn icon(name: &str, px_size: f32, color: impl Into<Hsla>) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
@@ -167,6 +174,7 @@ pub fn section_header(icon_name: &str, title: &str, hint: &str) -> Div {
 // --- motion sprites ---------------------------------------------------------
 
 pub fn spinner(px_size: f32, color: impl Into<Hsla>) -> Svg {
+    if reduced_motion() { return icon("loader-circle", px_size, color); }
     icon("loader-circle", px_size, color).with_timed_transformation(
         TimedTransformation::rotation(Duration::from_millis(900), Transformation::default())
             .with_max_fps(SPRITE_FPS),
@@ -184,7 +192,7 @@ pub fn pulse_dot(hue: u32, dot: f32, live: bool) -> Div {
         } else {
             rgb(0x8c6f7d)
         }));
-    if !live {
+    if !live || reduced_motion() {
         return base;
     }
     base.child(
@@ -217,7 +225,7 @@ pub fn progress_bar(width: f32, frac: f32, shimmer: bool) -> Div {
             linear_color_stop(rgb(tokens::ACCENT_STRONG), 0.0),
             linear_color_stop(rgb(tokens::ACCENT), 1.0),
         ));
-    if shimmer {
+    if shimmer && !reduced_motion() {
         fill_el = fill_el.child(
             fx("shimmer", 64.0, 6.0, rgba_white(0.75))
                 .absolute()
@@ -260,6 +268,7 @@ impl Rng {
 pub fn backdrop(w: f32, h: f32) -> Div {
     let mut layer = div().absolute().inset_0().overflow_hidden();
 
+    if reduced_motion() { return chat_atmosphere(w, h); }
     // Breathing, drifting radial glows behind everything.
     let glows: [(f32, f32, f32, u32, u8, u64, f32); 3] = [
         (0.12, 0.18, 760.0, tokens::ACCENT, 0x40, 13_000, 46.0),
@@ -334,7 +343,7 @@ pub fn backdrop(w: f32, h: f32) -> Div {
 pub fn chat_atmosphere(w: f32, h: f32) -> Div {
     let scale = (w * 0.8).max(h);
     let mut layer = div().absolute().inset_0().overflow_hidden();
-    let reduced_motion =
+    let reduced_motion = reduced_motion() ||
         std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|value| value == "1");
     let clouds = [
         // x, y, diameter, color, alpha, drift
