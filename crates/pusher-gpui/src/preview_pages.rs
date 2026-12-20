@@ -30,7 +30,15 @@ impl PusherApp {
         if self.studio.thumbing {
             return;
         }
-        let todo: Vec<PathBuf> = self.media.entries().iter().filter(|p| crate::drawer::kind_of(p).0 == "video" && !self.studio.thumbs.contains_key(*p)).cloned().collect();
+        let library_visible = self.media.open || (self.page == Page::Studio && self.studio.tab == Tab::Media);
+        let candidates: Vec<_> = if library_visible {
+            self.media.entries().iter().collect()
+        } else {
+            self.recent.iter().map(|(path, _)| path).collect()
+        };
+        let todo: Vec<PathBuf> = candidates.into_iter()
+            .filter(|p| crate::drawer::kind_of(p).0 == "video" && !self.studio.thumbs.contains_key(*p))
+            .cloned().collect();
         if todo.is_empty() {
             return;
         }
@@ -48,7 +56,11 @@ impl PusherApp {
                     return;
                 }
             }
-            let _ = this.update(cx, |app, _| app.studio.thumbing = false);
+            let _ = this.update(cx, |app, cx| {
+                app.studio.thumbing = false;
+                // Imports can complete while the previous batch is still rendering.
+                app.studio_make_thumbs(cx);
+            });
         })
         .detach();
     }

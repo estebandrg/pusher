@@ -209,7 +209,8 @@ impl PusherApp {
                     .border_color(hex_a(tokens::ACCENT, 0x44))
                     .child(self.post_picture(s)),
             )
-            .child(info.child(crate::metrics::numbers(&s.metrics)))
+            .child(info.child(crate::metrics::numbers(&s.metrics))
+                .child(self.metrics_link(id, cx)))
             .children(go)
     }
 

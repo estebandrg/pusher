@@ -114,7 +114,7 @@ fn workspace_body(id: i64, name: &str, body: &serde_json::Value) -> serde_json::
         "models.test" | "template.create" | "template.list" | "template.get" |
         "template.analyze" | "variants.generate" | "variants.list" | "variant.set_status" |
         "variant.schedule" | "variant.unschedule" | "ai.job" | "account.add" |
-        "account.list" | "board.get" | "slots.overview" | "publish.status" |
+        "metrics.post" | "metrics.overview" | "account.list" | "board.get" | "slots.overview" | "publish.status" |
         "chat.plan" | "plan.get" | "plan.accept" | "rules.check"
     ) {
         scoped["workspace"] = id.into();
@@ -154,7 +154,7 @@ mod workspace_tests {
     #[test]
     fn scopes_campaign_commands_but_not_global_settings() {
         for command in ["chat.plan", "account.list", "account.add", "slot.add", "plan.accept",
-                        "slots.overview", "template.list", "variants.list", "models.test", "rules.check"] {
+                        "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check"] {
             assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
         }
         for command in ["models.get", "models.set", "usage.get", "workspace.list", "account.link_start"] {

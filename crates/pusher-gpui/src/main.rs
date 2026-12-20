@@ -61,6 +61,7 @@ pub enum Page {
     Chat,
     Calendar,
     Posts,
+    Metrics,
     Accounts,
     Workspace,
     Decisions,
@@ -70,7 +71,7 @@ pub enum Page {
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 7] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
+const RAIL: [Page; 8] = [Page::Calendar, Page::Posts, Page::Metrics, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -78,6 +79,7 @@ impl Page {
             Page::Chat => "Chat",
             Page::Calendar => "Calendar",
             Page::Posts => "Posts",
+            Page::Metrics => "Metrics",
             Page::Accounts => "Accounts",
             Page::Workspace => "Workspace",
             Page::Decisions => "Decisions",
@@ -91,6 +93,7 @@ impl Page {
             Page::Chat => "message-square",
             Page::Calendar => "calendar",
             Page::Posts => "clapperboard",
+            Page::Metrics => "activity",
             Page::Accounts => "users",
             Page::Workspace => "layers",
             Page::Decisions => "decisions",
@@ -182,6 +185,7 @@ pub struct PusherApp {
     rename: Option<sidebar::Rename>,
     rename_focus: FocusHandle,
     recent: Vec<(PathBuf, String)>,
+    metrics: metrics::Dashboard,
     recent_generation: u64,
     search: chat_search::SearchQuery,
     search_focus: FocusHandle,
@@ -258,6 +262,7 @@ impl PusherApp {
             rename: None,
             rename_focus: cx.focus_handle(),
             recent: Vec::new(),
+            metrics: metrics::Dashboard::new(),
             recent_generation: 0,
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),
@@ -329,6 +334,7 @@ impl PusherApp {
                         if online {
                             app.studio_page_opened(app.page, cx);
                             app.overview_page_opened(app.page, cx);
+                            app.refresh_metrics(cx);
                             if app.spaces.open { app.load_spaces(None, cx); }
                         }
                         cx.notify();
@@ -359,6 +365,7 @@ impl PusherApp {
             Some("decisions") => Some(Page::Decisions),
             Some("calendar") => Some(Page::Calendar),
             Some("posts") => Some(Page::Posts),
+            Some("metrics") => Some(Page::Metrics),
             Some("accounts") => Some(Page::Accounts),
             Some("workspace") => Some(Page::Workspace),
             _ => None,
@@ -428,6 +435,8 @@ impl PusherApp {
     }
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.search.clear();
         let id = self.store.create(GREETING, now_secs());
         self.select_session(id, cx);
     }
@@ -518,6 +527,10 @@ impl PusherApp {
             self.nav.retarget(i as f32, now);
         }
         self.decisions_page_opened(page, cx);
+        if matches!(page, Page::Metrics | Page::Accounts) {
+            if page == Page::Accounts { self.metrics.slot = None; }
+            self.refresh_metrics(cx);
+        }
         self.studio_page_opened(page, cx);
         self.overview_page_opened(page, cx);
         cx.notify();
@@ -975,6 +988,7 @@ impl PusherApp {
         let active = self.page == page;
         div()
             .id(sid.clone())
+            .aria_label(page.label())
             .relative()
             .flex()
             .items_center()
@@ -999,6 +1013,7 @@ impl PusherApp {
                 if window.viewport_size().width.as_f32() < layout::MEDIA_INLINE_MIN {
                     this.media.open = false;
                 }
+                if page == Page::Metrics { this.metrics.slot = None; if this.page == page { this.refresh_metrics(cx); } }
                 this.go(page, cx);
                 cx.notify();
             }))
@@ -1114,6 +1129,7 @@ impl PusherApp {
                     .child(self.icon_button("tb-refresh", "refresh-cw", false, now, cx, |this, cx| {
                         this.refreshed_at = Instant::now();
                         this.refresh_media(cx);
+                        this.refresh_metrics(cx);
                         cx.notify();
                     }))
                     .child(bell)
@@ -1335,13 +1351,13 @@ impl Render for PusherApp {
             self.applied_background = Some(native_background);
         }
         let canvas_alpha = (255_u16 * u16::from(100 - transparency) / 100) as u8;
+        ui::set_reduced_motion(!self.appearance.animations || cx.reduce_motion()
+            || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1"));
         let focused = self.input_focus.is_focused(window);
         self.set_tween("chat-focus", if focused { 1.0 } else { 0.0 }, now);
         self.set_tween("notif-open", if self.notif_open { 1.0 } else { 0.0 }, now);
         let notif_m = self.mix("notif-open", now);
 
-        ui::set_reduced_motion(!self.appearance.animations || cx.reduce_motion()
-            || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1"));
         let frame = Frame {
             now,
             since: if ui::reduced_motion() { Duration::from_secs(3600) } else { now.saturating_duration_since(self.page_since) },
@@ -1355,6 +1371,7 @@ impl Render for PusherApp {
             Page::Chat => self.chat_view(&frame, focused, layout.composer < 580.0, cx),
             Page::Calendar => self.calendar_view(&frame, cx),
             Page::Posts => self.posts_view(&frame, cx),
+            Page::Metrics => self.metrics_view(cx),
             Page::Accounts => self.accounts_view(&frame, layout.composer < 700.0, cx),
             Page::Workspace => self.workspace_view(&frame, cx),
             Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),

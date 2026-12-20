@@ -78,6 +78,7 @@ impl PusherApp {
                         app.studio.message = Some((Tone::Good, format!("{what}: done.")));
                         after(app);
                         app.studio_reload(cx);
+                        app.refresh_metrics(cx);
                     }
                     Err(e) => app.studio.message = Some((Tone::Bad, format!("{what} failed: {e}"))),
                 }
@@ -151,6 +152,7 @@ impl PusherApp {
         });
         div().id("accounts-page").flex().flex_col().flex_1().min_h_0().min_w_0().p(px(12.0)).gap(px(8.0))
             .child(header)
+            .children(self.metrics.error.as_ref().map(|e| note(Tone::Bad, e)))
             .children(s.message.clone().map(|(t, m)| note(t, &m)))
             .child(body)
             .into_any_element()
@@ -258,6 +260,7 @@ impl PusherApp {
                     if link.state == "linked" {
                         app.studio.message = Some((Tone::Good, "Account linked.".into()));
                         app.studio_reload(cx);
+                        app.refresh_metrics(cx);
                     }
                     cx.notify();
                 });
@@ -306,6 +309,7 @@ impl PusherApp {
             let granted_stats = a.scopes.as_deref().is_some_and(|sc| sc.split(',').any(|x| x == "user.info.stats"));
             div().flex().flex_col().gap(px(6.0)).mt(px(8.0))
                 .child(div().flex().flex_wrap().gap(px(18.0)).child(stat("followers", a.followers)).child(stat("following", a.following)).child(stat("likes", a.likes)).child(stat("videos", a.videos)))
+                .children(self.metrics.account(id))
                 .children((!a.metrics_scope).then(|| div().flex().flex_wrap().gap_2().items_center()
                     .child(note(Tone::Info, "Link again to see video numbers"))
                     .child(button(format!("relink-{id}"), "Link again", false)
