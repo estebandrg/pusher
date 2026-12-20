@@ -74,6 +74,8 @@ pub(crate) struct Studio {
     board: Vec<BoardColumn>,
     accounts: Vec<AccountView>,
     available_accounts: Vec<AccountView>,
+    network_filter: &'static str,
+    linked_only: bool,
     acc_form_open: bool,
     acc_handle: String,
     acc_note: String,
@@ -148,6 +150,8 @@ impl Studio {
             board: vec![],
             accounts: vec![],
             available_accounts: vec![],
+            network_filter: "All",
+            linked_only: false,
             acc_form_open: false,
             acc_handle: String::new(),
             acc_note: String::new(),
@@ -837,6 +841,7 @@ impl PusherApp {
             .child(div().flex().gap(px(6.0))
                 .child(act("approve", "Approve", "approved", true, cx))
                 .child(act("discard", "Discard", "discarded", false, cx)))
+            .child(crate::metrics::numbers(&v.metrics))
             .children(self.variant_publishing(v, cx))
     }
 

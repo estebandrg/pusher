@@ -22,6 +22,7 @@ mod drawer;
 mod layout;
 mod logic;
 mod media;
+mod metrics;
 mod pages;
 mod store;
 mod sidebar;

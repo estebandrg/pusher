@@ -1134,6 +1134,7 @@ impl PusherApp {
             .child(row("File", file))
             .child(row("Auto-publish", auto))
             .child(row("Publishing", publishing))
+            .child(crate::metrics::numbers(&s.metrics))
             .children(decide.then(|| self.decision_row(s, false, cx)))
             .children((decide && self.overview.resched == Some(id)).then(|| {
                 let o = &self.overview;

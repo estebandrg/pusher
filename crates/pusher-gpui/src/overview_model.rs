@@ -28,6 +28,7 @@ pub struct OvAuto {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OvSlot {
+    pub metrics: Value,
     pub id: i64,
     pub account: String,
     pub at: i64,
@@ -67,6 +68,7 @@ pub fn parse_overview(reply: &Value) -> Vec<OvSlot> {
         .flatten()
         .filter_map(|s| {
             Some(OvSlot {
+                metrics: s["metrics"].clone(),
                 id: s.get("id")?.as_i64()?,
                 at: s.get("at")?.as_i64()?,
                 account: text(s, "account"),
@@ -379,6 +381,7 @@ mod tests {
 
     fn slot(id: i64, account: &str, at: i64, state: &str) -> OvSlot {
         OvSlot {
+            metrics: Value::Null,
             id,
             account: account.into(),
             at,

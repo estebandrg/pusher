@@ -92,7 +92,7 @@ impl PusherApp {
         let header = div().flex().flex_none().items_center().gap(px(8.0))
             .child(ui::page_title("users", "Accounts"))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
-                .text_color(muted(0.65)).child("TikTok channels"))
+                .text_color(muted(0.65)).child(format!("{} in workspace", s.accounts.len())))
             .child(button("acc-add-toggle", if s.acc_form_open { "Close" } else { "Add account" }, !s.acc_form_open).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                 app.studio.acc_form_open = !app.studio.acc_form_open;
                 if app.studio.acc_form_open {
@@ -102,16 +102,28 @@ impl PusherApp {
                 cx.notify();
             })));
         let body = self.studio_gate(cx).unwrap_or_else(|| {
-            let cards: Vec<_> = s.accounts.iter().map(|a| self.account_card(a, cx)).collect();
+            let visible = |a: &&AccountView| a.matches_filter(s.network_filter, s.linked_only);
+            let available: Vec<_> = s.available_accounts.iter().filter(visible).collect();
+            let cards: Vec<_> = s.accounts.iter().filter(visible).map(|a| self.account_card(a, cx)).collect();
             div().id("accounts-body").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).overflow_y_scroll()
+                .child(div().flex().flex_none().flex_wrap().gap_2()
+                    .children(["All", "TikTok", "YouTube", "Instagram"].map(|name| {
+                        chip_button(format!("network-{name}").into(), name.into(), s.network_filter == name, tokens::ACCENT)
+                            .on_click(cx.listener(move |a, _, _, c| { a.studio.network_filter = name; c.notify() }))
+                    }))
+                    .child(chip_button("linked-only".into(), "Linked only".into(), s.linked_only, tokens::MINT)
+                        .on_click(cx.listener(|a, _, _, c| { a.studio.linked_only = !a.studio.linked_only; c.notify() }))))
+                .children((available.is_empty() && cards.is_empty() && (s.network_filter != "All" || s.linked_only))
+                    .then(|| note(Tone::Info, "No accounts match these filters.")))
                 .children(s.acc_form_open.then(|| self.account_form(cx)))
-                .children((!s.available_accounts.is_empty()).then(|| {
+                .children((!available.is_empty()).then(|| {
                     div().flex().flex_col().gap_2().flex_none()
                         .child(caption("Link an existing account"))
-                        .children(s.available_accounts.iter().map(|a| {
+                        .children(available.iter().map(|a| {
                             let id = a.id;
                             div().flex().items_center().gap_2()
                                 .child(div().flex_1().min_w_0().truncate().child(a.handle.clone()))
+                                .child(pill(a.platform().0, a.platform().1))
                                 .child(button(SharedString::from(format!("attach-{id}")), "Add to workspace", false)
                                     .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                         app.account_call("workspace.link_account",
@@ -121,7 +133,7 @@ impl PusherApp {
                         }))
                 }))
                 .children(cards)
-                .children((s.accounts.is_empty() && s.available_accounts.is_empty() && !s.acc_form_open).then(|| {
+                .children((s.network_filter == "All" && !s.linked_only && s.accounts.is_empty() && s.available_accounts.is_empty() && !s.acc_form_open).then(|| {
                     ui::glass_card().flex().flex_col().items_center().gap_3().p_6()
                         .child(ui::icon_tile("users", 52.0, tokens::ACCENT))
                         .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
@@ -278,10 +290,14 @@ impl PusherApp {
                 .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(a.handle.clone()))
                 .children(shown_name.clone().map(|n| div().text_size(px(12.0)).text_color(muted(0.75)).truncate().child(n)))
                 .children((!a.note.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.5)).truncate().child(a.note.clone()))))
-            .child(pill("TikTok", tokens::ACCENT))
+            .child(pill(a.platform().0, a.platform().1))
             .child(pill(label, label_hue))
             .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT)));
 
+        if a.network != "tiktok" {
+            return ui::glass_card().flex_none().flex().flex_col().p_3().child(head)
+                .children(open.then(|| note(Tone::Info, "Only TikTok connections are supported right now.")));
+        }
         // Real numbers, only for a linked account.
         let stats = linked.then(|| {
             let stat = |name: &str, n: Option<i64>| div().flex().flex_col().gap(px(1.0)).min_w(px(70.0))
@@ -290,6 +306,15 @@ impl PusherApp {
             let granted_stats = a.scopes.as_deref().is_some_and(|sc| sc.split(',').any(|x| x == "user.info.stats"));
             div().flex().flex_col().gap(px(6.0)).mt(px(8.0))
                 .child(div().flex().flex_wrap().gap(px(18.0)).child(stat("followers", a.followers)).child(stat("following", a.following)).child(stat("likes", a.likes)).child(stat("videos", a.videos)))
+                .children((!a.metrics_scope).then(|| div().flex().flex_wrap().gap_2().items_center()
+                    .child(note(Tone::Info, "Link again to see video numbers"))
+                    .child(button(format!("relink-{id}"), "Link again", false)
+                        .on_click(cx.listener(move |app, _, _, c| {
+                            app.studio.acc_selected = Some(id);
+                            app.studio.acc_key.clear();
+                            app.studio.acc_secret.clear();
+                            c.notify();
+                        })))))
                 .children((!granted_stats).then(|| note(Tone::Info, "Follower numbers were not requested when this account was linked. Link it again with “Follower numbers” on to see them.")))
                 .children(a.stats_at.map(|t| div().text_size(px(11.0)).text_color(muted(0.45)).child(format!("Updated {} ago", ago(crate::studio::now_secs(), t)))))
                 .children(a.relink_soon.then(|| note(Tone::Bad, "TikTok's authorization for this account ends within two weeks. Unlink it and link it again to renew it.")))
@@ -356,6 +381,8 @@ impl PusherApp {
                         .child(div().text_size(px(11.0)).text_color(muted(0.7)).child("What Pusher may do on this account. Turn off anything your TikTok app is not approved for, or TikTok will refuse."))
                         .child(div().flex().flex_wrap().gap(px(10.0)).children(toggles))
                 }))
+                .children((linked && !a.metrics_scope).then(|| note(Tone::Info,
+                    "Disconnect TikTok globally first. This affects every workspace using this account. Then enable Video numbers and link again.")))
                 .children(link_panel)
                 .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                     .children((!linked && ready && link.is_none_or(|l| l.state == "failed")).then(|| {

@@ -12,9 +12,9 @@ S6 "Y implementa lo ultimo de metricas en UI." Follow docs/ui-handoff.md, sectio
 
 ## Tasks
 T1 S1 S4 S5 inline · 26312f5 · sidebar and chat titles. Risk 1/4: stored title, async previews.
-T2 S2 inline · tested · appearance and motion. Risk 1: backward-compatible preference.
-T3 S3 S6 inline · active · account cards and reported post numbers. Risk 2: consent scopes.
-T4 S6 inline · pending · metrics overview and post history. Risk 4: stale results.
+T2 S2 inline · ddb22e5 · appearance and motion. Risk 1: backward-compatible preference.
+T3 S3 S6 inline · tested · account cards and reported post numbers. Risk 2: consent scopes.
+T4 S6 inline · active · metrics overview and post history. Risk 4: stale results.
 T5 S1–S6 verify · pending · focused tests, build and suite.
 
 ## Log
@@ -22,3 +22,4 @@ L1 Los nombres dechats n oson modificables. mejorame la parte esa, haceme cambio
 L2 Original edits preserved in 9e92b55. Integrated local feat/metrics commits. Clone RDD disabled.
 L3 T1 missing rename and timing helpers RED; both tests passed. 7 socket tests sandbox-denied; retry with suite.
 L4 T2 missing preference RED; all 3 appearance tests passed after adding v2 and v1 compatibility.
+L5 T3 RED missing platform and row metrics, 18 flow model tests passed. Linked accounts cannot start OAuth until explicitly disconnected; relink opens guidance, never auto-disconnects.

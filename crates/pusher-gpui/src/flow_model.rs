@@ -32,6 +32,7 @@ pub struct PublishInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantView {
+    pub metrics: Value,
     pub slot_id: Option<i64>,
     pub slot: Option<SlotInfo>,
     pub publish: Option<PublishInfo>,
@@ -98,6 +99,7 @@ pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
     reply["variants"].as_array().into_iter().flatten().filter_map(|v| {
         let brief = v.get("brief").cloned().unwrap_or(Value::Null);
         Some(VariantView {
+            metrics: v["metrics"].clone(),
             id: v.get("id")?.as_i64()?,
             template_id: v.get("template_id")?.as_i64()?,
             title: text(v, "title"),
@@ -309,8 +311,28 @@ pub fn ago(now: i64, then: i64) -> String {
     }
 }
 
+impl AccountView {
+    pub fn matches_filter(&self, network: &str, linked_only: bool) -> bool {
+        (network == "All" || self.network.eq_ignore_ascii_case(network))
+            && (!linked_only || self.auth_state == "linked")
+    }
+
+    pub fn platform(&self) -> (&str, u32) {
+        use crate::tokens::*;
+        match self.network.as_str() {
+            "tiktok" => ("TikTok", SKY_BLUE),
+            "instagram" => ("Instagram", LILAC),
+            "youtube" => ("YouTube", ACCENT_STRONG),
+            "" => ("Unknown", LABEL),
+            other => (other, LABEL),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountView {
+    pub network: String,
+    pub metrics_scope: bool,
     pub id: i64,
     pub handle: String,
     pub note: String,
@@ -331,6 +353,8 @@ pub struct AccountView {
 pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
     reply["accounts"].as_array().into_iter().flatten().filter_map(|a| {
         Some(AccountView {
+            network: text(a, "network").trim().to_ascii_lowercase(),
+            metrics_scope: a["metrics_scope"].as_bool().unwrap_or(false),
             id: a.get("id")?.as_i64()?,
             handle: text(a, "handle"),
             note: text(a, "note"),
@@ -382,8 +406,9 @@ pub fn parse_link(reply: &Value) -> LinkUi {
 
 /// The permission toggles in the link panel, in the order shown:
 /// (daemon scope, label, why it matters, on by default).
-pub const LINK_SCOPES: [(&str, &str, &str, bool); 4] = [
+pub const LINK_SCOPES: [(&str, &str, &str, bool); 5] = [
     ("user.info.stats", "Follower numbers", "Shows followers, likes and videos for the account.", true),
+    ("video.list", "Video numbers", "Read views, likes, comments and shares of public videos.", true),
     ("video.publish", "Publish videos", "Lets Pusher post videos directly. Needs this permission approved on your TikTok app.", true),
     ("video.upload", "Upload drafts", "Sends videos to the TikTok app as drafts you finish there.", false),
     ("user.info.profile", "Profile details", "Username and verification badge.", false),
@@ -644,7 +669,7 @@ mod tests {
     }
 
     fn variant(template_id: i64, status: &str) -> VariantView {
-        VariantView { slot_id: None, slot: None, publish: None, id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+        VariantView { metrics: Value::Null, slot_id: None, slot: None, publish: None, id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
     }
 
     #[test]
@@ -802,9 +827,9 @@ mod tests {
         assert_eq!((f.state.as_str(), f.error.as_deref(), f.url), ("failed", Some("TikTok did not authorize the account: denied"), None));
         assert_eq!(parse_link(&json!({"state": "idle"})).state, "idle");
         let defaults: Vec<bool> = LINK_SCOPES.iter().map(|s| s.3).collect();
-        assert_eq!(chosen_scopes(&defaults), ["user.info.stats", "video.publish"]);
-        assert_eq!(chosen_scopes(&[false, false, false, false]), Vec::<&str>::new(), "basic is added by the daemon");
-        assert_eq!(chosen_scopes(&[true, true, true, true]).len(), 4);
+        assert_eq!(chosen_scopes(&defaults), ["user.info.stats", "video.list", "video.publish"]);
+        assert_eq!(chosen_scopes(&[false, false, false, false, false]), Vec::<&str>::new(), "basic is added by the daemon");
+        assert_eq!(chosen_scopes(&[true, true, true, true, true]).len(), 5);
         assert!(LINK_SCOPES.iter().all(|s| pusher_core::tiktok::SCOPES.contains(&s.0)), "the UI only offers scopes the daemon accepts");
     }
 
@@ -827,7 +852,7 @@ mod tests {
     }
 
     fn variant_with(status: &str, slot: Option<SlotInfo>, publish: Option<PublishInfo>) -> VariantView {
-        VariantView { slot_id: slot.as_ref().map(|_| 1), slot, publish, id: 1, template_id: 1, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+        VariantView { metrics: Value::Null, slot_id: slot.as_ref().map(|_| 1), slot, publish, id: 1, template_id: 1, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
     }
 
     fn slot_info(state: &str, exists: bool) -> SlotInfo {
@@ -875,4 +900,19 @@ mod tests {
         assert_eq!((c.account_id, c.options.len(), c.comment_disabled, c.duet_disabled, c.max_duration_sec), (4, 2, true, false, 300));
         assert!(parse_creator(1, &json!({})).options.is_empty(), "no options means nothing can be chosen");
     }
+}
+
+#[test]
+fn platform_filter_and_numbers_use_daemon_fields() {
+    let rows = parse_accounts(&serde_json::json!({"accounts":[
+        {"id":1,"handle":"@tiktok","network":"youtube","metrics_scope":true},
+        {"id":2,"network":"instagram","auth_state":"linked"},{"id":3,"network":"tiktok"}]}));
+    assert!(rows[0].metrics_scope && rows[0].matches_filter("YouTube", false));
+    assert!(!rows[0].matches_filter("TikTok", false));
+    assert!(rows[1].matches_filter("Instagram", true));
+    assert!(!rows[2].matches_filter("All", true));
+    let variants = parse_variants(&serde_json::json!({"variants":[{"id":2,"template_id":3,"metrics":{"views":0}}]}));
+    assert_eq!(variants[0].metrics["views"], 0);
+    let slots = crate::overview_model::parse_overview(&serde_json::json!({"slots":[{"id":2,"at":3,"metrics":{"views":42}}]}));
+    assert_eq!(slots[0].metrics["views"], 42);
 }
