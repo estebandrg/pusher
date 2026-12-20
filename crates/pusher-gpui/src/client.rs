@@ -11,6 +11,8 @@ const IO_TIMEOUT: Duration = Duration::from_millis(800);
 #[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
+    pub workspace: i64,
+    pub root: PathBuf,
 }
 
 impl DaemonClient {
@@ -23,8 +25,27 @@ impl DaemonClient {
                     .unwrap_or_default();
                 home.join(".local/share/pusher")
             });
+        Self::for_data_dir(data_dir)
+    }
+
+    pub fn for_data_dir(data_dir: PathBuf) -> Self {
         Self {
             socket_path: data_dir.join("pusherd.sock"),
+            workspace: 1,
+            root: data_dir,
+        }
+    }
+
+    pub fn for_workspace(&self, workspace: i64, root: PathBuf) -> Self {
+        Self { socket_path: self.socket_path.clone(), workspace, root }
+    }
+
+    // Keep private UI state out of user-selected media roots.
+    pub fn local_dir(&self) -> PathBuf {
+        if self.workspace == 1 {
+            self.data_dir()
+        } else {
+            self.data_dir().join("workspace-ui").join(self.workspace.to_string())
         }
     }
 
@@ -65,8 +86,13 @@ impl DaemonClient {
     /// A daemon command that takes one JSON object: `ok <json>` becomes the
     /// value, `error: <reason>` becomes the error, anything else is unreadable.
     pub fn call(&self, name: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+        let body = workspace_body(self.workspace, name, body);
         let reply = self.request_timeout(&format!("{name} {body}"), timeout)?;
         parse_reply(&reply)
+    }
+
+    pub fn global_accounts(&self) -> Result<serde_json::Value, String> {
+        parse_reply(&self.request("account.list {}")?)
     }
 
     pub fn ping(&self) -> bool {
@@ -80,6 +106,20 @@ impl DaemonClient {
     pub fn status(&self, id: i64) -> Result<String, String> {
         self.request(&format!("status {id}"))
     }
+}
+
+fn workspace_body(id: i64, name: &str, body: &serde_json::Value) -> serde_json::Value {
+    let mut scoped = body.clone();
+    if name.starts_with("slot.") || matches!(name,
+        "models.test" | "template.create" | "template.list" | "template.get" |
+        "template.analyze" | "variants.generate" | "variants.list" | "variant.set_status" |
+        "variant.schedule" | "variant.unschedule" | "ai.job" | "account.add" |
+        "account.list" | "board.get" | "slots.overview" | "publish.status" |
+        "chat.plan" | "plan.get" | "plan.accept" | "rules.check"
+    ) {
+        scoped["workspace"] = id.into();
+    }
+    scoped
 }
 
 /// `ok <json>` -> the JSON; `error: <reason>` -> the reason.
@@ -103,5 +143,32 @@ mod reply_tests {
         assert_eq!(parse_reply("error: No model is assigned.").unwrap_err(), "No model is assigned.");
         assert!(parse_reply("ok {broken").unwrap_err().contains("unreadable"));
         assert!(parse_reply("pong").unwrap_err().contains("unexpected reply"));
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scopes_campaign_commands_but_not_global_settings() {
+        for command in ["chat.plan", "account.list", "account.add", "slot.add", "plan.accept",
+                        "slots.overview", "template.list", "variants.list", "models.test", "rules.check"] {
+            assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
+        }
+        for command in ["models.get", "models.set", "usage.get", "workspace.list", "account.link_start"] {
+            assert_eq!(workspace_body(7, command, &json!({})), json!({}));
+        }
+    }
+
+    #[test]
+    fn switching_keeps_socket_and_isolates_local_data() {
+        let a = DaemonClient::from_env();
+        let b = a.for_workspace(7, "/tmp/campaign".into());
+        assert_eq!(a.socket_path, b.socket_path);
+        assert_ne!(a.local_dir(), b.local_dir());
+        assert_eq!(a.local_dir(), a.data_dir());
+        assert_eq!(b.root.join("media"), PathBuf::from("/tmp/campaign/media"));
     }
 }

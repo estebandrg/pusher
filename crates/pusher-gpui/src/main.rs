@@ -26,13 +26,14 @@ mod pages;
 mod store;
 mod tokens;
 mod ui;
+mod workspaces;
 
 use client::DaemonClient;
 use gpui::{
     App, Bounds, ClickEvent, Context, CursorStyle, Div, DragMoveEvent, FocusHandle, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Stateful,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, size,
+    div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use layout::{Layout, Panel, Widths};
@@ -165,6 +166,7 @@ impl Render for SplitterPreview {
 }
 
 pub struct PusherApp {
+    spaces: workspaces::Switcher,
     page: Page,
     page_since: Instant,
     nav: Tween,
@@ -214,8 +216,15 @@ pub struct PusherApp {
 impl PusherApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let client = DaemonClient::from_env();
+        let active = workspaces::Space::restore(&client);
+        Self::in_space(active, cx)
+    }
+
+    fn in_space(active: workspaces::Space, cx: &mut Context<Self>) -> Self {
+        let client = DaemonClient::from_env().for_workspace(active.id, active.root.clone());
+        let library = client.root.join("media");
         let now = Instant::now();
-        let mut store = Store::load(client.data_dir().join("ui-sessions.json"));
+        let mut store = Store::load(client.local_dir().join("ui-sessions.json"));
         let current = store
             .ordered_ids()
             .first()
@@ -223,11 +232,12 @@ impl PusherApp {
             .unwrap_or_else(|| store.create(GREETING, now_secs()));
         let messages = Self::load_messages(&store, current, now);
         let appearance_path = client.data_dir().join("appearance.conf");
-        let channel_schedule = channel_schedule::ChannelSchedule::load(client.data_dir().join("channel-schedule.json"), cx);
+        let channel_schedule = channel_schedule::ChannelSchedule::load(client.local_dir().join("channel-schedule.json"), cx);
         let decisions = decisions::Decisions::new(cx, &client.data_dir());
         let studio = studio::Studio::new(cx);
         let overview = calendar_page::Overview::new(cx);
         let mut app = Self {
+            spaces: workspaces::Switcher::new(active, cx),
             page: Page::Chat,
             page_since: now,
             nav: Tween::new(0.0, now, Duration::from_millis(340)),
@@ -271,7 +281,7 @@ impl PusherApp {
             focus_mode: false,
             widths: Widths::default(),
             splitter_press_x: 0.0,
-            media: drawer::MediaDrawer::new(cx),
+            media: drawer::MediaDrawer::new(library, cx),
         };
 
         let ping_client = app.client.clone();
@@ -609,11 +619,11 @@ impl PusherApp {
                     Some((library, paths)) => {
                         let project = media::prepare(&library, &paths).map_err(|e| format!("prepare media: {e}"))?;
                         // Keep in-progress or failed renderer output out of the library.
-                        (project, c.data_dir().join("renders"), format!("ui-media-{}.mp4", ts.as_nanos()))
+                        (project, c.root.join("renders"), format!("ui-media-{}.mp4", ts.as_nanos()))
                     }
                     None => {
                         let project = sample.ok_or("sample project not found (set PUSHER_SAMPLE_PROJECT)")?;
-                        (PathBuf::from(project), c.data_dir().join("renders"), format!("ui-sample-{}.mp4", ts.as_secs()))
+                        (PathBuf::from(project), c.root.join("renders"), format!("ui-sample-{}.mp4", ts.as_secs()))
                     }
                 };
                 std::fs::create_dir_all(&out_dir).map_err(|e| format!("renders dir: {e}"))?;
@@ -1200,37 +1210,7 @@ impl PusherApp {
                     .min_w_0()
                     .items_center()
                     .gap(px(7.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(rgb(tokens::FIELD))
-                            .border_1()
-                            .border_color(rgb(tokens::PANEL_BORDER))
-                            .child(
-                                div()
-                                    .size(px(24.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.0))
-                                    .bg(linear_gradient(
-                                        135.0,
-                                        linear_color_stop(rgb(tokens::ACCENT), 0.0),
-                                        linear_color_stop(rgb(tokens::ACCENT_STRONG), 1.0),
-                                    ))
-                                    .child(ui::icon("pusher-mark", 20.0, rgb(tokens::BG))),
-                            )
-                            .children((vw >= 525.0).then(|| div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Pusher"))),
-                    )
+                    .child(self.workspace_trigger(vw, cx))
                     .child(self.studio_pulse(vw < 800.0, cx))
                     .child(self.icon_button("tb-new", "plus", false, now, cx, move |this, cx| {
                         if vw < layout::MEDIA_INLINE_MIN && !this.focus_mode {
@@ -1657,6 +1637,7 @@ impl Render for PusherApp {
                 (self.notif_open || notif_m > 0.01).then(|| self.notifications(notif_m, now, cx)),
             )
             .children(self.settings_open.then(|| self.settings(vw, cx)))
+            .children(self.spaces.open.then(|| self.workspace_menu(vw, vh, cx)))
     }
 }
 

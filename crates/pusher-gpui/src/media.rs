@@ -7,10 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-pub fn library_dir() -> PathBuf {
-    crate::client::DaemonClient::from_env().data_dir().join("media")
-}
-
 #[derive(Clone, Copy)]
 enum Kind {
     Image,

@@ -17,11 +17,11 @@ pub(crate) struct MediaDrawer {
 }
 
 impl MediaDrawer {
-    pub fn new(cx: &mut Context<PusherApp>) -> Self {
+    pub fn new(library: PathBuf, cx: &mut Context<PusherApp>) -> Self {
         Self {
             open: false,
             selected: Vec::new(),
-            library: media::library_dir(),
+            library,
             entries: Vec::new(),
             query: String::new(),
             focus: cx.focus_handle().tab_stop(true),

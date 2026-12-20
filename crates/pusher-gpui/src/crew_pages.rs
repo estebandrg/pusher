@@ -98,8 +98,23 @@ impl PusherApp {
             let cards: Vec<_> = s.accounts.iter().map(|a| self.account_card(a, cx)).collect();
             div().id("accounts-body").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).overflow_y_scroll()
                 .children(s.acc_form_open.then(|| self.account_form(cx)))
+                .children((!s.available_accounts.is_empty()).then(|| {
+                    div().flex().flex_col().gap_2().flex_none()
+                        .child(caption("Link an existing account"))
+                        .children(s.available_accounts.iter().map(|a| {
+                            let id = a.id;
+                            div().flex().items_center().gap_2()
+                                .child(div().flex_1().min_w_0().truncate().child(a.handle.clone()))
+                                .child(button(SharedString::from(format!("attach-{id}")), "Add to workspace", false)
+                                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                        app.account_call("workspace.link_account",
+                                            json!({"workspace":app.client.workspace,"account":id}),
+                                            "Add to workspace", |_| {}, cx);
+                                    })))
+                        }))
+                }))
                 .children(cards)
-                .children((s.accounts.is_empty() && !s.acc_form_open).then(|| {
+                .children((s.accounts.is_empty() && s.available_accounts.is_empty() && !s.acc_form_open).then(|| {
                     div().flex().flex_col().items_start().gap(px(8.0)).p(px(12.0))
                         .child(div().text_size(px(13.0)).child("No accounts yet."))
                         .child(div().text_size(px(12.5)).text_color(muted(0.65)).child("Add the TikTok channels you publish to. Each one gets its own place in the calendar, and its own connection card."))
@@ -309,14 +324,14 @@ impl PusherApp {
                     .children(linked.then(|| button(SharedString::from(format!("acc-refresh-{id}")), "Refresh numbers", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         app.account_call("account.refresh_profile", json!({ "id": id }), "Refresh", |_| {}, cx);
                     }))))
-                    .children(linked.then(|| button(SharedString::from(format!("acc-unlink-{id}")), "Unlink", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    .children(linked.then(|| button(SharedString::from(format!("acc-unlink-{id}")), "Disconnect TikTok globally", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         app.account_call("account.unlink", json!({ "id": id }), "Unlink", |_| {}, cx);
                     }))))
                     .child(div().flex_1())
-                    .child(button(SharedString::from(format!("acc-del-{id}")), if confirming { "Click again to remove" } else { "Remove account" }, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    .child(button(SharedString::from(format!("acc-del-{id}")), if confirming { "Click again to remove" } else { "Remove from workspace" }, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         if app.studio.acc_confirm == Some(id) {
                             app.studio.acc_confirm = None;
-                            app.account_call("account.remove", json!({ "id": id }), "Remove account", |a| a.studio.acc_selected = None, cx);
+                            app.account_call("workspace.unlink_account", json!({ "workspace": app.client.workspace, "account": id }), "Remove from workspace", |a| a.studio.acc_selected = None, cx);
                         } else {
                             app.studio.acc_confirm = Some(id);
                             cx.notify();

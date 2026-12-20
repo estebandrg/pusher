@@ -74,6 +74,7 @@ pub(crate) struct Studio {
     media_selected: Option<std::path::PathBuf>,
     board: Vec<BoardColumn>,
     accounts: Vec<AccountView>,
+    available_accounts: Vec<AccountView>,
     acc_form_open: bool,
     acc_handle: String,
     acc_note: String,
@@ -147,6 +148,7 @@ impl Studio {
             media_selected: std::env::var_os("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
             board: vec![],
             accounts: vec![],
+            available_accounts: vec![],
             acc_form_open: false,
             acc_handle: String::new(),
             acc_note: String::new(),
@@ -286,14 +288,15 @@ impl PusherApp {
                     let offset = i64::from(jiff::Zoned::now().offset().seconds());
                     let daily = client.call("usage.daily", &json!({ "since": crate::studio::now_secs() - 14 * 86_400, "offset": offset }), SHORT)?;
                     let accounts = client.call("account.list", &json!({}), SHORT)?;
+                    let global = client.global_accounts()?;
                     let board = client.call("board.get", &json!({}), SHORT)?;
-                    Ok::<_, String>((models, templates, variants, usage, daily, accounts, board))
+                    Ok::<_, String>((models, templates, variants, usage, daily, accounts, global, board))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.studio;
                 match result {
-                    Ok((models, templates, variants, usage, daily, accounts, board)) => {
+                    Ok((models, templates, variants, usage, daily, accounts, global, board)) => {
                         s.roles = parse_roles(&models);
                         s.providers = parse_providers(&models);
                         s.assignments = parse_assignments(&models);
@@ -302,6 +305,9 @@ impl PusherApp {
                         s.usage = parse_usage(&usage);
                         s.daily = parse_daily(&daily);
                         s.accounts = parse_accounts(&accounts);
+                        s.available_accounts = parse_accounts(&global).into_iter()
+                            .filter(|a| !s.accounts.iter().any(|linked| linked.id == a.id))
+                            .collect();
                         s.board = parse_board(&board);
                         for (i, (role, _)) in s.roles.iter().enumerate().take(3) {
                             if let (Some(a), false) = (s.assignments.iter().find(|a| &a.role == role), s.model_dirty[i]) {

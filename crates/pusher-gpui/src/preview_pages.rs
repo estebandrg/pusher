@@ -35,7 +35,7 @@ impl PusherApp {
             return;
         }
         self.studio.thumbing = true;
-        let dir = self.client.data_dir().join("thumbs");
+        let dir = self.client.local_dir().join("thumbs");
         cx.spawn(async move |this, cx| {
             for p in todo {
                 let (d, src) = (dir.clone(), p.clone());
