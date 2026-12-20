@@ -207,6 +207,10 @@ fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, publish_id: &s
                 let s = lock(store);
                 let _ = s.set_publish(id, "complete", None, None, false, now);
                 let _ = s.begin_post_tracking(id, now, now + crate::metrics::post_check_delay(0), &ids);
+                // A SELF_ONLY post never becomes public: no ids will come, so it is private at once.
+                if ids.is_empty() && s.get_publish(id).ok().flatten().is_some_and(|p| p.privacy == "SELF_ONLY") {
+                    let _ = s.mark_post_private(id);
+                }
                 let _ = s.transition_slot(slot_id, SlotState::Published, Some(&format!("Published on TikTok ({publish_id}).")));
                 let _ = s.sync_variants_from_slots();
                 return done();
@@ -670,7 +674,7 @@ mod tests {
         let e = env(METRICS_SCOPE);
         let (slot, _) = ready_slot(&e, 1 << 20);
         e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
-        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        start(&e.store, slot, opts("MUTUAL_FOLLOW_FRIENDS"), crate::scheduler::unix_now()).unwrap();
         let t0 = wait_publish(&e, slot, "complete").updated_at;
         assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("pending".to_string(), vec![])), "complete, but not public yet: not an error");
         let base = asked(&e);
@@ -692,6 +696,32 @@ mod tests {
         assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("public".to_string(), vec![705])));
         crate::metrics::follow_posts(&e.store, t0 + 100_000);
         assert_eq!(asked(&e), base + 3, "once public it is not asked again");
+    }
+
+    // S2 (L6)
+    #[test]
+    fn a_self_only_publish_without_ids_is_private_at_once_and_never_measured_while_others_still_follow_up() {
+        let e = env(METRICS_SCOPE);
+        long_tokens(e.account, "act.pub", METRICS_SCOPE, crate::scheduler::unix_now());
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        let t0 = wait_publish(&e, slot, "complete").updated_at;
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("private".to_string(), vec![])), "private at once, not after 72 h");
+        assert!(lock(&e.store).pending_posts_due(i64::MAX).unwrap().is_empty(), "nothing to follow up");
+        let base = asked(&e);
+        assert_eq!(crate::metrics::follow_posts(&e.store, t0 + 3600), 0);
+        assert_eq!(asked(&e), base, "TikTok is not asked about it again");
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, t0 + 2 * 86_400), 0);
+        assert_eq!(queries(&e), 0, "never measured");
+        let s = lock(&e.store);
+        assert!(s.metrics_state(e.account).unwrap().is_none_or(|m| m.error.is_none()), "never an error");
+        assert_eq!(s.get_account(e.account).unwrap().unwrap().auth_state, "linked");
+        drop(s);
+        // Another privacy still waits for its ids, up to 72 h.
+        let (public, publish) = seed_post(&e, e.account, "@cuenta", t0, &[]);
+        lock(&e.store).set_publish(publish, "complete", None, None, false, t0).unwrap();
+        assert_eq!(lock(&e.store).slot_posts(public).unwrap().unwrap().0, "pending", "PUBLIC_TO_EVERYONE keeps the 72 h follow-up");
     }
 
     // S2

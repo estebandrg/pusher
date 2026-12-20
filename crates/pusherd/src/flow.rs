@@ -201,17 +201,19 @@ pub fn analyze_prompt(t: &Template) -> String {
     )
 }
 
-pub fn variants_prompt(t: &Template, analysis: &Value, count: u64) -> String {
+pub fn variants_prompt(t: &Template, analysis: &Value, count: u64, learned: Option<&str>) -> String {
+    let learned = learned.map(|b| format!("{b}\n\n")).unwrap_or_default();
     format!(
         "You write variants of short vertical videos for a social marketing tool.\n\n\
          Template: {name}\nAnalysis (follow its structure, style and rules):\n{analysis}\n\n\
-         Media you may use (use ONLY these exact file names in \"media\"):\n{media}\n\n\
+         Media you may use (use ONLY these exact file names in \"media\"):\n{media}\n\n{learned}\
          Write exactly {count} variants. Each must differ from the others in hook and structure, so the same content is not \
          posted twice on one account. For each: a short title, the opening hook, the beats in order, an optional caption, \
          and the media it uses.",
         name = t.name,
         analysis = analysis,
         media = media_lines(&t.media),
+        learned = learned,
     )
 }
 
@@ -281,7 +283,11 @@ pub fn run_variants(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id:
         let t = lock(store).get_template(template_id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
         let analysis = t.analysis.clone().ok_or("Analyse the template first.")?;
         let a = assignment_for(store, Role::VariantWriter)?;
-        let value = run_recorded(store, runner, &a, a.role.as_str(), &variants_prompt(&t, &analysis, count), &variants_schema(), "template", Some(template_id), now())
+        let learned = {
+            let s = lock(store);
+            s.template_workspace(template_id).ok().flatten().and_then(|ws| crate::metrics::what_worked(&s, ws))
+        };
+        let value = run_recorded(store, runner, &a, a.role.as_str(), &variants_prompt(&t, &analysis, count, learned.as_deref()), &variants_schema(), "template", Some(template_id), now())
             .map_err(|e| e.to_string())?;
         let items: Vec<(String, Value)> = value["variants"]
             .as_array()
@@ -1004,7 +1010,7 @@ mod tests {
         assert!(p.contains("fast cuts, no voice") && p.contains("clip a.mp4 (video)") && p.contains("beat.mp3 (audio)"));
         assert!(p.contains("cannot open them") && p.contains("assumptions"));
         assert!(!p.contains("/m/"), "full paths are not sent");
-        let v = variants_prompt(&t, &analysis(), 4);
+        let v = variants_prompt(&t, &analysis(), 4, None);
         assert!(v.contains("exactly 4 variants") && v.contains("Fast montage") && v.contains("ONLY these exact file names"));
         assert!(models::check_shape(&analysis(), &analysis_schema()).is_ok());
     }
@@ -1861,6 +1867,58 @@ mod tests {
             st.add_video_snapshot(post, *at, *views, *likes, *comments, *shares).unwrap();
         }
         (variant, slot)
+    }
+
+    // S7
+    #[test]
+    fn the_planner_prompt_carries_what_worked_once_three_posts_are_measured_and_not_before() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, fake, account, variants, dir) = plan_env("learn-plan", vec![plan_reply("a", &[]), plan_reply("b", &[])]);
+        let t = lock(&s).get_variant(variants[0]).unwrap().unwrap().template_id;
+        let t0 = 1_800_000_000;
+        for (i, views) in [(1, 120), (2, 80)] {
+            measured(&s, DEFAULT_WORKSPACE, t, &format!("Hit{i}"), (account, "@cuenta"), 18, t0, i, &[(t0 + 86_400, views, 0, 0, 0)]);
+        }
+        run_plan_job(&s, &fake, "UTC");
+        assert!(!fake.seen.lock().unwrap()[0].2.contains("What worked so far"), "two measured posts: nothing added");
+        measured(&s, DEFAULT_WORKSPACE, t, "Hit3", (account, "@cuenta"), 9, t0, 3, &[(t0 + 86_400, 300, 0, 0, 0)]);
+        run_plan_job(&s, &fake, "UTC");
+        let prompt = fake.seen.lock().unwrap()[1].2.clone();
+        assert!(prompt.contains("What worked so far") && prompt.contains("\"Hit3\": 300 views") && prompt.contains("- @cuenta: 09:00 300 views (1 post), 18:00 100 views (2 posts)"), "{prompt}");
+        assert!(prompt.find("What worked so far") < prompt.find("Rules the owner stated"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S7
+    #[test]
+    fn the_variant_writer_prompt_carries_what_worked_of_the_templates_own_workspace() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("learn-variants");
+        assign(&s, Role::VariantWriter, Provider::Claude, "sonnet");
+        let reply = || Ok(json!({"variants": [{"title": "New", "hook": "h", "beats": ["a"]}]}));
+        let fake = Fake::new(vec![reply(), reply(), reply()]);
+        let b = new_ws(&s, &fake, "B");
+        let tb = lock(&s).create_template(b, "Other template", "", &[], 1).unwrap();
+        lock(&s).set_template_state(t, "analyzed", Some(&analysis()), None, 2).unwrap();
+        lock(&s).set_template_state(tb, "analyzed", Some(&analysis()), None, 2).unwrap();
+        let generate = |template: i64, ws: i64| {
+            let job = call(&s, &fake, "variants.generate", json!({"template_id": template, "count": 1, "workspace": ws})).unwrap()["job"].as_i64().unwrap();
+            assert_eq!(wait_job(&s, job).state, "done");
+        };
+        let t0 = 1_800_000_000;
+        for (i, views) in [(1, 40), (2, 70)] {
+            measured(&s, DEFAULT_WORKSPACE, t, &format!("Old{i}"), (account, "@cuenta"), 20, t0, i, &[(t0 + 86_400, views, 0, 0, 0)]);
+        }
+        generate(t, DEFAULT_WORKSPACE);
+        assert!(!fake.seen.lock().unwrap()[0].2.contains("What worked so far"), "two measured posts: nothing added");
+        measured(&s, DEFAULT_WORKSPACE, t, "Old3", (account, "@cuenta"), 20, t0, 3, &[(t0 + 86_400, 190, 0, 0, 0)]);
+        generate(t, DEFAULT_WORKSPACE);
+        let prompt = fake.seen.lock().unwrap()[1].2.clone();
+        assert!(prompt.contains("What worked so far") && prompt.contains("\"Old3\": 190 views") && prompt.contains("- @cuenta: 20:00 100 views (3 posts)"), "{prompt}");
+        assert!(prompt.find("What worked so far") < prompt.find("Write exactly 1 variants"));
+        generate(tb, b);
+        assert!(!fake.seen.lock().unwrap()[2].2.contains("What worked so far"), "another workspace's template does not get these numbers");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // S6

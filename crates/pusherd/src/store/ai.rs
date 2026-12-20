@@ -246,6 +246,11 @@ impl Store {
 
     const TEMPLATE_COLUMNS: &'static str = "id, name, notes, media, status, analysis, error, created_at";
 
+    /// The workspace a template belongs to.
+    pub fn template_workspace(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row("SELECT workspace_id FROM templates WHERE id = ?1", [id], |r| r.get(0)).optional()
+    }
+
     pub fn get_template(&self, id: i64) -> rusqlite::Result<Option<Template>> {
         let sql = format!("SELECT {} FROM templates WHERE id = ?1", Self::TEMPLATE_COLUMNS);
         self.conn.query_row(&sql, [id], Self::template_from).optional()
