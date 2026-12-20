@@ -5,6 +5,9 @@
 use super::Store;
 use rusqlite::{OptionalExtension, params};
 
+/// The longest error text kept per account.
+const ERROR_MAX_CHARS: usize = 300;
+
 pub(super) const SCHEMA: &str = "
 -- One row per completed publish whose post ids are being looked for.
 -- visibility: pending (not public yet), public (ids known), private (never became public).
@@ -286,8 +289,20 @@ impl Store {
         Ok(())
     }
 
-    /// A refresh failed: keep why, and when it may be tried again.
+    /// Something asked of TikTok for this account worked: forget the error, keep the rest.
+    pub fn metrics_clear_error(&self, account_id: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE metrics_accounts SET error = NULL, error_at = NULL WHERE account_id = ?1", [account_id])?;
+        Ok(())
+    }
+
+    /// Whether the slot has a completed publish (tracked for post ids or not).
+    pub fn slot_has_completed_publish(&self, slot_id: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM publishes WHERE slot_id = ?1 AND status = 'complete')", [slot_id], |r| r.get(0))
+    }
+
+    /// A refresh failed: keep why (at most 300 characters), and when it may be tried again.
     pub fn metrics_failed(&self, account_id: i64, now: i64, error: &str, retry_at: i64) -> rusqlite::Result<()> {
+        let error: String = error.chars().take(ERROR_MAX_CHARS).collect();
         self.conn.execute(
             "INSERT INTO metrics_accounts (account_id, error, error_at, retry_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(account_id) DO UPDATE SET error = ?2, error_at = ?3, retry_at = ?4",
@@ -399,5 +414,15 @@ mod tests {
         assert_eq!(s.metrics_state(1).unwrap(), Some(MetricsState { last_ok_at: None, error: Some("still no".into()), error_at: Some(30), retry_at: 40 }));
         s.metrics_ok(1, 50).unwrap();
         assert_eq!(s.metrics_state(1).unwrap(), Some(MetricsState { last_ok_at: Some(50), error: None, error_at: None, retry_at: 0 }));
+    }
+
+    // S3 (L7)
+    #[test]
+    fn the_stored_error_is_cut_to_300_characters_on_a_char_boundary() {
+        let s = Store::open_in_memory().unwrap();
+        s.metrics_failed(1, 10, &"é".repeat(1000), 20).unwrap();
+        assert_eq!(s.metrics_state(1).unwrap().unwrap().error, Some("é".repeat(300)));
+        s.metrics_failed(1, 11, "short", 21).unwrap();
+        assert_eq!(s.metrics_state(1).unwrap().unwrap().error.as_deref(), Some("short"));
     }
 }

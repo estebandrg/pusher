@@ -34,3 +34,4 @@ L3 (user): "Ok, sigue entonces."
 L4 (research, developers.tiktok.com): video query = `POST https://open.tiktokapis.com/v2/video/query/`, scope `video.list`, up to 20 video ids, fields include like_count, comment_count, share_count, view_count. Post status `publicaly_available_post_id` "Returned only after the post is published for public viewing and has passed TikTok's moderation." Scope `video.list` = "Read a user's public videos on TikTok". So private (unaudited) posts have no per-video metrics.
 L5: Branch `feat/metrics` from `feat/workspaces` in worktree `/home/admin/projects/pusher-workspaces`. GUI out of scope, as for workspaces.
 L6 (parent decision): SELF_ONLY publishes are private at once; no 72 h follow-up.
+L7 (verify): S1-S7 pass, no blockers. Fixed advisories: untracked visibility, follow_posts error cleared on success, retry_at clamped after clock rewind, error text bounded to 300 chars. Kept by spec: a post with no answer during 72 h stays private.

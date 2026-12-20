@@ -371,10 +371,15 @@ mod tests {
             }
         } else if first.starts_with("POST /v2/post/publish/status/fetch/") {
             g.statuses_asked += 1;
+            let bearer = header("authorization").unwrap_or_default().trim_start_matches("Bearer ").to_owned();
             let next = if g.script.is_empty() { "PROCESSING_UPLOAD".to_owned() } else if g.script.len() > 1 { g.script.remove(0) } else { g.script[0].clone() };
             let (state, reason) = next.split_once(':').map_or((next.as_str(), None), |(a, b)| (a, Some(b)));
             let ids = if state == "PUBLISH_COMPLETE" { g.post_ids.clone() } else { vec![] };
-            json_reply(json!({"data": {"status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
+            if g.bad_tokens.contains(&bearer) {
+                json_reply(json!({"data": {}, "error": {"code": "access_token_invalid", "message": "The access token is invalid or not found in the request."}}))
+            } else {
+                json_reply(json!({"data": {"status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
+            }
         } else if first.starts_with("POST /v2/video/query/") {
             let bearer = header("authorization").unwrap_or_default().trim_start_matches("Bearer ").to_owned();
             let asked: Vec<String> = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["filters"]["video_ids"].as_array().map(|l| l.iter().map(|x| x.as_str().unwrap_or("?").to_owned()).collect())).unwrap_or_default();
@@ -873,6 +878,43 @@ mod tests {
         assert_eq!(s.slot_snapshots(bad_slot).unwrap().len(), 1);
         let healed = s.metrics_state(e.account).unwrap().unwrap();
         assert_eq!((healed.error, healed.retry_at, healed.last_ok_at), (None, 0, Some(later)));
+    }
+
+    // S2 (L7)
+    #[test]
+    fn an_error_from_following_posts_is_cleared_by_a_later_follow_that_worked() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.bad", METRICS_SCOPE, t0);
+        e.tt.state.lock().unwrap().bad_tokens = vec!["act.bad".into()];
+        seed_post(&e, e.account, "@cuenta", t0, &[]);
+        lock(&e.store).link_account(DEFAULT_WORKSPACE, e.account).unwrap();
+        crate::metrics::follow_posts(&e.store, t0 + 60);
+        let error_of = |e: &Env| crate::metrics::overview(&lock(&e.store), DEFAULT_WORKSPACE, None).unwrap()["accounts"][0]["error"].clone();
+        assert!(error_of(&e).is_string(), "the failure is reported: {}", error_of(&e));
+        e.tt.state.lock().unwrap().bad_tokens.clear();
+        crate::metrics::follow_posts(&e.store, t0 + 60 + 300);
+        assert_eq!(error_of(&e), serde_json::Value::Null);
+    }
+
+    // S3 (L7)
+    #[test]
+    fn a_retry_time_further_away_than_the_back_off_after_a_clock_rewind_is_not_waited_for() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.pub", METRICS_SCOPE, t0);
+        seed_post(&e, e.account, "@cuenta", t0, &[51]);
+        let back = crate::metrics::FAILURE_BACKOFF_SECS;
+        // Each case is on a later milestone (1 h, 6 h, 24 h), so a measure taken is due again.
+        let now = t0 + 3600;
+        lock(&e.store).metrics_failed(e.account, now + 10 * 86_400, "boom", now + 10 * 86_400 + back).unwrap();
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now), 1, "ten days ahead is not a real back-off");
+        let now = t0 + 6 * 3600;
+        lock(&e.store).metrics_failed(e.account, now, "boom", now + back + 1).unwrap();
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now), 1, "one second beyond the back-off is still too far");
+        let now = t0 + 24 * 3600;
+        lock(&e.store).metrics_failed(e.account, now, "boom", now + back).unwrap();
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now), 0, "a real back-off is kept");
     }
 
     // S4
