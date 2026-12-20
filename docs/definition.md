@@ -76,7 +76,12 @@ Views:
 - Use official OAuth per account; no browser automation (ban risk).
 - AI-generated content must be labeled per platform rules.
 - Account metrics (followers, views) depend on what the platform API exposes
-  and its scopes; to be verified per platform.
+  and its scopes; to be verified per platform. On TikTok, account numbers come
+  from `user.info.stats` and per-video numbers (views, likes, comments, shares)
+  from the `video.list` scope, which an account must be linked with. TikTok only
+  reports a post's id once the post is public and moderated, so posts made by an
+  unaudited app (private only) have no per-video metrics. Not verified against
+  TikTok itself.
 - HyperFrames needs Node 22.19+, FFmpeg and headless Chrome; rendering speed
   on this machine has to be measured.
 

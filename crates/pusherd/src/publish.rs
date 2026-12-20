@@ -28,7 +28,7 @@ fn describe(e: &ApiError) -> String {
     }
 }
 
-fn api_json(url: &str, access: &str, json: &str, allow_http: bool) -> Result<String, CallError> {
+pub(crate) fn api_json(url: &str, access: &str, json: &str, allow_http: bool) -> Result<String, CallError> {
     let config = tt::curl_request(url, "POST", Some(access), Body::Json(json), allow_http).map_err(CallError::Transport)?;
     let (code, body) = curl(&config).map_err(CallError::Transport)?;
     if code >= 500 {
@@ -197,21 +197,26 @@ fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, publish_id: &s
         };
         let ep = endpoints();
         let body = serde_json::json!({"publish_id": publish_id}).to_string();
-        let state = api_json(&ep.publish_status, &stored.access_token, &body, ep.allow_http).map_err(|e| e.to_string()).and_then(|b| tt::parse_post_status(&b).map_err(|e| describe(&e)));
+        let state = api_json(&ep.publish_status, &stored.access_token, &body, ep.allow_http).map_err(|e| e.to_string()).and_then(|b| {
+            let state = tt::parse_post_status(&b).map_err(|e| describe(&e))?;
+            // The post ids may come with the completion, or later (see `metrics::follow_posts`).
+            Ok((state, tt::parse_post_ids(&b).unwrap_or_default()))
+        });
         match state {
-            Ok(PostState::Complete) => {
+            Ok((PostState::Complete, ids)) => {
                 let s = lock(store);
                 let _ = s.set_publish(id, "complete", None, None, false, now);
+                let _ = s.begin_post_tracking(id, now, now + crate::metrics::post_check_delay(0), &ids);
                 let _ = s.transition_slot(slot_id, SlotState::Published, Some(&format!("Published on TikTok ({publish_id}).")));
                 let _ = s.sync_variants_from_slots();
                 return done();
             }
-            Ok(PostState::Failed(reason)) => {
+            Ok((PostState::Failed(reason), _)) => {
                 let (text, retry) = tt::explain_failure(&reason);
                 fail(store, id, &text, retry);
                 return done();
             }
-            Ok(PostState::Draft) | Ok(PostState::Processing(_)) => {}
+            Ok((PostState::Draft, _)) | Ok((PostState::Processing(_), _)) => {}
             // A refusal from TikTok ends it; a network hiccup is retried.
             Err(e) if e.contains("Could not reach") || e.contains("HTTP 5") => {}
             Err(e) => {
@@ -259,6 +264,14 @@ mod tests {
         upload_sum: u64,
         statuses_asked: u32,
         base: String,
+        /// `publicaly_available_post_id` in every PUBLISH_COMPLETE answer.
+        post_ids: Vec<i64>,
+        /// Bearer tokens `/v2/video/query/` refuses.
+        bad_tokens: Vec<String>,
+        /// Video ids `/v2/video/query/` does not return (private, deleted).
+        hidden: Vec<i64>,
+        /// One entry per `/v2/video/query/` request: (query string, ids asked, bearer token).
+        video_queries: Vec<(String, Vec<String>, String)>,
     }
 
     struct Server {
@@ -356,7 +369,24 @@ mod tests {
             g.statuses_asked += 1;
             let next = if g.script.is_empty() { "PROCESSING_UPLOAD".to_owned() } else if g.script.len() > 1 { g.script.remove(0) } else { g.script[0].clone() };
             let (state, reason) = next.split_once(':').map_or((next.as_str(), None), |(a, b)| (a, Some(b)));
-            json_reply(json!({"data": {"status": state, "fail_reason": reason}, "error": {"code": "ok", "message": ""}}))
+            let ids = if state == "PUBLISH_COMPLETE" { g.post_ids.clone() } else { vec![] };
+            json_reply(json!({"data": {"status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
+        } else if first.starts_with("POST /v2/video/query/") {
+            let bearer = header("authorization").unwrap_or_default().trim_start_matches("Bearer ").to_owned();
+            let asked: Vec<String> = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["filters"]["video_ids"].as_array().map(|l| l.iter().map(|x| x.as_str().unwrap_or("?").to_owned()).collect())).unwrap_or_default();
+            g.video_queries.push((first.clone(), asked.clone(), bearer.clone()));
+            let tick = g.video_queries.len() as i64;
+            if g.bad_tokens.contains(&bearer) {
+                json_reply(json!({"data": {}, "error": {"code": "access_token_invalid", "message": "The access token is invalid or not found in the request."}}))
+            } else if asked.len() > 20 {
+                json_reply(json!({"data": {}, "error": {"code": "invalid_params", "message": "too many video ids"}}))
+            } else {
+                // Numbers grow with every request, so a second snapshot differs from the first.
+                let videos: Vec<Value> = asked.iter().filter_map(|id| id.parse::<i64>().ok()).filter(|id| !g.hidden.contains(id)).map(|id| {
+                    json!({"id": id.to_string(), "create_time": 1_700_000_000, "view_count": 1000 * tick + id % 1000, "like_count": 10 * tick, "comment_count": 2 * tick, "share_count": tick})
+                }).collect();
+                json_reply(json!({"data": {"videos": videos, "cursor": 0, "has_more": false}, "error": {"code": "ok", "message": ""}}))
+            }
         } else {
             (404, "{}".into())
         };
@@ -578,5 +608,254 @@ mod tests {
         resume_processing(&e.store); // a second call does not start a second follower
         wait_publish(&e, slot, "complete");
         assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
+    }
+    // ------------------------------------------------------------- metrics --
+
+    const METRICS_SCOPE: &str = "user.info.basic,user.info.stats,video.list,video.publish";
+
+    /// Tokens good for months, so a test can move `now` far ahead without renewals.
+    fn long_tokens(account: i64, token: &str, scope: &str, base: i64) {
+        tiktok::save_tokens(account, &Stored { access_token: token.into(), refresh_token: "rft".into(), open_id: "o".into(), scope: scope.into(), access_expires_at: base + 100 * 86_400, refresh_expires_at: base + 200 * 86_400 }).unwrap();
+    }
+
+    /// Another linked account with its own token.
+    fn other_account(e: &Env, handle: &str, token: &str, scope: &str, base: i64) -> i64 {
+        let id = lock(&e.store).add_account(handle, "", 0, 1).unwrap();
+        crate::flow::write_private(&crate::flow::oauth_file(id).unwrap(), &json!({"client_key": "K", "client_secret": "S"}).to_string()).unwrap();
+        lock(&e.store).set_linked(id, &pusher_core::tiktok::Profile { open_id: format!("o-{id}"), ..Default::default() }, scope, base).unwrap();
+        long_tokens(id, token, scope, base);
+        id
+    }
+
+    /// A publish of `handle` that completed at `t0`; `ids` are the post ids TikTok gave with it.
+    fn seed_post(e: &Env, account: i64, handle: &str, t0: i64, ids: &[i64]) -> (i64, i64) {
+        let mut s = lock(&e.store);
+        let slot = s.add_slot(DEFAULT_WORKSPACE, &NewSlot { account: handle.into(), at: t0, local_hour: 12, title: "t".into(), project_dir: e.dir.clone(), output: e.dir.join("x.mp4") }).unwrap();
+        let publish = s.begin_publish(slot, account, "PUBLIC_TO_EVERYONE", "", t0).unwrap();
+        s.set_publish(publish, "complete", Some(&format!("v_pub~{publish}")), None, false, t0).unwrap();
+        s.begin_post_tracking(publish, t0, t0 + 60, ids).unwrap();
+        (slot, publish)
+    }
+
+    fn asked(e: &Env) -> u32 {
+        e.tt.state.lock().unwrap().statuses_asked
+    }
+
+    fn queries(e: &Env) -> usize {
+        e.tt.state.lock().unwrap().video_queries.len()
+    }
+
+    // S2
+    #[test]
+    fn a_completed_publish_stores_every_post_id_it_came_with_and_the_post_is_public() {
+        let e = env(METRICS_SCOPE);
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        {
+            let mut g = e.tt.state.lock().unwrap();
+            g.script = vec!["PUBLISH_COMPLETE".into()];
+            g.post_ids = vec![7123456789012345678, 7123456789012345679];
+        }
+        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        wait_publish(&e, slot, "complete");
+        let s = lock(&e.store);
+        assert_eq!(s.slot_posts(slot).unwrap(), Some(("public".to_string(), vec![7123456789012345678, 7123456789012345679])));
+        assert!(s.pending_posts_due(i64::MAX).unwrap().is_empty(), "nothing left to look for");
+        let report = crate::metrics::post_report(&s, slot).unwrap();
+        assert_eq!(report, json!({"slot_id": slot, "visibility": "public", "post_ids": ["7123456789012345678", "7123456789012345679"], "snapshots": []}));
+    }
+
+    // S2
+    #[test]
+    fn ids_that_come_after_completion_are_asked_for_with_a_growing_wait_and_found() {
+        let e = env(METRICS_SCOPE);
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        let t0 = wait_publish(&e, slot, "complete").updated_at;
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("pending".to_string(), vec![])), "complete, but not public yet: not an error");
+        let base = asked(&e);
+
+        assert_eq!(crate::metrics::follow_posts(&e.store, t0 + 59), 0);
+        assert_eq!(asked(&e), base, "the first question waits a minute");
+        assert_eq!(crate::metrics::follow_posts(&e.store, t0 + 60), 0);
+        assert_eq!(asked(&e), base + 1);
+        crate::metrics::follow_posts(&e.store, t0 + 60 + 299);
+        assert_eq!(asked(&e), base + 1, "then five minutes");
+        crate::metrics::follow_posts(&e.store, t0 + 60 + 300);
+        assert_eq!(asked(&e), base + 2);
+        crate::metrics::follow_posts(&e.store, t0 + 360 + 899);
+        assert_eq!(asked(&e), base + 2, "then fifteen");
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap().unwrap().0, "pending");
+
+        e.tt.state.lock().unwrap().post_ids = vec![705];
+        assert_eq!(crate::metrics::follow_posts(&e.store, t0 + 360 + 900), 1);
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("public".to_string(), vec![705])));
+        crate::metrics::follow_posts(&e.store, t0 + 100_000);
+        assert_eq!(asked(&e), base + 3, "once public it is not asked again");
+    }
+
+    // S2
+    #[test]
+    fn a_post_that_never_becomes_public_is_private_after_72_hours_without_an_error_and_is_not_measured() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.pub", METRICS_SCOPE, t0);
+        let (slot, _) = seed_post(&e, e.account, "@cuenta", t0, &[]);
+        let deadline = t0 + 72 * 3600;
+        let mut now = t0;
+        while now < deadline - 60 {
+            now += 60;
+            assert_eq!(crate::metrics::follow_posts(&e.store, now), 0);
+        }
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap().unwrap().0, "pending", "still looking just before 72 h");
+        let questions = asked(&e);
+        assert!((10..=50).contains(&questions), "a bounded back-off, not a tight loop: {questions} questions in 72 h");
+        assert_eq!(crate::metrics::follow_posts(&e.store, deadline), 1, "decided exactly at 72 h");
+        assert_eq!(lock(&e.store).slot_posts(slot).unwrap(), Some(("private".to_string(), vec![])));
+        assert_eq!(asked(&e), questions + 1, "one last question at the deadline");
+        assert_eq!(crate::metrics::follow_posts(&e.store, deadline + 7200), 0);
+        assert_eq!(asked(&e), questions + 1, "private posts are not asked about again");
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, deadline + 86_400), 0);
+        assert_eq!(queries(&e), 0, "no per-video numbers for a private post");
+        let s = lock(&e.store);
+        assert_eq!(crate::metrics::post_report(&s, slot).unwrap()["visibility"], "private");
+        assert!(s.metrics_state(e.account).unwrap().is_none_or(|m| m.error.is_none()), "never an error");
+        assert_eq!(s.get_account(e.account).unwrap().unwrap().auth_state, "linked");
+    }
+
+    // S2
+    #[test]
+    fn the_search_for_post_ids_survives_a_restart() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        let path = e.dir.join("restart.db");
+        let (slot, publish) = {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.add_account("@cuenta", "", 0, 1).unwrap(), e.account);
+            s.set_linked(e.account, &pusher_core::tiktok::Profile { open_id: "o".into(), ..Default::default() }, METRICS_SCOPE, t0).unwrap();
+            let slot = s.add_slot(DEFAULT_WORKSPACE, &NewSlot { account: "@cuenta".into(), at: t0, local_hour: 12, title: "t".into(), project_dir: e.dir.clone(), output: e.dir.join("x.mp4") }).unwrap();
+            let publish = s.begin_publish(slot, e.account, "PUBLIC_TO_EVERYONE", "", t0).unwrap();
+            s.set_publish(publish, "complete", Some("v_pub~1"), None, false, t0).unwrap();
+            s.begin_post_tracking(publish, t0, t0 + 60, &[]).unwrap();
+            (slot, publish)
+        };
+        let reopened: Shared = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+        let due = lock(&reopened).pending_posts_due(t0 + 60).unwrap();
+        assert_eq!((due.len(), due[0].publish_id, due[0].started_at, due[0].tiktok_publish_id.as_str()), (1, publish, t0, "v_pub~1"));
+        {
+            let mut g = e.tt.state.lock().unwrap();
+            g.script = vec!["PUBLISH_COMPLETE".into()];
+            g.post_ids = vec![9001];
+        }
+        assert_eq!(crate::metrics::follow_posts(&reopened, t0 + 61), 1);
+        assert_eq!(lock(&reopened).slot_posts(slot).unwrap(), Some(("public".to_string(), vec![9001])));
+    }
+
+    // S3
+    #[test]
+    fn a_public_post_is_measured_at_one_hour_six_hours_a_day_two_days_a_week_then_daily_until_30_days_and_never_again() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.pub", METRICS_SCOPE, t0);
+        let (slot, _) = seed_post(&e, e.account, "@cuenta", t0, &[501]);
+        let mut measured_at = Vec::new();
+        let mut now = t0;
+        while now <= t0 + 40 * 86_400 {
+            if crate::metrics::refresh_metrics(&e.store, now) > 0 {
+                measured_at.push(now - t0);
+            }
+            now += 3600;
+        }
+        let expected = crate::metrics::milestones();
+        assert_eq!(&expected[..5], &[3600, 6 * 3600, 86_400, 2 * 86_400, 7 * 86_400]);
+        assert_eq!((expected.len(), *expected.last().unwrap()), (28, 30 * 86_400), "then every day until day 30");
+        assert_eq!(measured_at, expected, "measured exactly once at each step and never after day 30");
+        let snaps = lock(&e.store).slot_snapshots(slot).unwrap();
+        assert_eq!(snaps.len(), 28, "every measurement is kept");
+        assert_eq!((snaps[0].at, snaps[0].views, snaps[0].likes, snaps[0].comments, snaps[0].shares), (t0 + 3600, 1501, 10, 2, 1), "the first snapshot is not overwritten by later ones");
+        assert_eq!((snaps[1].views, snaps[27].views), (2501, 28_501));
+        assert!(snaps.windows(2).all(|w| w[0].at < w[1].at));
+        let g = e.tt.state.lock().unwrap();
+        assert_eq!(g.video_queries.len(), 28);
+        let (query, ids, bearer) = &g.video_queries[0];
+        assert!(query.contains("fields=id%2Cview_count%2Clike_count%2Ccomment_count%2Cshare_count%2Ccreate_time"), "{query}");
+        assert_eq!((ids.as_slice(), bearer.as_str()), (&["501".to_string()][..], "act.pub"), "the account's own token asks for the post");
+    }
+
+    // S3
+    #[test]
+    fn more_than_twenty_posts_are_asked_in_requests_of_at_most_twenty_and_a_missing_video_is_not_an_error() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.pub", METRICS_SCOPE, t0);
+        let ids: Vec<i64> = (1001..=1045).collect();
+        let (slot, _) = seed_post(&e, e.account, "@cuenta", t0, &ids);
+        e.tt.state.lock().unwrap().hidden = vec![1003];
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, t0 + 3600), 44, "TikTok did not return video 1003");
+        let g = e.tt.state.lock().unwrap();
+        assert_eq!(g.video_queries.iter().map(|q| q.1.len()).collect::<Vec<_>>(), [20, 20, 5]);
+        let mut all: Vec<i64> = g.video_queries.iter().flat_map(|q| q.1.iter().map(|i| i.parse().unwrap())).collect();
+        all.sort();
+        assert_eq!(all, ids, "each post exactly once");
+        drop(g);
+        let s = lock(&e.store);
+        assert_eq!(s.slot_snapshots(slot).unwrap().len(), 44);
+        assert!(s.metrics_state(e.account).unwrap().unwrap().error.is_none());
+    }
+
+    // S3
+    #[test]
+    fn one_account_failing_never_blocks_the_others_is_recorded_and_is_not_retried_in_a_tight_loop() {
+        let e = env(METRICS_SCOPE);
+        let t0 = crate::scheduler::unix_now();
+        // The first account (lower id) is the one TikTok refuses.
+        long_tokens(e.account, "act.bad", METRICS_SCOPE, t0);
+        let good = other_account(&e, "@otra", "act.good", METRICS_SCOPE, t0);
+        e.tt.state.lock().unwrap().bad_tokens = vec!["act.bad".into()];
+        let (bad_slot, _) = seed_post(&e, e.account, "@cuenta", t0, &[11]);
+        let (good_slot, _) = seed_post(&e, good, "@otra", t0, &[22]);
+        let now = t0 + 3600;
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now), 1);
+        {
+            let g = e.tt.state.lock().unwrap();
+            assert_eq!(g.video_queries.iter().map(|q| q.2.as_str()).collect::<Vec<_>>(), ["act.bad", "act.good"], "the failing account was tried first and the other still went on");
+        }
+        {
+            let s = lock(&e.store);
+            assert_eq!((s.slot_snapshots(bad_slot).unwrap().len(), s.slot_snapshots(good_slot).unwrap().len()), (0, 1));
+            let failed = s.metrics_state(e.account).unwrap().unwrap();
+            assert!(failed.error.as_deref().is_some_and(|m| !m.is_empty()), "the reason is recorded: {failed:?}");
+            assert_eq!((failed.error_at, failed.retry_at), (Some(now), now + crate::metrics::FAILURE_BACKOFF_SECS));
+            let ok = s.metrics_state(good).unwrap().unwrap();
+            assert_eq!((ok.error, ok.last_ok_at), (None, Some(now)));
+            assert_eq!(s.get_account(e.account).unwrap().unwrap().auth_state, "linked", "a refused query never forces a relink");
+        }
+        // Not again until the back-off is over.
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now + 10), 0);
+        assert_eq!(queries(&e), 2);
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, now + crate::metrics::FAILURE_BACKOFF_SECS - 1), 0);
+        assert_eq!(queries(&e), 2);
+        // Once TikTok accepts it again it is measured and the error is gone.
+        e.tt.state.lock().unwrap().bad_tokens.clear();
+        let later = now + crate::metrics::FAILURE_BACKOFF_SECS;
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, later), 1);
+        let s = lock(&e.store);
+        assert_eq!(s.slot_snapshots(bad_slot).unwrap().len(), 1);
+        let healed = s.metrics_state(e.account).unwrap().unwrap();
+        assert_eq!((healed.error, healed.retry_at, healed.last_ok_at), (None, 0, Some(later)));
+    }
+
+    // S4
+    #[test]
+    fn an_account_linked_without_video_list_is_never_asked_and_is_not_forced_to_relink() {
+        let e = env("user.info.basic,user.info.stats,video.publish");
+        let t0 = crate::scheduler::unix_now();
+        long_tokens(e.account, "act.pub", "user.info.basic,video.publish", t0);
+        let (slot, _) = seed_post(&e, e.account, "@cuenta", t0, &[31]);
+        assert_eq!(crate::metrics::refresh_metrics(&e.store, t0 + 2 * 3600), 0);
+        assert_eq!(queries(&e), 0);
+        let s = lock(&e.store);
+        assert!(s.slot_snapshots(slot).unwrap().is_empty() && s.metrics_state(e.account).unwrap().is_none(), "nothing recorded, no error");
+        assert_eq!(s.get_account(e.account).unwrap().unwrap().auth_state, "linked");
     }
 }

@@ -29,7 +29,7 @@ A workspace is one project: its own media, templates, variants, plans and calend
 
 A workspace: `id, name, root, media_dir, default, accounts (ids linked to it), created_at`. Without `root`, a new workspace lives in `<data_dir>/workspaces/<id>`; a relative `root` is refused with `root must be an absolute path.`. An unknown workspace answers `There is no such workspace.`.
 
-**The `workspace` field.** Every command that works on workspace-owned rows takes an optional integer `workspace`; when omitted it means the default workspace (id 1), so clients that know nothing about workspaces keep working. These are: `template.*`, `variants.*`, `variant.*`, `ai.job`, `board.get`, `chat.plan`, `plan.get`, `plan.accept`, `slots.overview`, `slot.*` (including `slot.add`, `slot.list` and `slot.publish`), `rules.check`, `publish.status`, `models.test`, `account.add` and `account.list`. Every other command (`models.get`, `models.set`, `usage.*`, `account.update`, `account.remove`, `account.link_*`, ...) is global and refuses `workspace` as an unknown field.
+**The `workspace` field.** Every command that works on workspace-owned rows takes an optional integer `workspace`; when omitted it means the default workspace (id 1), so clients that know nothing about workspaces keep working. These are: `template.*`, `variants.*`, `variant.*`, `ai.job`, `board.get`, `chat.plan`, `plan.get`, `plan.accept`, `slots.overview`, `slot.*` (including `slot.add`, `slot.list` and `slot.publish`), `rules.check`, `publish.status`, `metrics.post`, `metrics.overview`, `models.test`, `account.add` and `account.list`. Every other command (`models.get`, `models.set`, `usage.*`, `account.update`, `account.remove`, `account.link_*`, ...) is global and refuses `workspace` as an unknown field.
 
 **Isolation.** A command never reads or changes a row of another workspace. A template, variant, AI job, plan or slot id from another workspace answers exactly like one that does not exist (`There is no such template.`, `...variant.`, `...job.`, `...plan.`, `...slot.`), and lists only show the workspace's own rows. A refused request changes nothing. Variants follow their template, plans their AI job and publishes their slot.
 
@@ -83,10 +83,10 @@ Same line protocol: `<command> <json>` and `ok <json>` or `error: <reason>`.
 |---------|--------|-------|
 | `account.add` / `account.update` / `account.remove` | `handle`, `note`, `hue` / `id` | registry; an account with planned slots cannot be removed |
 | `account.set_oauth` / `account.clear_oauth` | `id`, `client_key`, `client_secret` | stored in `oauth/<id>.json` (mode 600), **never returned** |
-| `account.link_start` | `id`, `scopes` (subset of `user.info.stats`, `user.info.profile`, `video.publish`, `video.upload`) | `{url, redirect_uri, register_redirect}`; opens a one-shot loopback listener for 5 minutes |
+| `account.link_start` | `id`, `scopes` (subset of `user.info.stats`, `user.info.profile`, `video.list`, `video.publish`, `video.upload`; default `user.info.stats`, `video.list`, `video.publish`) | `{url, redirect_uri, register_redirect}`; opens a one-shot loopback listener for 5 minutes |
 | `account.link_status` / `account.link_cancel` | `id` | `idle`, `waiting`, `exchanging`, `linked`, `failed` |
 | `account.unlink` | `id` | revokes on TikTok, forgets tokens and profile |
-| `account.refresh_profile` | `id` | followers, following, likes, videos |
+| `account.refresh_profile` | `id` | followers, following, likes, videos; also appends an account snapshot (see Metrics) |
 | `account.creator_info` | `id` | what TikTok lets this account post: `privacy_options`, interaction limits, longest video |
 | `variant.schedule` | `id`, `account_id`, `at` (unix s), `local_hour`, optional `auto_publish` | `{slot_id, seconds, account}`; composes the video, takes a slot (owner rules apply) |
 | `variant.unschedule` | `id` | cancels the slot; the variant is approved again |
@@ -116,7 +116,7 @@ The scheduler (every second) starts `publish` for a **ready** slot with consent 
 
 ## Calendar overview
 
-`slots.overview {from?, to?}` (unix s, `to` exclusive) returns `{"slots":[...]}` ordered by `at`; each item: `id, account, at, local_hour, title, state, reason, output, output_exists, variant_id, variant_title, template_name, auto_publish, publish`. `variant_*`, `template_name` are `null` for a slot not made from a variant; `auto_publish` is the stored object or `null`; `publish` is `{status, error, retry, privacy}` of the latest attempt, or `null`.
+`slots.overview {from?, to?}` (unix s, `to` exclusive) returns `{"slots":[...]}` ordered by `at`; each item: `id, account, at, local_hour, title, state, reason, output, output_exists, variant_id, variant_title, template_name, auto_publish, publish, metrics`. `variant_*`, `template_name` are `null` for a slot not made from a variant; `auto_publish` is the stored object or `null`; `publish` is `{status, error, retry, privacy}` of the latest attempt, or `null`; `metrics` is the latest numbers of its post (see Metrics) or `null`.
 
 ## Planner (chat)
 
@@ -129,3 +129,24 @@ The scheduler (every second) starts `publish` for a **ready** slot with consent 
 The Planner is given the current local date and time, the linked accounts, the approved variants (id, title, template), the existing planned/creating/ready slots in local time, the owner's rule text and the message, and answers `{reply, proposals:[{variant_id, account_id, date: "YYYY-MM-DD", time: "HH:MM"}]}` (at most 20; invalid answers fail the job). Each proposal is then checked in order: the variant exists and is approved (and is not used twice in the plan), the account exists, the local time exists exactly once in the zone (a daylight-saving gap or repeated hour is refused), it is in the future, and the owner's rules hold against the existing slots **plus the proposals accepted before it**. Each gets `ok` and, if not, a `reason`. If any proposal was rejected by an owner rule, the model is shown the reasons once and asked for a corrected plan (one correction round only; both calls are recorded in usage; if the correction call fails, the first verdicts stand and `reply` says so).
 
 `plan.accept` schedules each chosen `ok` proposal with the same code as `variant.schedule` (video composed, rules checked again now, variant linked), without automatic publishing. A rejected proposal, an index out of range, a proposal already scheduled (`ok:false`, with its `slot_id`) or a change made since the plan (rule clash, variant no longer approved) is reported per item and creates nothing. Accepting the same index twice never creates two slots. Plans are stored in the `plans` table, keyed by the job.
+
+## Metrics
+
+Pusher keeps what TikTok reports about each published video over time, and each account's growth. Needs the `video.list` permission (a new link asks for it by default). Account rows carry `metrics_scope` (`true` when the account was linked with `video.list`); an account linked without it is not an error and is not forced to `needs_relink`: it simply has no per-video numbers until it is linked again. Account growth (`user.info.stats`) does not need `video.list`.
+
+**Post ids.** When a publish completes, the daemon stores every `publicaly_available_post_id` TikTok returns. TikTok only returns them once the post is public and has passed moderation, which can be after `PUBLISH_COMPLETE`, so the daemon keeps asking (after 1 min, 5 min, 15 min, 30 min, 1 h, then every 2 h, never past 72 h after completion). A post with ids is `public`; one without any after 72 h is recorded as `private` (no per-video numbers; never an error); until then it is `pending`. It resumes after a restart.
+
+**Video numbers.** For public posts the daemon calls `POST /v2/video/query/` (at most 20 videos per request) and appends a snapshot `{at, views, likes, comments, shares}`; earlier snapshots are never changed. A post is measured about 1 h, 6 h, 24 h, 48 h and 7 d after its publish completed, then daily until day 30, then never again; after a pause only one snapshot is taken, not one per missed step. Each account uses its own token (renewed as usual). If one account fails (token, TikTok, network) the reason is recorded, the others go on, and that account waits 15 min before it is tried again. A video TikTok does not return is skipped.
+
+**Account growth.** Every profile refresh (about every 30 min, or `account.refresh_profile`) appends a snapshot of followers, likes and videos for the account (nothing when TikTok sent none of them).
+
+| Command | Fields | Reply |
+|---------|--------|-------|
+| `metrics.post` | `slot_id`, optional `workspace` | `{slot_id, visibility, post_ids, snapshots}` |
+| `metrics.overview` | optional `since` (unix s), optional `workspace` | `{since, accounts, templates, variants, hours}` |
+
+Both are scoped by `workspace` (default workspace when omitted); a slot of another workspace answers `There is no such slot.`, like an unknown one.
+
+- `metrics.post`: `visibility` is `none` (no completed publish), `pending`, `public` or `private`. `post_ids` are **strings** (TikTok's ids are int64 and exceed what a JSON number holds in many clients). `snapshots` is `[{post_id, at, views, likes, comments, shares}]`, oldest first.
+- `metrics.overview`: adds up the **latest** snapshot of every measured post of the workspace whose publish completed at or after `since` (all when omitted). Posts not measured yet are not counted. Every row has `posts, views, likes, comments, shares`. `accounts`: one per account linked to the workspace, with `account_id, account, metrics_scope, last_refresh` (unix s of the last metrics refresh that worked, or `null`), `error` (why the last refresh failed, or `null`) and `growth`: `null` or `{from, to, samples, followers, likes, videos}` where each of the three is `{start, end, delta}` from the first to the last account snapshot at or after `since` (`null` fields when TikTok did not send that number; growth belongs to the account, so it is the same in every workspace the account is linked to). `templates`: `template_id, template`. `variants`: `variant_id, variant, template_id`. `hours`: `local_hour` (the slot's wall-clock hour), ascending. Posts of slots not made from a variant appear in `accounts` and `hours` only.
+- `slots.overview` and `variants.list` rows carry `metrics`: `{at, views, likes, comments, shares}` of the latest snapshot of the slot's post (several posts of one publish are added up), or `null`.
