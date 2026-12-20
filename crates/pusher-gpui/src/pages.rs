@@ -278,6 +278,11 @@ impl PusherApp {
             crate::decisions::button(id, label, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.go(page, cx)))
         };
         page_body("workspace-scroll")
+            .child(section_header("decisions", "Marketing memory", "local to this workspace"))
+            .child(div().flex().items_center().gap_2()
+                .child(div().min_w_0().flex_1().text_size(px(13.0)).text_color(muted(0.75))
+                    .child("Keep audience notes, brand voice and campaign decisions here."))
+                .child(link("ws-memory", "Open memory", crate::Page::Decisions, cx)))
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(section_header("folder", "Media library", "local files the renderer can pull from"))
                 .child(self.workspace_media_button(cx)))

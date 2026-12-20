@@ -14,7 +14,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_PORT: u16 = 7437;
-pub const DEFAULT_PROJECT: &str = "pusher";
+/// Stable namespace, independent of mutable display names. Do not send the
+/// owner's filesystem path to Engram or reuse the repository project.
+pub fn marketing_project(dir: &std::path::Path, workspace: i64) -> String {
+    let store = dir.as_os_str().as_encoded_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    format!("pusher-marketing-{store:016x}-{workspace}")
+}
 pub const MAX_TITLE: usize = 120;
 pub const MAX_TEXT: usize = 2_000;
 
@@ -320,20 +327,12 @@ impl Engram {
         Self { endpoint, token, project: project.to_owned(), session: Arc::default() }
     }
 
-    pub fn from_env() -> Result<Self, Error> {
+    pub fn for_workspace(dir: &std::path::Path, workspace: i64) -> Result<Self, Error> {
         let url = std::env::var("ENGRAM_URL").ok();
         let port = std::env::var("ENGRAM_PORT").ok();
         let endpoint = Endpoint::parse(url.as_deref(), port.as_deref()).map_err(Error::Refused)?;
-        let project = std::env::var("PUSHER_ENGRAM_PROJECT")
-            .ok()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| DEFAULT_PROJECT.into());
+        let project = marketing_project(dir, workspace);
         Ok(Self::new(endpoint, std::env::var("ENGRAM_HTTP_TOKEN").ok(), &project))
-    }
-
-    pub fn project(&self) -> &str {
-        &self.project
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, Error> {
@@ -362,7 +361,21 @@ impl Engram {
     /// is an empty list, not a failure.
     fn listing(&self, path: &str) -> Result<Vec<Memory>, Error> {
         match self.request("GET", path, None) {
-            Ok(v) => Ok(parse_memories(&v)),
+            Ok(mut v) => {
+                // Some versions omit the project on scoped responses. Never
+                // display a record explicitly attributed to another project.
+                let list = if v.is_array() { &mut v } else if v.get("observations").is_some() {
+                    &mut v["observations"]
+                } else if v.get("results").is_some() {
+                    &mut v["results"]
+                } else {
+                    return Ok(Vec::new());
+                };
+                if let Some(rows) = list.as_array_mut() {
+                    rows.retain(|row| row["project"].as_str().is_none_or(|p| p == self.project));
+                }
+                Ok(parse_memories(&v))
+            }
             Err(Error::Http { message, .. }) if message.to_ascii_lowercase().contains("not found") => Ok(Vec::new()),
             Err(e) => Err(e),
         }
@@ -386,8 +399,7 @@ impl Engram {
         if let Some(id) = guard.as_ref() {
             return Ok(id.clone());
         }
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let id = format!("pusher-app-{}-{secs}", std::process::id());
+        let id = new_operation_id();
         self.request("POST", "/sessions", Some(&json!({ "id": id, "project": self.project })))?;
         *guard = Some(id.clone());
         Ok(id)
@@ -645,6 +657,14 @@ mod tests {
     }
 
     #[test]
+    fn marketing_reads_exclude_other_workspaces_and_development() {
+        let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 146\r\nConnection: close\r\n\r\n[{\"id\":1,\"title\":\"Build\",\"project\":\"pusher\"},{\"id\":2,\"title\":\"Campaign\",\"project\":\"marketing-2\"},{\"id\":3,\"title\":\"Other\",\"project\":\"marketing-3\"}]");
+        let notes = Engram::new(endpoint, None, "marketing-2").recent(10).unwrap();
+        assert_eq!(notes.iter().map(|note| note.id).collect::<Vec<_>>(), [2]);
+        assert!(server.join().unwrap().contains("project=marketing-2&"));
+    }
+
+    #[test]
     fn recent_sends_a_project_scoped_get_and_parses_the_list() {
         let (endpoint, server) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n[{\"id\":9,\"type\":\"decision\",\"title\":\"A\"}]  ");
         let engram = Engram::new(endpoint, Some("secret".into()), "pusher");
@@ -769,5 +789,20 @@ mod tests {
 
         // Other projects stay empty: Pusher never reads across projects.
         assert!(Engram::new(Endpoint::loopback(port), None, "someone-else").recent(5).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod marketing_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn marketing_identity_is_stable_and_never_uses_the_build_project() {
+        let a = marketing_project(Path::new("/one"), 1);
+        assert_ne!(a, "pusher");
+        assert_eq!(a, marketing_project(Path::new("/one"), 1));
+        assert_ne!(a, marketing_project(Path::new("/one"), 2));
+        assert_ne!(a, marketing_project(Path::new("/two"), 1));
     }
 }

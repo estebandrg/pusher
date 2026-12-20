@@ -79,11 +79,11 @@ pub(crate) struct Decisions {
 }
 
 impl Decisions {
-    pub(crate) fn new(cx: &mut Context<PusherApp>, data_dir: &std::path::Path) -> Self {
-        let outbox = Outbox::new(data_dir.join("decisions-outbox.jsonl"));
+    pub(crate) fn new(cx: &mut Context<PusherApp>, client: &crate::client::DaemonClient) -> Self {
+        let outbox = Outbox::new(client.local_dir().join("marketing-outbox.jsonl"));
         let (queued, corrupt) = outbox.snapshot().map(|s| (s.pending.len(), s.corrupt)).unwrap_or((0, 0));
         Self {
-            engram: Engram::from_env().map_err(|e| e.to_string()),
+            engram: Engram::for_workspace(&client.data_dir(), client.workspace).map_err(|e| e.to_string()),
             outbox,
             items: Vec::new(),
             selected: None,
@@ -540,7 +540,6 @@ impl PusherApp {
 
     fn decisions_header(&self, cx: &mut Context<Self>) -> Div {
         let d = &self.decisions;
-        let project = d.engram.as_ref().map(|e| e.project().to_owned()).unwrap_or_else(|_| "not configured".into());
         div()
             .flex()
             .flex_none()
@@ -548,14 +547,14 @@ impl PusherApp {
             .gap(px(8.0))
             .min_w_0()
             .child(ui::icon("decisions", 20.0, rgb(tokens::ACCENT)))
-            .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Decisions"))
+            .child(div().flex_none().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Marketing memory"))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(muted(0.6))
-                    .child(format!("{project} · local Engram")),
+                    .child(self.spaces.name().to_owned()),
             )
             .child(div().flex_1())
             .children((d.queued > 0).then(|| {
@@ -791,7 +790,7 @@ impl PusherApp {
         } else if let Some(kind) = &d.kind {
             Some((format!("None of the loaded memories is of type {kind}."), false))
         } else {
-            Some(("No decisions yet. Record the first one to keep it across sessions.".into(), false))
+            Some(("Save your audience, positioning or brand voice for future campaigns.".into(), false))
         };
         ui::panel()
             .flex()
@@ -900,6 +899,7 @@ impl PusherApp {
             );
         };
         let (lead, parts) = engram::sections(&m.content);
+        let context = format!("{}\n{}", m.title, m.content);
         pane.children(narrow.then(|| {
             button("decision-back", "Back to list", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.decisions.show_detail = false;
@@ -907,6 +907,13 @@ impl PusherApp {
             }))
         }))
         .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(m.title.clone()))
+        .child(button("memory-draft", "Add to chat draft", false)
+            .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                if !app.input.is_empty() { app.input.push_str("\n\n"); }
+                crate::chat_search::insert_draft(&mut app.input, &context);
+                app.go(Page::Chat, cx);
+                window.focus(&app.input_focus, cx);
+            })))
         .child(
             div()
                 .flex()
@@ -943,7 +950,6 @@ impl PusherApp {
     fn decisions_form(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let d = &self.decisions;
         let f = &d.form;
-        let project = d.engram.as_ref().map(|e| e.project().to_owned()).unwrap_or_default();
         let status = f.status.clone();
         let saving = f.saving;
         ui::panel()
@@ -955,11 +961,11 @@ impl PusherApp {
             .p(px(14.0))
             .overflow_y_scroll()
             .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Record a decision"))
-            .child(div().text_size(px(12.0)).text_color(muted(0.6)).child(format!(
-                "Saved to Engram as type decision in project {project}. Recording the same title again updates it. If Engram is down it waits in a local outbox. Ctrl+Enter saves."
-            )))
-            .child(self.decisions_field(0, "Title", &f.title, "One line, e.g. Render one video at a time", false, cx))
-            .child(self.decisions_field(1, "What was decided", &f.what, "The decision itself", true, cx))
+            .child(div().text_size(px(12.0)).text_color(muted(0.6)).child(
+                "Saved locally for this workspace. Reuse a title to update it. Ctrl+Enter saves."
+            ))
+            .child(self.decisions_field(0, "Title", &f.title, "e.g. Audience for the launch", false, cx))
+            .child(self.decisions_field(1, "Marketing context", &f.what, "Audience, tone, positioning or campaign goals", true, cx))
             .child(self.decisions_field(2, "Why (optional)", &f.why, "The reason, so it still makes sense later", true, cx))
             .children(status.map(|(tone, text)| {
                 div().text_size(px(12.0)).text_color(rgb(tone_hue(tone))).child(text)

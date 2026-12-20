@@ -60,6 +60,10 @@ pub(super) struct Switcher {
 }
 
 impl Switcher {
+    pub fn name(&self) -> &str {
+        &self.active.name
+    }
+
     pub fn new(active: Space, cx: &mut Context<PusherApp>) -> Self {
         Self {
             active,

@@ -68,7 +68,7 @@ pub enum Page {
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 7] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
+const RAIL: [Page; 6] = [Page::Calendar, Page::Posts, Page::Studio, Page::Models, Page::Accounts, Page::Workspace];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -78,7 +78,7 @@ impl Page {
             Page::Posts => "Posts",
             Page::Accounts => "Accounts",
             Page::Workspace => "Workspace",
-            Page::Decisions => "Decisions",
+            Page::Decisions => "Marketing memory",
             Page::Studio => "Flow",
             Page::Models => "Models",
         }
@@ -98,7 +98,8 @@ impl Page {
     }
 
     fn rail_index(self) -> Option<usize> {
-        RAIL.iter().position(|p| *p == self)
+        let target = if self == Page::Decisions { Page::Workspace } else { self };
+        RAIL.iter().position(|p| *p == target)
     }
 }
 
@@ -233,7 +234,7 @@ impl PusherApp {
         let messages = Self::load_messages(&store, current, now);
         let appearance_path = client.data_dir().join("appearance.conf");
         let channel_schedule = channel_schedule::ChannelSchedule::load(client.local_dir().join("channel-schedule.json"), cx);
-        let decisions = decisions::Decisions::new(cx, &client.data_dir());
+        let decisions = decisions::Decisions::new(cx, &client);
         let studio = studio::Studio::new(cx);
         let overview = calendar_page::Overview::new(cx);
         let mut app = Self {

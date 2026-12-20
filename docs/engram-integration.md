@@ -1,26 +1,19 @@
-# Engram in Pusher: local, persistent decisions
+# Marketing memory by workspace
 
-Pusher reads and writes **important project decisions** in the owner's local [Engram](https://github.com/Gentleman-Programming/engram), so they survive restarts, sessions and tools. The new **Decisions** tab shows them. Pusher does not copy Engram's database and never talks to a remote service.
+Open **Workspace → Open memory** to keep campaign positioning, brand voice and audience notes locally. Pusher never uses the development repository as the marketing project.
 
 ## Quick path
 
-1. Keep Engram running (`engram run -d`). Pusher finds it at `ENGRAM_URL`, else `127.0.0.1:$ENGRAM_PORT`, else `127.0.0.1:7437`.
-2. Open **Decisions** in the right rail. Pusher lists the project's memories, newest first.
-3. Search by words, or filter by type (`decision`, `architecture`, `preference`, `config`, `bugfix`, `discovery`, `pattern`).
-4. Select a memory to read its What / Why / Where / Learned sections.
-5. **Record a decision** with a title, what was decided and why. If Engram is down, Pusher keeps it in a local outbox and sends it when Engram answers again.
+1. Run Engram locally (`engram run -d`). Pusher uses `ENGRAM_URL`, then `127.0.0.1:$ENGRAM_PORT`, then `127.0.0.1:7437`. Only loopback HTTP is accepted.
+2. Choose **Record decision**. Reusing the title updates that workspace’s note.
+3. Select a note and choose **Add to chat draft** to review it before sending. Switching workspaces does not copy notes or chat history.
 
-## Decisions at a glance
+## Storage and privacy
 
-| Question | Decision |
-|----------|----------|
-| Project name | `pusher` (override with `PUSHER_ENGRAM_PROJECT`). Never `all_projects`. |
-| Transport | Loopback HTTP, no proxy. `ENGRAM_HTTP_TOKEN` is sent as a bearer token when set. |
-| Reads | `GET /observations/recent`, `GET /search`, `GET /observations/{id}`, `GET /project/current` is not used. |
-| Writes | `POST /sessions` once per app run, then `POST /observations` with `type`, `scope=project` and a stable `topic_key` (`decision/<slug>`). The same topic updates, it never duplicates. |
-| Offline | Writes go to `decisions-outbox.jsonl` in the Pusher data directory first, are removed only after Engram confirms, and replay is idempotent (`operation_id`). |
-| Privacy | Pusher saves only what the owner types in the form (or a decision Pusher itself makes, shown first). No chat transcripts, no media paths, no credentials. |
-| Dependencies | None added. A small std-only HTTP/1.1 client over `TcpStream`, JSON by `serde_json`. |
+- Each data directory and workspace ID gets a separate `pusher-marketing-<store>-<id>` project, including Default. Renaming a workspace keeps its history. The legacy `PUSHER_ENGRAM_PROJECT` override is not used.
+- Reads use project-scoped recent and search requests. Writes open a session on demand and use a stable topic key. No automatic transcript upload.
+- Pending writes stay in `marketing-outbox.jsonl` in the workspace’s UI directory and retry while it is active. The old development outbox is not imported.
+- If configured, `ENGRAM_HTTP_TOKEN` is sent as a bearer token to the local endpoint.
 
 ## What is out of scope
 
@@ -30,7 +23,7 @@ Pusher reads and writes **important project decisions** in the owner's local [En
 
 ## Checklist
 
-- [ ] Decisions tab lists real memories of the `pusher` project and says clearly when Engram is not running.
+- [ ] Marketing memory lists only the active campaign’s notes and says clearly when Engram is not running.
 - [ ] Search, type filter, detail pane and **Load more** work from the keyboard.
 - [ ] Recording a decision creates one memory; recording the same title again updates it.
 - [ ] A decision recorded while Engram is down appears after it comes back, exactly once.

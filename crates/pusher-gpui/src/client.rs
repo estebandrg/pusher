@@ -163,6 +163,35 @@ mod workspace_tests {
     }
 
     #[test]
+    fn delayed_workspace_client_retains_its_scope_after_a_switch() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(crate::engram::new_operation_id());
+        std::fs::create_dir(&dir).unwrap();
+        let socket = UnixListener::bind(dir.join("pusherd.sock")).unwrap();
+        let base = DaemonClient::for_data_dir(dir.clone());
+        let old = base.for_workspace(2, dir.join("a"));
+        let new = base.for_workspace(3, dir.join("b"));
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                requests.push(line);
+                stream.write_all(b"ok {}\n").unwrap();
+            }
+            requests
+        });
+        new.call("board.get", &json!({}), IO_TIMEOUT).unwrap();
+        old.call("board.get", &json!({}), IO_TIMEOUT).unwrap();
+        new.global_accounts().unwrap();
+        assert_eq!(server.join().unwrap(), [
+            "board.get {\"workspace\":3}\n", "board.get {\"workspace\":2}\n", "account.list {}\n"
+        ]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn switching_keeps_socket_and_isolates_local_data() {
         let a = DaemonClient::from_env();
         let b = a.for_workspace(7, "/tmp/campaign".into());

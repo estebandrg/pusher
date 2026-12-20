@@ -1,5 +1,13 @@
 # Work in the Pusher studio
 
+## Switch campaigns
+
+Start the matching workspace-aware pusherd. Click the workspace name by the Pusher mark at the top left. Enter a name and press **Create**, then select the new row. Pusher remembers the selected workspace. Finish unsent drafts before switching.
+
+**Default** keeps existing chats and files. Each new workspace has its own chat history, media, variants, calendar and [marketing memory](engram-integration.md). In **Accounts**, choose **Add to workspace** to reuse a TikTok account. **Remove from workspace** only detaches it; disconnecting TikTok affects every linked workspace. Model assignments and appearance are shared.
+
+## Chat
+
 Start typing in a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
 
 ## Arrange the workspace
