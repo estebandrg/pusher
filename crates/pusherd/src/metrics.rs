@@ -273,6 +273,77 @@ pub fn overview(store: &Store, workspace: i64, since: Option<i64>) -> Result<Val
     }))
 }
 
+// ------------------------------------------------------------ learning --
+
+/// Fewest measured posts (with views at 24 h) before anything is said about what worked.
+pub const LEARN_MIN_POSTS: usize = 3;
+const LEARN_VARIANTS: usize = 3;
+const LEARN_HOURS: usize = 3;
+/// The block never grows past this many characters.
+const LEARN_MAX_CHARS: usize = 1200;
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max - 1).collect::<String>()) }
+}
+
+/// "What worked so far" for the Planner and the Variant writer: the best and worst variants by
+/// views at 24 h and each account's best local hours, from the stored numbers of this workspace only.
+/// `None` until at least 3 posts have a 24 h measure. Bounded; every number is a stored integer
+/// (an hour's figure is the whole-number mean of its posts' views).
+pub fn what_worked(store: &Store, workspace: i64) -> Option<String> {
+    let posts = store.day_posts(workspace).ok()?;
+    if posts.len() < LEARN_MIN_POSTS {
+        return None;
+    }
+    // A variant's views are those of its post(s) at 24 h added up.
+    let mut by_variant: BTreeMap<i64, (String, i64)> = BTreeMap::new();
+    let mut by_hour: BTreeMap<&str, BTreeMap<i64, (i64, i64)>> = BTreeMap::new();
+    for p in &posts {
+        if let Some((id, title)) = &p.variant {
+            by_variant.entry(*id).or_insert_with(|| (title.clone(), 0)).1 += p.views;
+        }
+        let h = by_hour.entry(p.account.as_str()).or_default().entry(p.local_hour).or_default();
+        h.0 += p.views;
+        h.1 += 1;
+    }
+    let mut ranked: Vec<(i64, &String, i64)> = by_variant.iter().map(|(id, (t, v))| (*id, t, *v)).collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let best: Vec<_> = ranked.iter().take(LEARN_VARIANTS).collect();
+    let rest = &ranked[best.len()..];
+    let worst: Vec<_> = rest.iter().rev().take(LEARN_VARIANTS).collect();
+
+    let mut lines = vec![format!("What worked so far (real numbers from this workspace, {} measured posts; views 24 h after posting):", posts.len())];
+    let variant_line = |(_, t, v): &(i64, &String, i64)| format!("- \"{}\": {v} views", one_line(t, 60));
+    if !best.is_empty() {
+        lines.push("Best variants:".into());
+        lines.extend(best.iter().map(|x| variant_line(x)));
+    }
+    if !worst.is_empty() {
+        lines.push("Worst variants:".into());
+        lines.extend(worst.iter().map(|x| variant_line(x)));
+    }
+    if !by_hour.is_empty() {
+        lines.push("Best local posting hours per account (mean views per post):".into());
+        for (account, hours) in &by_hour {
+            let mut h: Vec<(i64, i64, i64)> = hours.iter().map(|(hour, (sum, n))| (*hour, sum / n, *n)).collect();
+            h.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let list = h.iter().take(LEARN_HOURS).map(|(hour, mean, n)| format!("{hour:02}:00 {mean} views ({n} post{})", if *n == 1 { "" } else { "s" })).collect::<Vec<_>>().join(", ");
+            lines.push(format!("- {}: {list}", one_line(account, 40)));
+        }
+    }
+    // Whole lines only, so a cut never leaves half a number.
+    let mut out = String::new();
+    for l in lines {
+        if out.chars().count() + l.chars().count() + 1 > LEARN_MAX_CHARS {
+            break;
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    Some(out.trim_end().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +383,111 @@ mod tests {
         assert!(!metrics_scope(Some("user.info.basic,video.publish")));
         assert!(!metrics_scope(Some("user.info.basic,video.list.extra")), "whole scope names only");
         assert!(!metrics_scope(None));
+    }
+
+    // ------------------------------------------------------------ S7 --
+
+    use crate::store::DEFAULT_WORKSPACE;
+    use pusher_core::slots::NewSlot;
+    const T0: i64 = 1_800_000_000;
+
+    /// A post of `title` published at `hour` by `handle` in `ws`, with its numbers `snaps` (seconds after completion, views).
+    fn post(s: &mut Store, ws: i64, handle: &str, hour: u8, title: &str, post_id: i64, snaps: &[(i64, i64)]) {
+        let template = s.create_template(ws, "T", "", &[], 1).unwrap();
+        let acc = s.account_by_handle(handle).unwrap().map_or_else(|| s.add_account(handle, "", 0, 1).unwrap(), |a| a.id);
+        let slot = s.add_slot(ws, &NewSlot { account: handle.into(), at: T0, local_hour: hour, title: title.into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        let variant = s.add_variants(template, &[(title.into(), serde_json::json!({}))], 1).unwrap()[0];
+        s.link_variant_slot(variant, slot).unwrap();
+        let publish = s.begin_publish(slot, acc, "PUBLIC_TO_EVERYONE", "", T0).unwrap();
+        s.set_publish(publish, "complete", Some("v~1"), None, false, T0).unwrap();
+        s.begin_post_tracking(publish, T0, T0 + 60, &[post_id]).unwrap();
+        for (after, views) in snaps {
+            s.add_video_snapshot(post_id, T0 + after, *views, 0, 0, 0).unwrap();
+        }
+    }
+
+    const DAY1: i64 = 86_400;
+
+    // S7
+    #[test]
+    fn nothing_is_said_until_three_posts_are_measured_at_24_hours() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "One", 1, &[(DAY1, 10)]);
+        assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Two", 2, &[(DAY1, 20)]);
+        assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None, "two posts are not enough");
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Three", 3, &[(DAY1, 30)]);
+        assert!(what_worked(&s, DEFAULT_WORKSPACE).is_some_and(|b| b.starts_with("What worked so far")));
+    }
+
+    // S7
+    #[test]
+    fn the_block_carries_the_best_variants_and_best_hours_with_their_stored_numbers() {
+        let mut s = Store::open_in_memory().unwrap();
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Alpha", 1, &[(3600, 1), (DAY1, 100), (3 * DAY1, 9999)]);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Beta", 2, &[(DAY1, 301)]);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 18, "Gamma", 3, &[(DAY1, 50)]);
+        assert_eq!(
+            what_worked(&s, DEFAULT_WORKSPACE).unwrap(),
+            "What worked so far (real numbers from this workspace, 3 measured posts; views 24 h after posting):\n\
+             Best variants:\n- \"Beta\": 301 views\n- \"Alpha\": 100 views\n- \"Gamma\": 50 views\n\
+             Best local posting hours per account (mean views per post):\n- @a: 09:00 200 views (2 posts), 18:00 50 views (1 post)"
+        );
+    }
+
+    // S7
+    #[test]
+    fn the_snapshot_nearest_at_or_after_24_hours_is_used_and_a_post_without_one_is_not_counted() {
+        let mut s = Store::open_in_memory().unwrap();
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Exact", 1, &[(DAY1, 11)]);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Late", 2, &[(DAY1 - 1, 5000), (DAY1 + 100, 22), (2 * DAY1, 7000)]);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Young", 3, &[(3600, 400), (DAY1 - 1, 800)]);
+        assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None, "only two posts have a 24 h snapshot");
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Four", 4, &[(DAY1, 33)]);
+        let b = what_worked(&s, DEFAULT_WORKSPACE).unwrap();
+        assert!(b.contains("3 measured posts") && b.contains("\"Late\": 22 views") && b.contains("\"Exact\": 11 views") && b.contains("\"Four\": 33 views"), "{b}");
+        assert!(!b.contains("Young") && !b.contains("5000") && !b.contains("7000") && !b.contains("800"), "{b}");
+    }
+
+    // S7
+    #[test]
+    fn the_block_is_bounded_three_best_three_worst_three_hours_and_about_1200_characters() {
+        let mut s = Store::open_in_memory().unwrap();
+        for i in 1..=9_i64 {
+            post(&mut s, DEFAULT_WORKSPACE, "@a", i as u8, &format!("V{i}"), i, &[(DAY1, i * 100)]);
+        }
+        let b = what_worked(&s, DEFAULT_WORKSPACE).unwrap();
+        for kept in ["\"V9\": 900 views", "\"V8\": 800 views", "\"V7\": 700 views", "\"V1\": 100 views", "\"V2\": 200 views", "\"V3\": 300 views"] {
+            assert!(b.contains(kept), "{kept} in {b}");
+        }
+        for dropped in ["\"V4\"", "\"V5\"", "\"V6\""] {
+            assert!(!b.contains(dropped), "{dropped} in {b}");
+        }
+        assert!(b.ends_with("- @a: 09:00 900 views (1 post), 08:00 800 views (1 post), 07:00 700 views (1 post)"), "{b}");
+        assert!(!b.contains("06:00"), "at most 3 hours: {b}");
+        // Many accounts and very long names still fit.
+        let mut big = Store::open_in_memory().unwrap();
+        for i in 1..=30_i64 {
+            post(&mut big, DEFAULT_WORKSPACE, &format!("@account{i}{}", "x".repeat(50)), 8, &format!("{i} {}", "t".repeat(200)), i, &[(DAY1, i)]);
+        }
+        let b = what_worked(&big, DEFAULT_WORKSPACE).unwrap();
+        assert!(b.chars().count() <= 1200, "{} characters", b.chars().count());
+        assert!(b.starts_with("What worked so far") && !b.contains('\u{fffd}'));
+    }
+
+    // S7
+    #[test]
+    fn only_the_posts_of_the_workspace_count() {
+        let mut s = Store::open_in_memory().unwrap();
+        let other = s.create_workspace("Other", None, 1).unwrap();
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Mine1", 1, &[(DAY1, 10)]);
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Mine2", 2, &[(DAY1, 20)]);
+        post(&mut s, other, "@b", 5, "Theirs", 3, &[(DAY1, 99_999)]);
+        assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None, "a post of another workspace is not one of mine");
+        post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Mine3", 4, &[(DAY1, 30)]);
+        let b = what_worked(&s, DEFAULT_WORKSPACE).unwrap();
+        assert!(b.contains("3 measured posts") && !b.contains("Theirs") && !b.contains("99999") && !b.contains("@b"), "{b}");
+        assert_eq!(what_worked(&s, other), None);
     }
 }

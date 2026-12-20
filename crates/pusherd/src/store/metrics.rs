@@ -91,6 +91,15 @@ pub struct MeasuredPost {
     pub latest: Snapshot,
 }
 
+/// A public post with its views at 24 h (for learning what worked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayPost {
+    pub account: String,
+    pub local_hour: i64,
+    pub variant: Option<(i64, String)>,
+    pub views: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
     pub at: i64,
@@ -226,6 +235,22 @@ impl Store {
             })
         })?
         .collect()
+    }
+
+    /// The public posts of one workspace with their views at 24 h: the snapshot nearest to and at or
+    /// after 24 h past the publish completing. A post without one yet is left out.
+    pub fn day_posts(&self, workspace: i64) -> rusqlite::Result<Vec<DayPost>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.account, s.local_hour, v.id, v.title, m.views
+             FROM post_ids i
+             JOIN publishes p ON p.id = i.publish_id
+             JOIN post_tracking pt ON pt.publish_id = p.id
+             JOIN slots s ON s.id = p.slot_id
+             LEFT JOIN variants v ON v.slot_id = s.id
+             JOIN video_snapshots m ON m.id = (SELECT id FROM video_snapshots WHERE post_id = i.post_id AND at >= pt.started_at + 86400 ORDER BY at, id LIMIT 1)
+             WHERE s.workspace_id = ?1 AND pt.visibility = 'public' ORDER BY i.post_id",
+        )?;
+        stmt.query_map([workspace], |r| Ok(DayPost { account: r.get(0)?, local_hour: r.get(1)?, variant: r.get::<_, Option<i64>>(2)?.zip(r.get::<_, Option<String>>(3)?), views: r.get(4)? }))?.collect()
     }
 
     /// Append the account's numbers. A profile with none of them (no stats permission) adds nothing.
