@@ -109,6 +109,8 @@ impl PusherApp {
         self.media.busy = false;
         if std::mem::take(&mut self.media.refresh_pending) {
             self.refresh_media(cx);
+        } else {
+            self.refresh_recent(cx);
         }
         cx.notify();
     }

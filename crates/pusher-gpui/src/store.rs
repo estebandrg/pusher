@@ -21,6 +21,7 @@ pub struct StoredMsg {
 pub struct ChatSession {
     pub id: u64,
     pub title: String,
+    custom_title: bool,
     pub updated: u64,
     pub messages: Vec<StoredMsg>,
 }
@@ -70,6 +71,26 @@ impl Store {
     }
 
     pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    pub fn rename(&mut self, id: u64, title: &str) -> Result<(), &'static str> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 128 || title.chars().any(char::is_control) {
+            return Err("Enter a single-line title");
+        }
+        let i = self.sessions.iter().position(|s| s.id == id).ok_or("Chat not found")?;
+        let s = &mut self.sessions[i];
+        let previous = (std::mem::replace(&mut s.title, title.to_owned()), s.custom_title);
+        s.custom_title = true;
+        if self.try_save().is_err() {
+            (self.sessions[i].title, self.sessions[i].custom_title) = previous;
+            return Err("Could not save title");
+        }
+        Ok(())
+    }
+
+    fn try_save(&self) -> std::io::Result<()> {
         let sessions: Vec<Value> = self
             .sessions
             .iter()
@@ -77,6 +98,7 @@ impl Store {
                 json!({
                     "id": s.id,
                     "title": s.title,
+                    "custom_title": s.custom_title,
                     "updated": s.updated,
                     "messages": s.messages.iter()
                         .map(|m| json!({"from_user": m.from_user, "text": m.text}))
@@ -85,12 +107,11 @@ impl Store {
             })
             .collect();
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json!({ "sessions": sessions }).to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        std::fs::write(&tmp, json!({ "sessions": sessions }).to_string())?;
+        std::fs::rename(&tmp, &self.path)
     }
 
     pub fn get(&self, id: u64) -> Option<&ChatSession> {
@@ -103,6 +124,7 @@ impl Store {
         self.sessions.push(ChatSession {
             id,
             title: NEW_TITLE.to_string(),
+            custom_title: false,
             updated: now,
             messages: vec![StoredMsg { from_user: false, text: greeting.to_string() }],
         });
@@ -113,7 +135,7 @@ impl Store {
     /// Append a message; the first user message names an untitled session.
     pub fn push(&mut self, id: u64, from_user: bool, text: &str, now: u64) {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-            if from_user && s.title == NEW_TITLE {
+            if from_user && !s.custom_title && s.title == NEW_TITLE {
                 s.title = derive_title(text);
             }
             s.messages.push(StoredMsg { from_user, text: text.to_string() });
@@ -138,6 +160,7 @@ impl Store {
 fn parse_session(v: &Value) -> Option<ChatSession> {
     Some(ChatSession {
         id: v.get("id")?.as_u64()?,
+        custom_title: v["custom_title"].as_bool().unwrap_or(false),
         title: v.get("title")?.as_str()?.to_string(),
         updated: v.get("updated")?.as_u64().unwrap_or(0),
         messages: v
@@ -214,5 +237,25 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(Store::load(path.clone()).sessions.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_titles_survive_new_messages_and_restart() {
+        let path = std::env::temp_dir().join(crate::engram::new_operation_id());
+        let mut store = Store::load(path.clone());
+        let id = store.create("Hello", 10);
+        assert!(store.rename(id, "  Launch 🌸  ").is_ok());
+        assert!(store.rename(id, "   ").is_err());
+        store.push(id, true, "First message", 11);
+        assert_eq!(Store::load(path.clone()).get(id).unwrap().title, "Launch 🌸");
+        assert!(store.rename(id, NEW_TITLE).is_ok());
+        store.push(id, true, "Second message", 12);
+        assert_eq!(Store::load(path.clone()).get(id).unwrap().title, NEW_TITLE);
+        std::fs::remove_file(path).unwrap();
     }
 }

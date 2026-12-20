@@ -24,6 +24,7 @@ mod logic;
 mod media;
 mod pages;
 mod store;
+mod sidebar;
 mod tokens;
 mod ui;
 mod workspaces;
@@ -48,7 +49,7 @@ use tokens::{hex_a, muted};
 const HOVER_MS: u64 = 190;
 const NAV_PITCH: f32 = 42.0;
 const NAV_ITEM_H: f32 = 38.0;
-const WIDE_BAR_MIN: f32 = 850.0;
+
 const SPLITTER_STEP: f32 = 16.0;
 const PAGE_ANIM_MS: u64 = 2_000;
 const TYPING_MS: u64 = 1_050;
@@ -177,6 +178,10 @@ pub struct PusherApp {
     input: String,
     input_focus: FocusHandle,
     drafts: HashMap<u64, String>,
+    rename: Option<sidebar::Rename>,
+    rename_focus: FocusHandle,
+    recent: Vec<(PathBuf, String)>,
+    recent_generation: u64,
     search: chat_search::SearchQuery,
     search_focus: FocusHandle,
 
@@ -249,6 +254,10 @@ impl PusherApp {
             input: String::new(),
             input_focus: cx.focus_handle().tab_stop(true),
             drafts: HashMap::new(),
+            rename: None,
+            rename_focus: cx.focus_handle(),
+            recent: Vec::new(),
+            recent_generation: 0,
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),
 
@@ -286,6 +295,7 @@ impl PusherApp {
             media: drawer::MediaDrawer::new(library, cx),
         };
 
+        app.refresh_media(cx);
         // Only the initial window starts the service. Replacing a workspace
         // reattaches to it without launching another process.
         let ping_client = app.client.clone();
@@ -432,16 +442,6 @@ impl PusherApp {
         }
         self.drafts.remove(&id);
         cx.notify();
-    }
-
-    fn page_title(&self) -> String {
-        match self.page {
-            Page::Chat => self
-                .store
-                .get(self.current)
-                .map_or_else(|| "Chat".to_string(), |s| s.title.clone()),
-            other => other.label().to_string(),
-        }
     }
 
     // --- tweens -------------------------------------------------------------
@@ -926,145 +926,6 @@ impl PusherApp {
             }))
     }
 
-    /// Sessions list, shared by the inline, compact, and focus-mode views.
-    fn left_panel(&self, now: Instant, width: Option<f32>, cx: &mut Context<Self>) -> Div {
-        let clock = now_secs();
-        let sessions: Vec<_> = self
-            .store
-            .ordered_ids()
-            .into_iter()
-            .filter(|&id| self.store.get(id).is_some_and(|session| self.search.matches(&session.title)))
-            .map(|id| self.session_item(id, clock, now, cx))
-            .collect();
-        let empty = sessions.is_empty();
-        let panel = ui::panel();
-        let panel = match width {
-            Some(width) => panel.w(px(width)).flex_none(),
-            None => panel.flex_1().min_w_0(),
-        };
-        panel
-            .h_full()
-            .flex()
-            .flex_col()
-            .p(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(34.0))
-                    .px(px(6.0))
-                    .child(Self::label("Chats"))
-                    .child(self.mini_button("new-chat", "message-square-plus", now, cx, |this, cx| {
-                        this.new_session(cx);
-                    })),
-            )
-            .child(self.search_field(cx))
-            .child(
-                div()
-                    .id("sessions")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(2.0))
-                    .overflow_y_scroll()
-                    .children(empty.then(|| div().px_2().py_3().text_size(px(13.0))
-                        .text_color(muted(0.76)).child(if self.search.text().trim().is_empty() {
-                            "No chats yet"
-                        } else {
-                            "No matching chats"
-                        })))
-                    .children(sessions),
-            )
-    }
-
-    fn session_item(&self, id: u64, clock: u64, now: Instant, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Some(s) = self.store.get(id) else {
-            return div().id(SharedString::from(format!("ses-gone-{id}")));
-        };
-        let sid = SharedString::from(format!("ses-{id}"));
-        let m = self.mix(&sid, now);
-        let active = self.current == id && self.page == Page::Chat;
-        let trailing = if m > 0.35 {
-            div()
-                .id(SharedString::from(format!("ses-del-{id}")))
-                .size(px(24.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .hover(|d| d.bg(hex_a(tokens::ACCENT, 0x30)))
-                .child(ui::icon("x", 16.0, rgb(tokens::ACCENT)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        this.delete_session(id, cx);
-                    }),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .text_size(px(13.0))
-                .text_color(rgb(tokens::LABEL))
-                .child(store::relative(clock, s.updated))
-                .into_any_element()
-        };
-        div()
-            .id(sid.clone())
-            .tab_index(0)
-            .focus(|s| s.bg(rgb(tokens::ROW_ACTIVE)))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(7.0))
-            .w_full()
-            .h(px(32.0))
-            .px(px(12.0))
-            .rounded(px(12.0))
-            .bg(if active {
-                hex_a(tokens::ROW_ACTIVE, 0xff)
-            } else {
-                hex_a(tokens::ACCENT, (0x14 as f32 * m) as u8)
-            })
-            .cursor_pointer()
-            .on_hover(self.hover_tween(&sid, cx))
-            .children(active.then(|| {
-                div()
-                    .absolute()
-                    .left(px(1.0))
-                    .top(px(9.0))
-                    .bottom(px(9.0))
-                    .w(px(3.0))
-                    .rounded_full()
-                    .bg(rgb(tokens::ACCENT))
-            }))
-            .child(ui::icon(
-                "message-square",
-                20.0,
-                if active { rgb(tokens::ACCENT) } else { rgb(tokens::ICON_IDLE) },
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(14.0))
-                    .text_color(muted(if active { 1.0 } else { 0.82 + 0.1 * m }))
-                    .child(s.title.clone()),
-            )
-            .child(trailing)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.select_session(id, cx);
-                this.input_focus.focus(window, cx);
-            }))
-    }
-
     fn rail(&self, now: Instant, cx: &mut Context<Self>) -> Div {
         let items: Vec<_> = RAIL.into_iter().map(|p| self.nav_item(p, now, cx)).collect();
         let pos = self.nav.value(now);
@@ -1168,7 +1029,7 @@ impl PusherApp {
 
     /// Chrome-only strip above the panels, like Gentle Shell's.
     fn top_strip(&self, now: Instant, vw: f32, show_sidebar_toggle: bool, cx: &mut Context<Self>) -> Div {
-        let roomy = vw >= WIDE_BAR_MIN;
+
         let unread = self.unread();
         let mut bell = self.icon_button("tb-bell", "bell", self.notif_open, now, cx, |this, cx| {
             this.notif_open = !this.notif_open;
@@ -1237,14 +1098,6 @@ impl PusherApp {
                                 }
                                 cx.notify();
                             }))
-                    }))
-                    .children(roomy.then(|| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(16.0))
-                            .text_color(muted(0.6))
-                            .child(self.page_title())
                     })),
             )
             .child(

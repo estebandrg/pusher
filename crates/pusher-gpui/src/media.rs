@@ -99,6 +99,24 @@ fn validate(path: &Path) -> io::Result<(Kind, String)> {
     Ok(media)
 }
 
+pub fn recent_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut videos: Vec<_> = paths.iter().filter(|p| matches!(media_type(p), Some((Kind::Video, _)))).cloned().collect();
+    videos.sort();
+    videos.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    videos.truncate(12);
+    videos
+}
+
+pub fn video_time(path: &Path) -> String {
+    clip_timing(path, Kind::Video).map(|(seconds, _)| duration_label(seconds)).unwrap_or_else(|_| "–:––".into())
+}
+
+fn duration_label(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+    else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
 fn clip_timing(path: &Path, kind: Kind) -> io::Result<(f64, bool)> {
     if matches!(kind, Kind::Image) {
         return Ok((2.0, false));
@@ -362,5 +380,17 @@ mod tests {
             .arg(&output).args(["-vn", "-t", "0.3", "-ac", "1", "-f", "s16le", "-"]));
         assert!(voice.chunks_exact(2).any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 100));
         assert!(import(&dir, &output).unwrap().is_file());
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    #[test]
+    fn recent_videos_ignore_images_and_show_clip_time() {
+        let paths = ["a.jpg", "b.mp4", "c.wav", "d.mov"].map(PathBuf::from);
+        assert_eq!(recent_paths(&paths), [paths[1].clone(),paths[3].clone()]);
+        assert_eq!(duration_label(75.2), "1:15");
+        assert_eq!(duration_label(3605.), "1:00:05");
     }
 }

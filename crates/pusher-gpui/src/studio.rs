@@ -882,3 +882,12 @@ pub(crate) fn provider_missing(provider: &str, installed: bool) -> Option<&'stat
         _ => "The opencode CLI was not found on PATH.",
     })
 }
+
+impl PusherApp {
+    pub(crate) fn open_recent(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.studio.tab = Tab::Media;
+        self.studio.media_selected = Some(path);
+        self.go(Page::Studio, cx);
+        cx.notify();
+    }
+}
