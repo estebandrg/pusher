@@ -337,6 +337,14 @@ pub fn what_worked(store: &Store, workspace: i64) -> Option<String> {
         lines.push("Worst variants:".into());
         lines.extend(worst.iter().map(|x| variant_line(x)));
     }
+    let experiments = crate::experiments::learned(store, workspace);
+    if !experiments.is_empty() {
+        lines.push("Finished experiments (verdicts from the real numbers at 24 h):".into());
+        for x in &experiments {
+            let what = if x.metric == "engagement" { "engagement rate" } else { "views" };
+            lines.push(format!("- \"{}\": arm \"{}\" led by {:+}% in {what} ({})", one_line(&x.name, 60), one_line(&x.leader, 40), x.lift_percent, x.confidence));
+        }
+    }
     if !by_hour.is_empty() {
         lines.push("Best local posting hours per account (mean views per post):".into());
         for (account, hours) in &by_hour {

@@ -59,11 +59,11 @@ pub struct Occ {
     pub at: Result<(i64, u8), String>,
 }
 
-fn local_date(tz: &jiff::tz::TimeZone, ts: i64) -> Result<jiff::civil::Date, String> {
+pub(crate) fn local_date(tz: &jiff::tz::TimeZone, ts: i64) -> Result<jiff::civil::Date, String> {
     Ok(jiff::Timestamp::from_second(ts).map_err(|e| e.to_string())?.to_zoned(tz.clone()).date())
 }
 
-fn parse_date(text: &str, what: &str) -> Result<jiff::civil::Date, String> {
+pub(crate) fn parse_date(text: &str, what: &str) -> Result<jiff::civil::Date, String> {
     if text.len() != 10 {
         return Err(format!("{what} must be a date written as YYYY-MM-DD."));
     }
@@ -432,7 +432,7 @@ pub fn prompt_block(st: &Store, ws: i64) -> String {
 
 // ------------------------------------------------------------ validation --
 
-fn clean_time(t: &str) -> Result<String, String> {
+pub(crate) fn clean_time(t: &str) -> Result<String, String> {
     let bad = || format!("{t:?} is not a time written as HH:MM.");
     let b = t.as_bytes();
     if b.len() != 5 || b[2] != b':' || !b.iter().enumerate().all(|(i, c)| i == 2 || c.is_ascii_digit()) {
