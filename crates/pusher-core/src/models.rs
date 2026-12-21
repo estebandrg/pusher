@@ -140,7 +140,7 @@ impl Request {
             }
             Provider::Opencode => {
                 let mut a: Vec<String> =
-                    ["opencode", "run", "--format", "json", "--archived", "-m"].map(String::from).into();
+                    ["opencode", "run", "--format", "json", "--archived", "--agent", OPENCODE_AGENT, "-m"].map(String::from).into();
                 a.push(self.model.clone());
                 a
             }
@@ -155,6 +155,25 @@ impl Request {
         argv.push(prompt);
         argv
     }
+}
+
+/// The opencode agent Pusher runs as. The owner's default agent may run shell
+/// commands and edit files; a model call from Pusher must only answer.
+pub const OPENCODE_AGENT: &str = "pusher-model";
+
+/// `opencode.json` declaring [`OPENCODE_AGENT`] with every permission denied.
+/// The runner writes it into the scratch directory each call runs in.
+pub fn opencode_config() -> String {
+    serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "agent": { OPENCODE_AGENT: {
+            "mode": "primary",
+            "description": "Pusher model call: answers with JSON, uses no tools.",
+            "prompt": "You answer only with the JSON the user asks for. You have no tools: never run commands, read or write files, or browse.",
+            "permission": { "*": "deny" }
+        }}
+    })
+    .to_string()
 }
 
 // ----------------------------------------------------------------- usage --
@@ -460,7 +479,7 @@ mod tests {
     fn opencode_argv_archives_the_session_and_asks_for_the_schema_in_the_prompt() {
         let r = Request::new(Provider::Opencode, "opencode/deepseek-v4.1-flash-free", "Make it.", Some(schema())).unwrap();
         let a = r.argv();
-        assert_eq!(&a[..7], ["opencode", "run", "--format", "json", "--archived", "-m", "opencode/deepseek-v4.1-flash-free"]);
+        assert_eq!(&a[..9], ["opencode", "run", "--format", "json", "--archived", "--agent", OPENCODE_AGENT, "-m", "opencode/deepseek-v4.1-flash-free"]);
         let prompt = a.last().unwrap();
         assert!(prompt.starts_with("Make it.") && prompt.contains("ONLY a JSON value") && prompt.contains("\"required\""));
     }

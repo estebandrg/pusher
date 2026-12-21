@@ -48,6 +48,8 @@ pub fn run_argv(argv: &[String], timeout: Duration) -> Result<Raw, ModelError> {
         }
     }
     let _cleanup = Cleanup(scratch.clone());
+    // opencode reads its project config from the working directory: run as a tool-less agent.
+    std::fs::write(scratch.join("opencode.json"), models::opencode_config()).map_err(|e| ModelError::Failed(format!("cannot write the opencode config: {e}")))?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(&scratch)
@@ -136,6 +138,16 @@ mod tests {
         assert!(cwd.contains("pusher-ai-"), "{cwd}");
         assert_eq!(lines.next(), Some("done"), "cat saw EOF immediately");
         assert!(!std::path::Path::new(&cwd).exists(), "scratch removed");
+    }
+
+    #[test]
+    fn opencode_runs_as_a_tool_less_agent_declared_in_the_scratch_directory() {
+        // The owner's default opencode agent may run shell commands; Pusher's calls must not.
+        let raw = run_argv(&sh("cat opencode.json"), Duration::from_secs(5)).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&raw.stdout).unwrap();
+        let agent = &config["agent"][models::OPENCODE_AGENT];
+        assert_eq!(agent["mode"], "primary");
+        assert_eq!(agent["permission"]["*"], "deny");
     }
 
     #[test]
