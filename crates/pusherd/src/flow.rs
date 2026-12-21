@@ -114,9 +114,10 @@ fn account_json(a: &crate::store::Account) -> Value {
     let now = crate::scheduler::unix_now();
     json!({"id": a.id, "handle": a.handle, "network": a.network, "note": a.note, "hue": a.hue, "auth_state": a.auth_state, "has_credentials": has,
            "display_name": a.display_name, "avatar_url": a.avatar_url, "followers": a.followers, "following": a.following, "likes": a.likes, "videos": a.videos,
-           "scopes": a.scopes, "metrics_scope": crate::metrics::metrics_scope(a.scopes.as_deref()), "linked_at": a.linked_at, "stats_at": a.stats_at,
+           "scopes": a.scopes, "metrics_scope": crate::net::can_measure(a), "linked_at": a.linked_at, "stats_at": a.stats_at,
            "relink_soon": a.auth_state == "linked" && crate::tiktok::relink_soon(a.id, now),
-           "link_error": crate::tiktok::last_error(a.id)})
+           "link_error": crate::tiktok::last_error(a.id),
+           "readiness": crate::net::readiness(a)})
 }
 
 /// Like `write_private`, for raw bytes (a video chunk on its way out).
@@ -127,6 +128,46 @@ pub(crate) fn write_private_bytes(path: &std::path::Path, body: &[u8]) -> Result
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
     f.write_all(body).and_then(|()| f.sync_all()).map_err(|e| e.to_string())
+}
+
+/// Apply `public_base_url` / `public_port` of a request to the saved keys (`null` clears one). The base is an https
+/// origin (with an optional path), and it needs the local port the owner's tunnel or host forwards to.
+fn set_public(keys: &mut Value, o: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let mut next = keys.clone();
+    if let Some(v) = o.get("public_base_url") {
+        if v.is_null() {
+            next.as_object_mut().map(|m| m.remove("public_base_url"));
+        } else {
+            let r = v.as_str().ok_or("public_base_url must be a string")?.trim().trim_end_matches('/');
+            let host = r.strip_prefix("https://").unwrap_or("").split('/').next().unwrap_or("");
+            if host.is_empty() || host.contains('@') || r.len() > 300 || r.chars().any(|c| c.is_control() || c.is_whitespace()) || r.contains('#') || r.contains('?') {
+                return Err("public_base_url must be an https address (for example https://clips.example.com), without a query or fragment.".into());
+            }
+            next["public_base_url"] = json!(r);
+        }
+    }
+    if let Some(v) = o.get("public_port") {
+        if v.is_null() {
+            next.as_object_mut().map(|m| m.remove("public_port"));
+        } else {
+            let p = v.as_u64().filter(|p| (1..=65535).contains(p)).ok_or("public_port must be a port number (1-65535).")?;
+            next["public_port"] = json!(p);
+        }
+    }
+    if next.get("public_base_url").is_some() != next.get("public_port").is_some() {
+        return Err("public_base_url and public_port go together: the https address and the local port your tunnel or host forwards to.".into());
+    }
+    *keys = next;
+    Ok(())
+}
+
+/// The redirect registered in the Meta app: an https address, one line.
+fn redirect_uri(v: &Value) -> Result<String, String> {
+    let r = v.as_str().ok_or("redirect_uri must be a string")?.trim();
+    if !r.starts_with("https://") || r.len() > 300 || r.chars().any(|c| c.is_control() || c.is_whitespace()) || r.contains('#') || r.contains('?') {
+        return Err("redirect_uri must be the https address registered in your Meta app, without a query or fragment.".into());
+    }
+    Ok(r.to_owned())
 }
 
 fn short_secret(o: &serde_json::Map<String, Value>, k: &str) -> Result<String, String> {
@@ -443,6 +484,7 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         pusher_core::slots::check_rules(&RULES, &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
         let slot = st.add_slot(ws, &new).map_err(|e| e.to_string())?;
         let linked = (|| {
+            st.set_slot_account(slot, account.id)?;
             if let Some(a) = &auto {
                 st.set_slot_auto_publish(slot, Some(a))?;
             }
@@ -511,6 +553,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
         "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
         "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     ];
+    if let Some(done) = crate::net::command(store, name, body) {
+        return Some(done); // account.link_finish, network.list
+    }
     if !OURS.contains(&name) {
         return None;
     }
@@ -737,9 +782,14 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     .ok_or_else(|| "There is no such job.".into())
             }
             "account.add" => {
-                only(o, &["handle", "note", "hue"])?;
+                only(o, &["handle", "note", "hue", "network"])?;
+                // Validated before anything is written: an unknown network leaves no row.
+                let network = match o.get("network") {
+                    None | Some(Value::Null) => "tiktok",
+                    Some(v) => crate::net::parse_network(v.as_str().ok_or("network must be a string")?)?,
+                };
                 let st = lock(store);
-                let id = st.add_account(text(o, "handle")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0), clock())?;
+                let id = st.add_account_on(network, text(o, "handle")?, o.get("note").and_then(Value::as_str).unwrap_or(""), o.get("hue").and_then(Value::as_i64).unwrap_or(0), clock())?;
                 // A new account is linked where it was added (the default workspace without `workspace`).
                 st.link_account(ws, id)?;
                 Ok(json!({"id": id}))
@@ -767,18 +817,20 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "account.remove" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
-                let linked = lock(store).get_account(id).map_err(|e| e.to_string())?.is_some_and(|a| a.auth_state == "linked" || a.auth_state == "needs_relink");
-                // Refuse before touching TikTok if the account still has planned slots.
+                let found = lock(store).get_account(id).map_err(|e| e.to_string())?;
+                let linked = found.as_ref().is_some_and(|a| a.auth_state == "linked" || a.auth_state == "needs_relink");
+                let net = crate::net::of(found.as_ref().map_or("tiktok", |a| a.network.as_str()));
+                // Refuse before touching the network if the account still has planned slots.
                 {
                     let s = lock(store);
                     if let Some(a) = s.get_account(id).map_err(|e| e.to_string())? {
-                        let open = s.open_slots_for(&a.handle).map_err(|e| e.to_string())?;
+                        let open = s.open_slots_for_account(&a).map_err(|e| e.to_string())?;
                         if open > 0 {
                             return Err(format!("{} has {open} planned slot(s). Cancel or move them first.", a.handle));
                         }
                     }
                 }
-                let warning = if linked { crate::tiktok::unlink(store, id)? } else { crate::tiktok::link_cancel(id); None };
+                let warning = if linked { net.unlink(store, id)? } else { crate::tiktok::link_cancel(id); None };
                 lock(store).remove_account(id)?;
                 if let Ok(p) = oauth_file(id) {
                     let _ = std::fs::remove_file(p);
@@ -786,14 +838,43 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({"warning": warning}))
             }
             "account.set_oauth" => {
-                only(o, &["id", "client_key", "client_secret"])?;
+                only(o, &["id", "client_key", "client_secret", "redirect_uri", "public_base_url", "public_port"])?;
                 let id = int(o, "id")?;
-                let (key, secret) = (short_secret(o, "client_key")?, short_secret(o, "client_secret")?);
                 let acc = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                let has_public = o.contains_key("public_base_url") || o.contains_key("public_port");
+                if has_public && acc.network != "instagram" {
+                    return Err(format!("public_base_url and public_port are only used by Instagram, which needs a public address to download videos from; {} uploads the file itself.", crate::net::of(&acc.network).label()));
+                }
+                // The public address can be changed while linked: it is not a key. Without keys in the request only it changes.
+                if has_public && !o.contains_key("client_key") && !o.contains_key("client_secret") {
+                    let mut saved = crate::net::oauth_config(id).filter(|v| v.get("client_key").is_some()).ok_or("Save this account's keys first.")?;
+                    set_public(&mut saved, o)?;
+                    write_private(&oauth_file(id)?, &saved.to_string())?;
+                    return Ok(json!({}));
+                }
+                let (key, secret) = (short_secret(o, "client_key")?, short_secret(o, "client_secret")?);
                 if acc.auth_state == "linked" {
                     return Err("This account is linked with its current keys. Unlink it before changing them.".into());
                 }
-                write_private(&oauth_file(id)?, &json!({"client_key": key, "client_secret": secret}).to_string())?;
+                let mut keys = json!({"client_key": key, "client_secret": secret});
+                match (acc.network.as_str(), o.get("redirect_uri")) {
+                    ("instagram", Some(v)) => keys["redirect_uri"] = json!(redirect_uri(v)?),
+                    ("instagram", None) => return Err("Instagram needs the redirect_uri registered in your Meta app (an https address).".into()),
+                    (_, Some(_)) => return Err(format!("redirect_uri is only used by Instagram; {} links through a loopback address.", crate::net::of(&acc.network).label())),
+                    _ => {}
+                }
+                if acc.network == "instagram" {
+                    // Saving the keys again keeps the public address unless the request gives a new one.
+                    if let Some(old) = crate::net::oauth_config(id) {
+                        for k in ["public_base_url", "public_port"] {
+                            if let Some(v) = old.get(k) {
+                                keys[k] = v.clone();
+                            }
+                        }
+                    }
+                    set_public(&mut keys, o)?;
+                }
+                write_private(&oauth_file(id)?, &keys.to_string())?;
                 lock(store).set_auth_state(id, "configured").map(|()| json!({}))
             }
             "account.clear_oauth" => {
@@ -807,11 +888,13 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "account.link_start" => {
                 only(o, &["id", "scopes"])?;
-                let scopes: Vec<&str> = match o.get("scopes") {
-                    Some(v) => v.as_array().ok_or("scopes must be a list")?.iter().map(|x| x.as_str().ok_or("scopes must be strings")).collect::<Result<_, _>>()?,
-                    None => vec!["user.info.stats", "video.list", "video.publish"],
+                let scopes: Option<Vec<String>> = match o.get("scopes") {
+                    Some(v) => Some(v.as_array().ok_or("scopes must be a list")?.iter().map(|x| x.as_str().map(str::to_owned).ok_or("scopes must be strings")).collect::<Result<_, _>>()?),
+                    None => None,
                 };
-                crate::tiktok::start_link(store, int(o, "id")?, &scopes, clock())
+                let id = int(o, "id")?;
+                let acc = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                crate::net::of(&acc.network).link_start(store, id, scopes, clock())
             }
             "account.link_status" => {
                 only(o, &["id"])?;
@@ -824,21 +907,26 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "account.unlink" => {
                 only(o, &["id"])?;
-                let warning = crate::tiktok::unlink(store, int(o, "id")?)?;
+                let id = int(o, "id")?;
+                let network = lock(store).get_account(id).map_err(|e| e.to_string())?.map_or_else(|| "tiktok".to_owned(), |a| a.network);
+                let warning = crate::net::of(&network).unlink(store, id)?;
                 Ok(json!({"warning": warning}))
             }
             "account.refresh_profile" => {
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
-                let state = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?.auth_state;
-                if state != "linked" {
+                let acc = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
+                if acc.auth_state != "linked" {
                     return Err("Only a linked account has a profile to refresh.".into());
                 }
-                crate::tiktok::refresh_profile(store, id, clock())?;
+                crate::net::of(&acc.network).refresh_profile(store, id, clock())?;
                 Ok(json!({}))
             }
             "account.creator_info" => {
                 only(o, &["id"])?;
+                if let Some(a) = lock(store).get_account(int(o, "id")?).map_err(|e| e.to_string())?.filter(|a| a.network != "tiktok") {
+                    return Err(format!("Creator info is a TikTok feature. {} accounts have no per-account posting options to query.", crate::net::of(&a.network).label()));
+                }
                 let i = crate::publish::creator_info(store, int(o, "id")?, clock())?;
                 Ok(json!({"username": i.username, "nickname": i.nickname, "privacy_options": i.privacy_options, "comment_disabled": i.comment_disabled,
                           "duet_disabled": i.duet_disabled, "stitch_disabled": i.stitch_disabled, "max_duration_sec": i.max_duration_sec}))

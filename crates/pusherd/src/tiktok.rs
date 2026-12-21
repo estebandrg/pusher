@@ -180,12 +180,12 @@ fn revoke(ep: &Endpoints, key: &str, secret: &str, token: &str) -> Result<(), Ca
 // ----------------------------------------------------------- credentials --
 
 #[derive(Debug, Clone)]
-struct Credentials {
-    key: String,
-    secret: String,
+pub(crate) struct Credentials {
+    pub(crate) key: String,
+    pub(crate) secret: String,
 }
 
-fn credentials(id: i64) -> Result<Credentials, String> {
+pub(crate) fn credentials(id: i64) -> Result<Credentials, String> {
     let path = crate::flow::oauth_file(id)?;
     let text = std::fs::read_to_string(&path).map_err(|_| "Save this account's client key and secret first.".to_string())?;
     let v: Value = serde_json::from_str(&text).map_err(|_| "The saved client keys are unreadable; save them again.".to_string())?;
@@ -241,7 +241,7 @@ pub fn load_tokens(id: i64) -> Option<Stored> {
     })
 }
 
-fn delete_tokens(id: i64) {
+pub(crate) fn delete_tokens(id: i64) {
     if let Ok(p) = tokens_file(id) {
         let _ = std::fs::remove_file(p);
     }
@@ -272,7 +272,7 @@ fn with_sessions<R>(f: impl FnOnce(&mut HashMap<i64, Session>) -> R) -> R {
     f(SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
 }
 
-fn set_status(id: i64, cancel: &Arc<AtomicBool>, status: LinkStatus) {
+pub(crate) fn set_status(id: i64, cancel: &Arc<AtomicBool>, status: LinkStatus) {
     with_sessions(|m| {
         // A newer session for the same account owns the slot; an old thread must not overwrite it.
         if let Some(s) = m.get_mut(&id).filter(|s| Arc::ptr_eq(&s.cancel, cancel)) {
@@ -281,7 +281,7 @@ fn set_status(id: i64, cancel: &Arc<AtomicBool>, status: LinkStatus) {
     });
 }
 
-fn note_error(id: i64, error: Option<String>) {
+pub(crate) fn note_error(id: i64, error: Option<String>) {
     let mut g = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     match error {
@@ -309,6 +309,29 @@ pub fn link_status(id: i64, now: i64) -> Value {
     })
 }
 
+/// Open a link session for a network that does not use `start_link`'s TikTok
+/// listener (YouTube runs its own; Instagram waits for a pasted address). A
+/// second one for the same account replaces and cancels the first.
+pub(crate) fn open_session(id: i64, url: &str, now: i64) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    with_sessions(|m| {
+        if let Some(old) = m.insert(id, Session { status: LinkStatus::Waiting, url: url.to_owned(), started: now, cancel: cancel.clone() }) {
+            old.cancel.store(true, Ordering::SeqCst);
+        }
+    });
+    cancel
+}
+
+/// The cancel flag that identifies the account's open link session.
+pub(crate) fn session_cancel(id: i64) -> Option<Arc<AtomicBool>> {
+    with_sessions(|m| m.get(&id).map(|s| s.cancel.clone()))
+}
+
+/// When the account's link session started, if one is open.
+pub(crate) fn session_started(id: i64) -> Option<i64> {
+    with_sessions(|m| m.get(&id).map(|s| s.started))
+}
+
 pub fn link_cancel(id: i64) {
     with_sessions(|m| {
         if let Some(s) = m.remove(&id) {
@@ -317,13 +340,13 @@ pub fn link_cancel(id: i64) {
     });
 }
 
-fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; n];
     std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).map_err(|e| format!("no secure randomness available: {e}"))?;
     Ok(buf)
 }
 
-fn new_verifier() -> Result<String, String> {
+pub(crate) fn new_verifier() -> Result<String, String> {
     // Keep only unbiased bytes and draw more until there are 64 (about 3 in 4 survive).
     let mut kept: Vec<u8> = Vec::with_capacity(64);
     for _ in 0..16 {
@@ -335,12 +358,12 @@ fn new_verifier() -> Result<String, String> {
     Err("could not draw a code verifier".into())
 }
 
-fn page(status: &str, title: &str, body: &str) -> Vec<u8> {
+pub(crate) fn page(status: &str, title: &str, body: &str) -> Vec<u8> {
     let html = format!("<!doctype html><meta charset=utf-8><title>Pusher</title><body style=\"font:16px system-ui;background:#100b12;color:#f7eaf0;display:grid;place-items:center;height:100vh;margin:0\"><div style=\"max-width:30em;padding:2em\"><h2 style=\"color:#f65e9f\">{title}</h2><p>{body}</p></div>");
     format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n{html}", html.len()).into_bytes()
 }
 
-fn read_head(stream: &mut TcpStream) -> Option<String> {
+pub(crate) fn read_head(stream: &mut TcpStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -354,7 +377,7 @@ fn read_head(stream: &mut TcpStream) -> Option<String> {
 }
 
 /// Same length and same bytes, without stopping at the first difference.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -544,11 +567,12 @@ pub fn maintain(store: &Shared, now: i64) {
     });
     let accounts = lock(store).list_accounts().unwrap_or_default();
     for a in accounts.iter().filter(|a| a.auth_state == "linked") {
+        let net = crate::net::of(&a.network);
         let stale = a.stats_at.is_none_or(|t| now - t >= STATS_EVERY_SECS);
-        let expiring = load_tokens(a.id).is_none_or(|t| t.access_expires_at - now <= RENEW_BEFORE_SECS);
+        let expiring = load_tokens(a.id).is_none_or(|t| net.access_due(&t, now));
         if stale || expiring {
             // Errors are kept in LAST_ERROR for the UI; the next pass tries again.
-            let _ = refresh_profile(store, a.id, now);
+            let _ = net.refresh_profile(store, a.id, now);
         }
     }
     // Post ids TikTok has not given yet, then the numbers of the posts that are due.

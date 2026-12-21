@@ -55,7 +55,8 @@ fn has_video_list(scopes: Option<&str>) -> bool {
     scopes.is_some_and(|s| s.split(',').any(|x| x == "video.list"))
 }
 
-/// Whether an account can report per-video numbers (it was linked with `video.list`).
+/// Whether a TikTok account can report per-video numbers (it was linked with `video.list`).
+#[allow(dead_code)]
 pub fn metrics_scope(scopes: Option<&str>) -> bool {
     has_video_list(scopes)
 }
@@ -137,7 +138,7 @@ pub fn refresh_metrics(store: &Shared, now: i64) -> usize {
         let (linked, scoped, retry_at) = {
             let s = lock(store);
             let acc = s.get_account(account).ok().flatten();
-            (acc.as_ref().is_some_and(|a| a.auth_state == "linked"), acc.as_ref().is_some_and(|a| has_video_list(a.scopes.as_deref())), s.metrics_state(account).ok().flatten().map_or(0, |m| pending_retry(m.retry_at, now)))
+            (acc.as_ref().is_some_and(|a| a.auth_state == "linked"), acc.as_ref().is_some_and(crate::net::can_measure), s.metrics_state(account).ok().flatten().map_or(0, |m| pending_retry(m.retry_at, now)))
         };
         // Without the permission there is nothing to ask: the account reports `metrics_scope: false`.
         if !linked || !scoped || retry_at > now {
@@ -155,6 +156,12 @@ pub fn refresh_metrics(store: &Shared, now: i64) -> usize {
 }
 
 fn refresh_account(store: &Shared, account: i64, ids: &[i64], now: i64) -> (usize, Option<String>) {
+    let network = lock(store).get_account(account).ok().flatten().map_or_else(|| "tiktok".to_owned(), |a| a.network);
+    crate::net::of(&network).measure(store, account, ids, now)
+}
+
+/// TikTok's numbers: the video query, a chunk of ids at a time.
+pub(crate) fn refresh_tiktok(store: &Shared, account: i64, ids: &[i64], now: i64) -> (usize, Option<String>) {
     let stored = match tiktok::ensure_access(store, account, now) {
         Ok(s) => s,
         Err(e) => return (0, Some(e)),
@@ -183,14 +190,19 @@ fn refresh_account(store: &Shared, account: i64, ids: &[i64], now: i64) -> (usiz
 
 // -------------------------------------------------------------- reports --
 
-fn snapshot_json(post_id: i64, at: i64, views: i64, likes: i64, comments: i64, shares: i64) -> Value {
-    json!({"post_id": post_id.to_string(), "at": at, "views": views, "likes": likes, "comments": comments, "shares": shares})
+fn snapshot_json(post_id: String, at: i64, views: i64, likes: i64, comments: i64, shares: i64) -> Value {
+    json!({"post_id": post_id, "at": at, "views": views, "likes": likes, "comments": comments, "shares": shares})
 }
 
 /// `metrics` of a slot or variant row: the latest numbers, or `null`.
 pub fn row_metrics(store: &Store, slot_id: Option<i64>) -> Value {
     let latest = slot_id.and_then(|id| store.slot_metrics(id).ok().flatten());
     latest.map_or(Value::Null, |s| json!({"at": s.at, "views": s.views, "likes": s.likes, "comments": s.comments, "shares": s.shares}))
+}
+
+/// A post id as the owner knows it: TikTok's number, or the id YouTube/Instagram gave.
+fn shown(store: &Store, key: i64) -> String {
+    store.post_external(key).unwrap_or_else(|| key.to_string())
 }
 
 /// `metrics.post`: ids, visibility and every snapshot of a slot's post(s).
@@ -203,8 +215,8 @@ pub fn post_report(store: &Store, slot_id: i64) -> Result<Value, String> {
     Ok(json!({
         "slot_id": slot_id,
         "visibility": visibility,
-        "post_ids": ids.iter().map(i64::to_string).collect::<Vec<_>>(),
-        "snapshots": snapshots.iter().map(|s| snapshot_json(s.post_id, s.at, s.views, s.likes, s.comments, s.shares)).collect::<Vec<_>>(),
+        "post_ids": ids.iter().map(|i| shown(store, *i)).collect::<Vec<_>>(),
+        "snapshots": snapshots.iter().map(|s| snapshot_json(shown(store, s.post_id), s.at, s.views, s.likes, s.comments, s.shares)).collect::<Vec<_>>(),
     }))
 }
 
@@ -272,7 +284,7 @@ pub fn overview(store: &Store, workspace: i64, since: Option<i64>) -> Result<Val
     for a in store.linked_accounts(workspace).map_err(|e| e.to_string())? {
         let totals = by_account.get(&a.handle.to_lowercase()).copied().unwrap_or_default();
         let state = store.metrics_state(a.id).map_err(|e| e.to_string())?;
-        let mut row = head(&[("account_id", a.id.into()), ("account", a.handle.clone().into()), ("metrics_scope", has_video_list(a.scopes.as_deref()).into())]);
+        let mut row = head(&[("account_id", a.id.into()), ("account", a.handle.clone().into()), ("metrics_scope", crate::net::can_measure(&a).into())]);
         row.insert("growth".into(), growth(store, a.id, from)?);
         row.insert("last_refresh".into(), state.as_ref().and_then(|m| m.last_ok_at).into());
         row.insert("error".into(), state.and_then(|m| m.error).into());

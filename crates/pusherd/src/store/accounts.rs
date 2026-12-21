@@ -18,17 +18,36 @@ CREATE TABLE IF NOT EXISTS accounts (
     auth_state TEXT NOT NULL DEFAULT 'not_configured',
     created_at INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS accounts_handle ON accounts(lower(handle));
+-- Posts whose id is not a number (YouTube, Instagram): `post_key` is a negative
+-- number standing for them in the tables that were made for TikTok's numeric ids.
+CREATE TABLE IF NOT EXISTS external_posts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    network     TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    UNIQUE (network, external_id)
+);
 ";
 
-/// Profile columns added after the registry shipped.
+/// Profile columns added after the registry shipped, and the index that makes
+/// a handle unique per network (it was unique across all networks before).
+/// Idempotent; every row and id is kept (old handles were unique, so they stay
+/// unique per network).
 pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     let have: Vec<String> = conn.prepare("PRAGMA table_info(accounts)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !have.iter().any(|c| c == "network") {
+        conn.execute("ALTER TABLE accounts ADD COLUMN network TEXT NOT NULL DEFAULT 'tiktok'", [])?;
+    }
     for (name, ty) in [("open_id", "TEXT"), ("display_name", "TEXT"), ("avatar_url", "TEXT"), ("followers", "INTEGER"), ("following", "INTEGER"),
         ("likes", "INTEGER"), ("videos", "INTEGER"), ("scopes", "TEXT"), ("linked_at", "INTEGER"), ("stats_at", "INTEGER")] {
         if !have.iter().any(|c| c == name) {
             conn.execute(&format!("ALTER TABLE accounts ADD COLUMN {name} {ty}"), [])?;
         }
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS accounts_network_handle ON accounts(network, lower(handle)); DROP INDEX IF EXISTS accounts_handle;")?;
+    // A slot remembers which account it was made for: two networks may share a handle.
+    let slot_cols: Vec<String> = conn.prepare("PRAGMA table_info(slots)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !slot_cols.iter().any(|c| c == "account_id") {
+        conn.execute("ALTER TABLE slots ADD COLUMN account_id INTEGER", [])?;
     }
     Ok(())
 }
@@ -75,14 +94,21 @@ pub fn normalize_handle(raw: &str) -> Result<String, String> {
 
 impl Store {
     pub fn add_account(&self, handle: &str, note: &str, hue: i64, now: i64) -> Result<i64, String> {
+        self.add_account_on("tiktok", handle, note, hue, now)
+    }
+
+    /// Register an account of `network` (already validated by the caller).
+    /// The same handle may exist once per network.
+    pub fn add_account_on(&self, network: &str, handle: &str, note: &str, hue: i64, now: i64) -> Result<i64, String> {
         let handle = normalize_handle(handle)?;
         if note.chars().count() > MAX_NOTE {
             return Err(format!("The note must be at most {MAX_NOTE} characters."));
         }
         self.conn
-            .execute("INSERT INTO accounts (handle, note, hue, created_at) VALUES (?1, ?2, ?3, ?4)", params![handle, note.trim(), hue.rem_euclid(6), now])
+            .execute("INSERT INTO accounts (handle, network, note, hue, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![handle, network, note.trim(), hue.rem_euclid(6), now])
             .map_err(|e| match e {
-                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => format!("{handle} is already registered."),
+                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation && network == "tiktok" => format!("{handle} is already registered."),
+                rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation => format!("{handle} is already registered on {network}."),
                 other => other.to_string(),
             })?;
         Ok(self.conn.last_insert_rowid())
@@ -155,7 +181,58 @@ impl Store {
         ).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    /// The account another row of the same network already links to this user, if any.
+    pub fn account_with_open_id_on(&self, network: &str, open_id: &str) -> rusqlite::Result<Option<Account>> {
+        self.conn.query_row(&format!("SELECT {COLUMNS} FROM accounts WHERE network = ?1 AND open_id = ?2 AND auth_state IN ('linked','needs_relink')"), params![network, open_id], Self::account_from).optional()
+    }
+
+    /// Remember which account a slot was made for (handles are not unique across networks).
+    pub fn set_slot_account(&self, slot_id: i64, account_id: i64) -> Result<(), String> {
+        self.conn.execute("UPDATE slots SET account_id = ?2 WHERE id = ?1", params![slot_id, account_id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn clear_slot_account(&self, slot_id: i64) -> Result<(), String> {
+        self.conn.execute("UPDATE slots SET account_id = NULL WHERE id = ?1", [slot_id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The account a slot posts to: the one it was made for, else the only one with its handle.
+    pub fn account_for_slot(&self, slot_id: i64, handle: &str) -> Result<Option<Account>, String> {
+        let id: Option<i64> = self.conn.query_row("SELECT account_id FROM slots WHERE id = ?1", [slot_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.flatten();
+        if let Some(a) = id.map(|i| self.get_account(i)).transpose().map_err(|e| e.to_string())?.flatten() {
+            return Ok(Some(a));
+        }
+        let mut same: Vec<Account> = self.list_accounts().map_err(|e| e.to_string())?.into_iter().filter(|a| a.handle.eq_ignore_ascii_case(handle.trim())).collect();
+        match same.len() {
+            0 => Ok(None),
+            1 => Ok(same.pop()),
+            _ => Err(format!("{} exists on more than one network, and this slot does not say which. Schedule it again choosing the account.", handle.trim())),
+        }
+    }
+
+    /// Slots of this account (by id, or by handle when made without one) that are still going to happen.
+    pub fn open_slots_for_account(&self, a: &Account) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM slots WHERE (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready')",
+            params![a.id, a.handle],
+            |r| r.get(0),
+        )
+    }
+
+    /// The number that stands for a post of another network in the metrics tables (made on first use).
+    pub fn post_key(&self, network: &str, external_id: &str) -> Result<i64, String> {
+        self.conn.execute("INSERT OR IGNORE INTO external_posts (network, external_id) VALUES (?1, ?2)", params![network, external_id]).map_err(|e| e.to_string())?;
+        let id: i64 = self.conn.query_row("SELECT id FROM external_posts WHERE network = ?1 AND external_id = ?2", params![network, external_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        Ok(-id)
+    }
+
+    /// The network's own id of a post key made by `post_key`.
+    pub fn post_external(&self, key: i64) -> Option<String> {
+        self.conn.query_row("SELECT external_id FROM external_posts WHERE id = ?1", [-key], |r| r.get(0)).optional().ok().flatten()
+    }
+
     /// Slots of this account that are still going to happen.
+    #[allow(dead_code)]
     pub fn open_slots_for(&self, handle: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
             "SELECT COUNT(*) FROM slots WHERE account = ?1 AND state IN ('planned','creating','ready')",
@@ -166,7 +243,7 @@ impl Store {
 
     pub fn remove_account(&self, id: i64) -> Result<(), String> {
         let account = self.get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
-        let open = self.open_slots_for(&account.handle).map_err(|e| e.to_string())?;
+        let open = self.open_slots_for_account(&account).map_err(|e| e.to_string())?;
         if open > 0 {
             return Err(format!("{} has {open} planned slot(s). Cancel or move them first.", account.handle));
         }
@@ -260,5 +337,83 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
         }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("pusher-accdb-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_old_database_keeps_its_accounts_and_ids_and_gains_a_handle_unique_per_network_idempotently() {
+        let dir = scratch("old");
+        let path = dir.join("pusher.db");
+        {
+            // The shape before networks could be chosen: one index over the handle alone.
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT NOT NULL, network TEXT NOT NULL DEFAULT 'tiktok', note TEXT NOT NULL DEFAULT '',
+                 hue INTEGER NOT NULL DEFAULT 0, auth_state TEXT NOT NULL DEFAULT 'not_configured', created_at INTEGER NOT NULL);
+                 CREATE UNIQUE INDEX accounts_handle ON accounts(lower(handle));
+                 INSERT INTO accounts (id, handle, note, hue, auth_state, created_at) VALUES (7, '@Uno', 'first', 2, 'linked', 10), (9, '@dos', '', 0, 'configured', 11);",
+            ).unwrap();
+        }
+        for round in 0..2 {
+            let s = Store::open(&path).unwrap();
+            let all = s.list_accounts().unwrap();
+            assert_eq!(all.iter().map(|a| (a.id, a.handle.as_str(), a.network.as_str(), a.auth_state.as_str(), a.note.as_str())).collect::<Vec<_>>(), vec![(7, "@Uno", "tiktok", "linked", "first"), (9, "@dos", "tiktok", "configured", "")], "round {round}");
+            let indexes: Vec<String> = s.conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'accounts'").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert!(indexes.contains(&"accounts_network_handle".to_owned()) && !indexes.contains(&"accounts_handle".to_owned()), "{indexes:?}");
+            // The same handle on another network is now fine; on the same one it still is not.
+            let yt = s.add_account_on("youtube", "@uno", "", 0, 20 + round).unwrap();
+            assert!(yt > 9, "new ids continue after the old ones");
+            assert_eq!(s.add_account("@UNO", "", 0, 30).unwrap_err(), "@UNO is already registered.");
+            assert_eq!(s.add_account_on("youtube", "@Uno", "", 0, 30).unwrap_err(), "@Uno is already registered on youtube.");
+            s.remove_account(yt).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_from_before_the_network_column_gets_it_with_tiktok_as_the_network() {
+        let dir = scratch("older");
+        let path = dir.join("pusher.db");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hue INTEGER NOT NULL DEFAULT 0,
+                 auth_state TEXT NOT NULL DEFAULT 'not_configured', created_at INTEGER NOT NULL);
+                 CREATE UNIQUE INDEX accounts_handle ON accounts(lower(handle));
+                 INSERT INTO accounts (id, handle, created_at) VALUES (3, '@a', 1);",
+            ).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.get_account(3).unwrap().unwrap().network, "tiktok");
+        s.add_account_on("instagram", "@a", "", 0, 2).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slot_belongs_to_one_account_even_when_handles_repeat_and_posts_have_stable_keys() {
+        let s = Store::open_in_memory().unwrap();
+        let t = s.add_account("@same", "", 0, 1).unwrap();
+        let only = s.add_account("@solo", "", 0, 1).unwrap();
+        s.conn.execute("INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@same', 1, 1, 't', '/p', '/o', 'planned'), ('@solo', 2, 2, 't', '/p', '/o', 'planned')", []).unwrap();
+        assert_eq!(s.account_for_slot(2, "@solo").unwrap().unwrap().id, only, "a handle that exists once needs no account id");
+        assert!(s.account_for_slot(1, "@nobody").unwrap().is_none());
+        let y = s.add_account_on("youtube", "@same", "", 0, 2).unwrap();
+        assert!(s.account_for_slot(1, "@same").unwrap_err().contains("more than one network"));
+        s.set_slot_account(1, y).unwrap();
+        assert_eq!(s.account_for_slot(1, "@same").unwrap().unwrap().id, y);
+        // Only the slots made for an account (or loose with its handle) keep it from being removed.
+        assert_eq!(s.open_slots_for_account(&s.get_account(y).unwrap().unwrap()).unwrap(), 1);
+        assert_eq!(s.open_slots_for_account(&s.get_account(t).unwrap().unwrap()).unwrap(), 0);
+        // Posts of other networks get a negative key that maps back to their id.
+        let k = s.post_key("youtube", "abc").unwrap();
+        assert!(k < 0 && s.post_key("youtube", "abc").unwrap() == k && s.post_key("instagram", "abc").unwrap() != k);
+        assert_eq!(s.post_external(k).as_deref(), Some("abc"));
+        assert_eq!(s.post_external(123_456), None, "a TikTok id is not one of these");
     }
 }

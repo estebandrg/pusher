@@ -68,7 +68,7 @@ pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Resul
     let (slot, account) = {
         let s = lock(store);
         let slot = s.get_slot(slot_id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
-        let account = s.account_by_handle(&slot.account).map_err(|e| e.to_string())?.ok_or_else(|| format!("{} is not a registered account.", slot.account))?;
+        let account = s.account_for_slot(slot_id, &slot.account)?.ok_or_else(|| format!("{} is not a registered account.", slot.account))?;
         (slot, account)
     };
     if slot.state != SlotState::Ready {
@@ -78,7 +78,7 @@ pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Resul
         return Err("The rendered video file is missing. Render it again.".into());
     }
     if account.auth_state != "linked" {
-        return Err(format!("{} is not linked to TikTok. Link it in Accounts first.", account.handle));
+        return Err(format!("{} is not linked to {}. Link it in Accounts first.", account.handle, crate::net::of(&account.network).label()));
     }
     if !tt::PRIVACY_LEVELS.contains(&opts.privacy_level.as_str()) {
         return Err("Choose who can see the post.".into());
@@ -86,17 +86,20 @@ pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Resul
     if opts.caption.encode_utf16().count() > tt::MAX_CAPTION_UTF16 {
         return Err(format!("The caption is longer than {} characters.", tt::MAX_CAPTION_UTF16));
     }
+    let net = crate::net::of(&account.network);
+    net.validate_publish(&opts)?;
+    net.check_publish(&account)?;
     let id = lock(store).begin_publish(slot_id, account.id, &opts.privacy_level, &opts.caption, now)?;
-    let store = store.clone();
-    std::thread::spawn(move || run(store, id, slot_id, account.id, slot.output.clone(), opts));
+    let job = crate::net::PublishJob { store: store.clone(), id, slot_id, account_id: account.id, file: slot.output.clone(), title: slot.title.clone(), opts };
+    std::thread::spawn(move || net.run_publish(job));
     Ok(id)
 }
 
-fn fail(store: &Shared, id: i64, message: &str, retry: bool) {
+pub(crate) fn fail(store: &Shared, id: i64, message: &str, retry: bool) {
     let _ = lock(store).set_publish(id, "failed", None, Some(message), retry, crate::scheduler::unix_now());
 }
 
-fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: std::path::PathBuf, opts: PostOptions) {
+pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: std::path::PathBuf, opts: PostOptions) {
     let set = |status: &str, publish_id: Option<&str>| {
         let _ = lock(&store).set_publish(id, status, publish_id, None, false, crate::scheduler::unix_now());
     };
@@ -178,7 +181,7 @@ fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64
     Ok(())
 }
 
-fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, publish_id: &str) {
+pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, publish_id: &str) {
     {
         let mut g = POLLING.lock().unwrap_or_else(|e| e.into_inner());
         if !g.get_or_insert_with(HashSet::new).insert(id) {
@@ -239,9 +242,12 @@ fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, publish_id: &s
 pub fn resume_processing(store: &Shared) {
     let pending = lock(store).processing_publishes().unwrap_or_default();
     for p in pending {
-        let Some(publish_id) = p.publish_id.clone() else { continue };
+        if p.publish_id.is_none() {
+            continue;
+        }
+        let network = lock(store).get_account(p.account_id).ok().flatten().map_or_else(|| "tiktok".to_owned(), |a| a.network);
         let store = store.clone();
-        std::thread::spawn(move || follow(&store, p.id, p.slot_id, p.account_id, &publish_id));
+        std::thread::spawn(move || crate::net::of(&network).follow(&store, &p));
     }
 }
 

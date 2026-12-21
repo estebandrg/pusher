@@ -3,8 +3,14 @@ mod campaigns;
 mod compose;
 mod control;
 mod flow;
+mod http;
 mod hyperframes;
+mod instagram;
+mod media_server;
 mod metrics;
+mod net;
+#[cfg(test)]
+mod networks_tests;
 mod planner;
 mod publish;
 mod runner;
@@ -12,6 +18,7 @@ mod scheduler;
 mod store;
 mod tiktok;
 mod worker;
+mod youtube;
 
 use hyperframes::HyperFramesRenderer;
 use std::path::PathBuf;

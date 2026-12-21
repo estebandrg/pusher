@@ -75,29 +75,75 @@ A slot: `id, account, at, local_hour, title, project_dir, output, state, reason,
 - Time zones: the client sends the UTC instant and the local hour; the daemon does no zone arithmetic.
 - Verified by `scripts/check-daemon-slots.sh` against a real, isolated `pusherd`.
 
-## Accounts, linking and publishing (TikTok)
+## Accounts, linking and publishing (TikTok, YouTube, Instagram)
 
-Same line protocol: `<command> <json>` and `ok <json>` or `error: <reason>`.
+Same line protocol: `<command> <json>` and `ok <json>` or `error: <reason>`. An account lives on one **network** (`tiktok`, `youtube` or `instagram`); the same handle may exist once per network. Everything below works the same way on the three, except where a table cell says otherwise.
+
+> **What is verified.** TikTok has been exercised against a local stand-in (`scripts/check-tiktok-link.sh`, `scripts/check-publish-flow.sh`), never against TikTok itself. **YouTube and Instagram are verified only against local stand-in servers** (`cargo test -p pusherd`, `networks_tests`): the real services have not been called, because the developer apps below do not exist yet. Their request shapes follow the providers' public documentation as of the time of writing; expect small corrections on the first real link. Meta retires Graph API versions about two years after release: the version Pusher calls is `GRAPH_VERSION` in `crates/pusher-core/src/instagram.rs`.
 
 | Command | Fields | Reply |
 |---------|--------|-------|
-| `account.add` / `account.update` / `account.remove` | `handle`, `note`, `hue` / `id` | registry; an account with planned slots cannot be removed |
-| `account.set_oauth` / `account.clear_oauth` | `id`, `client_key`, `client_secret` | stored in `oauth/<id>.json` (mode 600), **never returned** |
-| `account.link_start` | `id`, `scopes` (subset of `user.info.stats`, `user.info.profile`, `video.list`, `video.publish`, `video.upload`; default `user.info.stats`, `video.list`, `video.publish`) | `{url, redirect_uri, register_redirect}`; opens a one-shot loopback listener for 5 minutes |
-| `account.link_status` / `account.link_cancel` | `id` | `idle`, `waiting`, `exchanging`, `linked`, `failed` |
-| `account.unlink` | `id` | revokes on TikTok, forgets tokens and profile |
-| `account.refresh_profile` | `id` | followers, following, likes, videos; also appends an account snapshot (see Metrics) |
-| `account.creator_info` | `id` | what TikTok lets this account post: `privacy_options`, interaction limits, longest video |
-| `variant.schedule` | `id`, `account_id`, `at` (unix s), `local_hour`, optional `auto_publish` | `{slot_id, seconds, account}`; composes the video, takes a slot (owner rules apply) |
+| `account.add` | `handle`, `network` (optional, `tiktok` default), `note`, `hue` | `{id}`. An unknown network is refused (`Unknown network "x". Choose one of: tiktok, youtube, instagram.`) and nothing is stored. A handle is unique per network, ignoring case: `@x is already registered.` (TikTok) or `@x is already registered on youtube.` |
+| `account.update` / `account.remove` | `id`, `note`, `hue` / `id` | registry; an account with planned slots cannot be removed (slots remember the account they were made for, so another network's account with the same handle does not block it) |
+| `account.set_oauth` / `account.clear_oauth` | `id`, `client_key`, `client_secret`, and for Instagram `redirect_uri` (https, no query) and optionally `public_base_url` + `public_port` | stored in `oauth/<id>.json` (mode 600), **never returned**. `client_key` is TikTok's client key, Google's OAuth client ID, or Instagram's app ID. `redirect_uri` is required for Instagram and refused for the others. Instagram's **`public_base_url`** (https origin, optional path, no query) and **`public_port`** (the local port the owner's tunnel or host forwards to) go together, may be `null` to clear, are kept when the keys are saved again, and **can be saved while the account is linked** by sending them without keys (`{id, public_base_url, public_port}`). Other networks refuse them |
+| `network.list` | none | per network: `id, label, link_mode, publish_scope, measure_scope, keys_hint, needs_redirect_uri, prerequisites[], limits[], verified_against` |
+| `account.link_start` | `id`; TikTok only: `scopes` (subset of `user.info.stats`, `user.info.profile`, `video.list`, `video.publish`, `video.upload`; default `user.info.stats`, `video.list`, `video.publish`) | `{url, mode, redirect_uri, scope, seconds, ...}`. `mode` is `loopback` (TikTok, YouTube: Pusher listens on `http://127.0.0.1:<port>/callback/` for 5 minutes) or `paste_url` (Instagram: the reply also has `instructions`). `scopes` for YouTube/Instagram is refused: their permissions are fixed |
+| `account.link_finish` | `id`, `url` | **Instagram only.** Meta accepts only a registered HTTPS redirect, so the owner opens `url`, approves, and pastes the final address the browser ends on (`https://…?code=…&state=…#_`). Reply `{state: "linked"}`; errors say what is wrong with the address (wrong redirect, wrong `state`, no code, owner said no). A code is used once. TikTok and YouTube answer `nothing to paste` |
+| `account.link_status` / `account.link_cancel` | `id` | `idle`, `waiting`, `exchanging`, `linked`, `failed` (with `error`) |
+| `account.unlink` | `id` | TikTok and YouTube revoke the grant; Instagram has no revoke call, so the reply `warning` tells the owner where to remove the app. Tokens and profile are forgotten |
+| `account.refresh_profile` | `id` | followers, following, likes, videos (YouTube: subscribers, `videos`); appends an account snapshot (see Metrics). Instagram also re-reads `account_type` |
+| `account.creator_info` | `id` | **TikTok only**: what TikTok lets this account post (`privacy_options`, interaction limits, longest video) |
+| `variant.schedule` | `id`, `account_id`, `at` (unix s), `local_hour`, optional `auto_publish` | `{slot_id, seconds, account}`; composes the video, takes a slot (owner rules apply). The slot remembers `account_id` |
 | `variant.unschedule` | `id` | cancels the slot; the variant is approved again |
-| `slot.publish` | `id`, `privacy_level`, `caption`, `disable_comment`, `disable_duet`, `disable_stitch`, `ai_label` | `{publish}`; only a rendered (`ready`) slot of a linked account |
-| `publish.status` | `slot_id` | latest attempt: `preparing`, `uploading`, `processing`, `complete`, `failed` |
+| `slot.publish` | `id`, `privacy_level`, `caption`, and TikTok's `disable_comment`, `disable_duet`, `disable_stitch`, `ai_label` | `{publish}`; only a rendered (`ready`) slot of a linked account |
+| `publish.status` | `slot_id` | latest attempt: `preparing`, `uploading`, `processing`, `complete`, `failed` (with `error` and `retry`) |
 
-Publishing is **opt-in per slot**: the owner chooses the privacy level (among those TikTok offers that account), the caption and the AI label for each post. Videos up to 64 MiB go in one request, larger ones in 32 MiB chunks. A restart fails an attempt that had not finished uploading (nothing was posted) and resumes one TikTok is already processing.
+`account.list` rows carry, besides the fields they always had, `network` and **`readiness`**:
 
-Tokens: access tokens last about 2 hours and are renewed ahead of time; refresh tokens rotate on every renewal and the new one is saved immediately.
+```json
+{"network": "instagram", "label": "Instagram", "link_mode": "paste_url", "linked": false,
+ "can_link": false, "can_publish": false, "can_measure": false,
+ "missing": [{"code": "keys", "message": "Save the Instagram app ID and app secret of your Meta app …"}],
+ "limits": ["…"]}
+```
 
-Verified by `scripts/check-tiktok-link.sh` and `scripts/check-publish-flow.sh` (`PUSHER_REAL_RENDER=1` uses the real HyperFrames) against a local stand-in for TikTok. **Not verified against TikTok itself**, which needs the owner's developer app.
+`missing` is empty exactly when the account can be linked, published to and measured. Codes: `keys` (no client key/secret), `redirect_uri` (Instagram), `link` (keys saved, not linked), `relink` (the grant ended: link again), `publish_permission` and `measure_permission` (linked without that permission), `professional_account` (Instagram personal account), `public_url` (Instagram, once linked: neither a public base URL nor `cloudflared` is available). `can_link` means the keys are complete; `can_publish` means linked, permitted and eligible. `metrics_scope` is the same as `can_measure` while linked.
+
+### What the owner has to create
+
+| Network | Needed before an account can work |
+|---------|-----------------------------------|
+| **TikTok** | A TikTok developer app (developers.tiktok.com) with Login Kit and Content Posting API; register `http://127.0.0.1:*/callback/` as a redirect URI; give its client key and secret to the account. |
+| **YouTube** | A Google account with a YouTube channel. A Google Cloud project with **YouTube Data API v3** enabled and an **OAuth client of type “Desktop app”** (APIs & Services → Credentials), plus the OAuth consent screen with your Google account as a test user. Give the client ID and secret to the account; a Desktop client needs no redirect registered (Pusher uses a loopback address and PKCE). Scopes: `youtube.upload`, `youtube.readonly`. |
+| **Instagram** | An Instagram **Business or Creator** account (a personal account links but cannot publish). A Meta developer app with **Instagram API with Instagram Login** added; the account added as an Instagram tester (or the app live); permissions `instagram_business_basic`, `instagram_business_content_publish`, `instagram_business_manage_insights`. A **valid HTTPS redirect URI** registered in the app's Instagram login settings (any page you control; Pusher never needs it to load). Give the app ID, app secret and that redirect URI to the account. **A public address for the videos**: Instagram Login has no local-file upload (that exists only with Facebook Login for Business, which Pusher does not use), so Instagram downloads each Reel from a public https URL. Either install **`cloudflared`** (Pusher opens a free quick tunnel for each publish and closes it after), or point your own tunnel/host at a local port and save `public_base_url` + `public_port` on the account. Nothing Facebook-related is needed. |
+
+### Limits to expect (not bugs)
+
+- **TikTok**: until the app passes TikTok's Content Posting audit, posts can only be private (“Only me”). Per-video numbers need `video.list` and a public post.
+- **YouTube**: videos uploaded through an API project that Google has not audited are **locked private** until it passes YouTube's API compliance audit. Quota: 10,000 units a day by default and one upload costs 1,600 (about six uploads a day); a refused upload says so. While the consent screen is in “Testing”, Google ends the authorization after 7 days (the account asks to be linked again). Shorts are not a separate call: a vertical video of up to 3 minutes is a Short.
+- **Instagram**: until Meta approves the app (App Review), only accounts with a role on the app can be linked. A Reel is always public: `slot.publish` and automatic publishing refuse any `privacy_level` other than `PUBLIC_TO_EVERYONE` with `Instagram publishes Reels to everyone; it has no private option…`, before anything is sent. 100 API-published posts per account per 24 hours. The access token lasts 60 days and is renewed when a week is left; one that ends first cannot be renewed and the account asks to be linked again. The AI label has no Instagram API field and is ignored there.
+
+### How each network publishes
+
+- **TikTok**: Content Posting API (Direct Post). The owner chooses the privacy level (among those TikTok offers that account), the caption and the AI label per post. Videos up to 64 MiB go in one request, larger ones in 32 MiB chunks. A restart fails an attempt that had not finished uploading (nothing was posted) and resumes one TikTok is already processing.
+- **YouTube**: resumable upload (`upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`): the slot's title is the video title, the caption its description, `selfDeclaredMadeForKids` is `false`, `containsSyntheticMedia` follows the AI label. Privacy: **public only when the owner chose `PUBLIC_TO_EVERYONE`, private for every other choice**. The attempt is `processing` until YouTube says the video is processed; a rejected or failed video (duplicate, codec…) fails the attempt with the reason. The upload address Google returns must be a `googleapis.com` host or the video is not sent.
+- **Instagram**: Pusher serves the rendered file read-only from `127.0.0.1` (the account's `public_port`, or any free port with `cloudflared`) under an unguessable one-time path `/v/<random>.mp4` that supports HEAD and Range requests with correct `Content-Type`/`Content-Length`; nothing else is ever served, and the port closes when the publish ends (after `FINISHED`, `ERROR`, or the wait ran out). It then creates a Reels container with that public `video_url` (`media_type=REELS`, `caption`, `share_to_feed`), polls the container's `status_code` until `FINISHED` (`ERROR` and `EXPIRED` fail the attempt with Instagram's reason), then `media_publish`. The public address is `public_base_url` (+ the path) when saved, else a `cloudflared tunnel --url http://127.0.0.1:<port>` started for that publish (its `trycloudflare.com` address is read from its output, 30 s at most, and the process is stopped afterwards). With neither, `slot.publish` is refused before any request (`Instagram has to download the video from a public https address… Install cloudflared… or save a public base URL…`), automatic publishing records the same reason in the slot, and `readiness.missing` has `public_url`. The attempt is `processing` while Instagram works.
+
+On every network a refused attempt leaves the slot `ready` and nothing posted; `retry` says whether trying again can help. Publishing is **opt-in per slot** (see below): nothing posts without the owner's consent for that slot.
+
+### Tokens
+
+TikTok access tokens last about 2 hours and are renewed ahead of time; its refresh tokens rotate on every renewal and the new one is saved immediately. YouTube access tokens last about 1 hour and are renewed with the refresh token Google gave once (it stays the same). Instagram has one long-lived token: renewed when a week is left (Instagram refuses a renewal for a token under 24 hours old; that is not an error while the token works). All tokens live in `oauth/<id>.tokens.json` (mode 600) and are never returned or logged.
+
+### Numbers
+
+Posts feed the same metrics tables as TikTok's (see Metrics): YouTube's `viewCount`, `likeCount`, `commentCount` (shares are 0), Instagram's insights `views`, `likes`, `comments`, `shares`. Post ids are the network's own (`metrics.post` shows the YouTube video id or Instagram media id). YouTube and Instagram posts are tracked as public as soon as they are published (there is no waiting for ids).
+
+### Environment overrides (tests)
+
+`PUSHER_TIKTOK_TEST_BASE`, `PUSHER_YOUTUBE_TEST_BASE` and `PUSHER_INSTAGRAM_TEST_BASE` point the daemon at a local stand-in (`http://127.0.0.1:<port>` or `http://localhost:<port>` only; anything else is ignored so keys can never be sent elsewhere). The stand-in serves: YouTube `/o/oauth2/v2/auth`, `/token`, `/revoke`, `/youtube/v3/channels`, `/youtube/v3/videos`, `/upload/youtube/v3/videos`; Instagram `/oauth/authorize`, `/oauth/access_token`, `/access_token`, `/refresh_access_token`, `/v23.0/…`; the stand-in downloads the container's `video_url` itself (so tests need a loopback port behind the public address).
+
+Verified by `scripts/check-tiktok-link.sh` and `scripts/check-publish-flow.sh` (`PUSHER_REAL_RENDER=1` uses the real HyperFrames) for TikTok, and by the `networks_tests` suite for the three networks, against local stand-ins. **Not verified against the real services**, which need the owner's developer apps.
 
 ## Automatic publishing (opt-in per slot)
 

@@ -95,3 +95,35 @@ Full contract: "Campaigns" section of `docs/daemon-protocol.md`. A campaign is a
 7. **Preview**: list `occurrences` with date/time, account, variant title and verdict; show `reason` for `skipped` rows. `total` can exceed the 100 rows returned.
 8. **Calendar** needs nothing new: campaign slots appear in `slots.overview` with their variant and, if the campaign has consent, `auto_publish`.
 9. **Chat**: no change; the Planner knows the active campaigns. Campaigns are not created from chat yet.
+
+## 4. Accounts on TikTok, YouTube and Instagram
+
+Full contract: "Accounts, linking and publishing" in `docs/daemon-protocol.md`. Daemon work is in `feat/consolidate` (`crates/pusherd`: `net.rs`, `youtube.rs`, `instagram.rs`). **YouTube and Instagram are verified only against local stand-in servers** until the owner creates the developer apps (Google Cloud Desktop OAuth client; Meta app with Instagram API with Instagram Login); tell the owner so where it matters (the readiness messages already do). Nothing breaks if the GUI does nothing: accounts default to TikTok.
+
+### Commands and fields
+- `account.add {handle, network?, note?, hue?}`: `network` is `tiktok` (default), `youtube` or `instagram`. An unknown network is refused with `Unknown network "x". Choose one of: tiktok, youtube, instagram.` and nothing is created. The same handle may exist once per network, so a list can hold `@clips` on TikTok and on YouTube: show the network next to the handle everywhere an account is picked.
+- `network.list {}` → `{networks:[{id, label, link_mode, publish_scope, measure_scope, keys_hint, needs_redirect_uri, prerequisites:[text], limits:[text], verified_against}]}`. Use it to build the form instead of hardcoding: the picker, the key labels, the prerequisite checklist and the limits.
+- `account.set_oauth {id, client_key, client_secret, redirect_uri?}`: the same two fields for every network (YouTube: the Google OAuth client ID and secret; Instagram: the Instagram app ID and secret). **Instagram also needs `redirect_uri`** (the https address registered in the Meta app); the other networks refuse it. Labels: TikTok "Client key / Client secret", YouTube "OAuth client ID / Client secret", Instagram "App ID / App secret / Redirect URI".
+  - **Instagram public address** (optional fields of the same command): `public_base_url` (https, e.g. `https://clips.example.com`) and `public_port` (the local port the owner's tunnel/host forwards to); both or neither, `null` clears. Instagram downloads each Reel from a public URL (no Facebook upload is used), so it needs either these or `cloudflared` installed on this computer. Offer it as "Public address for videos (optional if cloudflared is installed)". It can be saved while linked: send only `{id, public_base_url, public_port}`.
+- `account.link_start {id}` → `{url, mode, redirect_uri, scope, seconds, ...}`. Open `url` in the browser. Do not send `scopes` for YouTube or Instagram (TikTok only).
+  - `mode: "loopback"` (TikTok, YouTube): poll `account.link_status {id}` every second or two until `linked` or `failed` (show `error`); `seconds` is the window.
+  - `mode: "paste_url"` (Instagram): show `instructions` and a text box: "After approving, copy the full address from the browser's address bar and paste it here" → `account.link_finish {id, url}` → `{state: "linked"}`. Show the error as is (wrong redirect, wrong state, owner said no, code already used); after an error the owner starts again with `account.link_start`.
+- `account.unlink`, `account.refresh_profile`, `account.link_cancel`, `account.remove`: unchanged, for every network. Show `warning` from `account.unlink` / `account.remove` (Instagram always returns one: where to remove the app on Instagram's side).
+- `account.creator_info` is TikTok only (the others answer an error). For YouTube and Instagram the publish panel has no per-account options to load.
+- `slot.publish {id, privacy_level, caption, ...}` and `auto_publish`: same fields on every network. TikTok flags (`disable_*`) are ignored elsewhere; **hide them and the AI-label toggle for Instagram** (the label has no Instagram field). Privacy: YouTube is public only for `PUBLIC_TO_EVERYONE` and private otherwise (offer "Public" / "Private" there); **Instagram is always public**: offer only "Everyone" (the daemon refuses anything else with a message).
+- `publish.status`, `slots.overview` (`publish`), `metrics.*`: unchanged. `metrics.post` post ids are the network's own (a YouTube video id, an Instagram media id); YouTube and Instagram posts are `public` from the start (no `pending` wait) and YouTube shares are 0.
+
+### `account.list` rows
+New fields: `network` and `readiness`:
+`{network, label, link_mode, linked, can_link, can_publish, can_measure, missing:[{code, message}], limits:[text]}`.
+`metrics_scope` now means "this account's permission for numbers" on every network.
+
+### What the GUI must change
+1. **Add form**: a network picker (TikTok / YouTube / Instagram, default TikTok) next to the handle. Replace "Only TikTok connections are supported right now." with the real flow below.
+2. **Account card per network**, driven by `readiness`:
+   - `missing` empty: show it ready (profile, followers, can publish / can measure).
+   - Otherwise show the `message` of each missing item in order, with the action that fixes it: `keys` / `redirect_uri` → the keys form (with the network's prerequisite list from `network.list`); `link` → "Link" (`account.link_start`); `relink` → "Link again" (also when `link_error` says why); `publish_permission` / `measure_permission` → "Link again, allowing every permission"; `public_url` → "Install cloudflared, or set a public address for videos" with the fields above; `professional_account` → plain text (switch the Instagram account to Business or Creator in the Instagram app, then `account.refresh_profile` clears it).
+   - `limits`: show once, collapsed, under the card (YouTube: private until Google audits the app, 7-day authorization while in Testing, 6 uploads a day; Instagram: only app testers until App Review, Reels always public; TikTok: private until audited).
+3. **Publish panel**: by the account's network as above; refuse to open it while `can_publish` is false and show `missing` instead.
+4. **Readiness for scheduling pickers**: offer an account for publishing only when `can_publish`; an account that cannot publish can still be scheduled for manual posting, but say so.
+5. **Wording**: never say "TikTok" for a YouTube or Instagram account; use `readiness.label`.

@@ -1,9 +1,12 @@
 //! Shared types for the Pusher daemon and its clients (the GPUI app later).
 
+pub mod instagram;
 pub mod models;
+pub mod oauth;
 pub mod render;
 pub mod slots;
 pub mod tiktok;
+pub mod youtube;
 
 /// Lifecycle of a render job. Every transition is persisted by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
