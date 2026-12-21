@@ -220,13 +220,13 @@ A controlled comparison: 2-4 **arms**, each a group of approved variants (one po
 
 **Create** schedules every post through the same code as `variant.schedule` (atomic reservation, compose, rules). If any post fails, all slots made are cancelled, the variants return to `approved`, no experiment is stored, and the error is `<account> on <date> <time>: <reason>`.
 
-**Results** (`experiment.get`). Per arm: `posts` (not cancelled), `measured` (posts with a 24 h snapshot), `mean_views`, `mean_engagement`, and `results` (each post: slot, variant, account, date/time, `state`, `visibility`, `measured`, `views`, `likes`, `comments`, `shares`, `engagement`). `status`: `running` until every non-cancelled post has a 24 h snapshot or is private, untracked, failed or missed; then `finished`.
+**Results** (`experiment.get`). Per arm: `posts` (not cancelled), `measured` (posts with a 24 h snapshot), `mean_views`, `mean_engagement`, and `results` (each post: slot, variant, account, date/time, `state`, `visibility`, `measured`, `views`, `likes`, `comments`, `shares`, `engagement`). `status`: `running` until every non-cancelled post has a 24 h snapshot or is private, untracked, failed or missed; then `finished`. A cancelled experiment reports `cancelled` and is left out of the learning block.
 
 **Verdict** on the chosen metric: `{metric, leader, lift, confidence, reason}`. `leader` (arm label) and `lift` (leader mean / runner-up mean − 1) only when every arm has at least 2 measured posts (and the top two are not tied and the runner-up mean is above 0). `confidence`: `inconclusive` (lift < 20% or no leader), `likely` (lift ≥ 20%, every arm ≥ 2), `clear` (lift ≥ 50%, every arm ≥ 3). No p-values; `reason` says why there is no leader.
 
 **Cancel** cancels the planned, not yet rendered slots and returns their variants to `approved`; rendering or published posts and their numbers stay. Repeating it cancels 0.
 
-**Promote** needs a `finished` experiment with a leader (`The experiment is still running: ...`, `There is no leader to promote: ...`). It starts a `variants.generate` job on the template of the leader's first variant, giving the Variant writer a bounded block (at most 6 briefs, 300 characters per line, 1500 in all) "write new variants in the spirit of these winners". The job id is returned and kept in `promote_jobs`; usage is recorded as usual.
+**Promote** needs a `finished` experiment with a leader (`The experiment was cancelled; there is nothing to promote.`, `The experiment is still running: ...`, `There is no leader to promote: ...`). It starts a `variants.generate` job on the template of the leader's first variant, giving the Variant writer a bounded block (at most 6 briefs, 300 characters per line, 1500 in all) "write new variants in the spirit of these winners". The job id is returned and kept in `promote_jobs`; usage is recorded as usual.
 
 **Learning block.** "What worked so far" adds up to 3 finished experiments with `likely`/`clear` verdicts: `- "name": arm "A" led by +100% in views (clear)`.
 

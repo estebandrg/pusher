@@ -530,8 +530,8 @@ fn post_json(p: &PostResult) -> Value {
            "engagement": p.engagement().map(|r| round(r, 6))})
 }
 
-fn status(r: &Report) -> &'static str {
-    if r.finished { "finished" } else { "running" }
+fn status(e: &Experiment, r: &Report) -> &'static str {
+    if e.cancelled_at.is_some() { "cancelled" } else if r.finished { "finished" } else { "running" }
 }
 
 fn experiment_json(e: &Experiment, r: &Report) -> Value {
@@ -545,13 +545,13 @@ fn experiment_json(e: &Experiment, r: &Report) -> Value {
         })
         .collect();
     json!({"id": e.id, "name": e.name, "accounts": e.accounts, "times": e.times, "starts_on": e.starts_on, "time_zone": e.time_zone, "metric": e.metric,
-           "auto_publish": e.auto_publish, "created_at": e.created_at, "cancelled": e.cancelled_at.is_some(), "status": status(r),
+           "auto_publish": e.auto_publish, "created_at": e.created_at, "cancelled": e.cancelled_at.is_some(), "status": status(e, r),
            "arms": arms, "verdict": verdict_json(&r.verdict, &r.arms), "promote_jobs": e.promote_jobs})
 }
 
 fn summary_json(e: &Experiment, r: &Report) -> Value {
     let v = verdict_json(&r.verdict, &r.arms);
-    json!({"id": e.id, "name": e.name, "metric": e.metric, "created_at": e.created_at, "cancelled": e.cancelled_at.is_some(), "status": status(r),
+    json!({"id": e.id, "name": e.name, "metric": e.metric, "created_at": e.created_at, "cancelled": e.cancelled_at.is_some(), "status": status(e, r),
            "arms": e.arms.len(), "posts": r.arms.iter().map(|a| a.posts.len()).sum::<usize>(), "measured": r.arms.iter().map(|a| a.measured).sum::<usize>(),
            "verdict": {"leader": v["leader"], "lift": v["lift"], "confidence": v["confidence"]}})
 }
@@ -571,6 +571,9 @@ pub struct Learned {
 pub fn learned(st: &Store, ws: i64) -> Vec<Learned> {
     let mut out = Vec::new();
     for e in st.list_experiments(ws).unwrap_or_default().iter().rev() {
+        if e.cancelled_at.is_some() {
+            continue;
+        }
         let r = report(st, e);
         if let (true, Some(leader), Some(lift), "likely" | "clear") = (r.finished, r.verdict.leader, r.verdict.lift, r.verdict.confidence) {
             out.push(Learned { name: e.name.clone(), leader: r.arms[leader].label.clone(), lift_percent: (lift * 100.0).round() as i64, metric: e.metric.clone(), confidence: r.verdict.confidence });
@@ -652,6 +655,9 @@ pub fn command(store: &Shared, runner: &Runner, ws: i64, name: &str, o: &Map<Str
             let e = get(id)?;
             let (r, block, template) = {
                 let st = lock(store);
+                if e.cancelled_at.is_some() {
+                    return Err("The experiment was cancelled; there is nothing to promote.".into());
+                }
                 let r = report(&st, &e);
                 if !r.finished {
                     return Err("The experiment is still running: every post must be measured at 24 h (or be private, failed or missed) before it can be promoted.".into());
@@ -1202,6 +1208,11 @@ mod tests {
         }
         let got = rpc(&e, "experiment.get", json!({"id": id})).unwrap();
         assert_eq!(got["cancelled"], true);
+        assert_eq!(got["status"], "cancelled", "a cancelled experiment is never reported as finished");
+        let listed = rpc(&e, "experiment.list", json!({})).unwrap();
+        assert!(listed.to_string().contains("\"status\":\"cancelled\""), "{listed}");
+        let err = rpc(&e, "experiment.promote", json!({"id": id, "count": 1})).unwrap_err();
+        assert_eq!(err, "The experiment was cancelled; there is nothing to promote.");
         let kept = got["arms"].as_array().unwrap().iter().flat_map(|a| a["results"].as_array().unwrap()).find(|p| p["slot_id"] == slots[0].2).unwrap().clone();
         assert_eq!((kept["views"].as_i64(), kept["measured"].as_bool()), (Some(123), Some(true)), "its numbers are kept");
         // The freed variants can go into a new experiment; cancelling again changes nothing.
