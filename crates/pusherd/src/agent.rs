@@ -20,6 +20,8 @@ const MAX_RESULT: usize = 1_500;
 const MAX_NAME: usize = 120;
 const MAX_NOTES: usize = 4_000;
 const MAX_MEDIA: usize = 50;
+/// Files the owner can attach to one `chat.agent` message.
+const MAX_ATTACHED: usize = 20;
 const MAX_CODE: usize = 60_000;
 
 const GSAP_CDN: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
@@ -81,6 +83,8 @@ pub(crate) struct Ctx {
     pub job: i64,
     pub message: String,
     pub history: Vec<(String, String)>,
+    /// Files the owner attached to this message (validated absolute paths).
+    pub media: Vec<String>,
     pub tz: jiff::tz::TimeZone,
     pub tz_name: String,
     pub renders_dir: PathBuf,
@@ -306,7 +310,7 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
         Ok(id) => {
             data["render_job"] = json!(id);
             data["render_state"] = json!("queued");
-            Ok((Some(format!("Render queued ({duration} s, 1080x1920)")), data))
+            Ok((Some(format!("Render started ({duration} s, 1080x1920); the owner watches its progress live in the chat")), data))
         }
         Err(e) => Err(fail(&mut data, e.to_string())),
     }
@@ -487,6 +491,16 @@ fn workspace_context(ctx: &Ctx) -> Result<String, String> {
 
 fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, String> {
     let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
+    let attached = if ctx.media.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Media the owner attached to this message (absolute paths of files that exist on this computer): {}. Use them: pass the paths as `media` in create_template \
+(that is how a template gets its images and clips); create_video cannot embed outside files, so when the owner wants a video made from them, create the template with them \
+and say so.\n\n",
+            ctx.media.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")
+        )
+    };
     let done = if transcript.is_empty() {
         "(nothing yet: this is your first round)".to_owned()
     } else {
@@ -501,10 +515,11 @@ Current local date and time in {tz}: {now}. All dates and times you write are lo
 {context}\n\n\
 Conversation so far:\n{history}\n\n\
 Owner's new message:\n{message}\n\n\
+{attached}\
 What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n\
 Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\": object}}]}}. The daemon runs your actions in order, shows each to the owner as a live \
-card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done (ids, \
-titles, where the video will be); a round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\n\
+card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done and what is still missing, by name. The owner already sees every video, template and schedule as a card with live progress, so never \
+write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\n\
 Tools:\n\
 - create_video {{title, duration (seconds, 0.5-60), html, css?, script?}}: makes a 1080x1920 video and renders it. You write the body markup (it goes inside the root \
 element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
@@ -524,6 +539,7 @@ Posting to TikTok right now is a button the owner presses; you cannot do it.",
         context = workspace_context(ctx)?,
         history = if history.is_empty() { "(none)".to_owned() } else { history.join("\n") },
         message = ctx.message,
+        attached = attached,
     ))
 }
 
@@ -592,6 +608,7 @@ pub struct Input {
     pub message: String,
     pub time_zone: String,
     pub history: Vec<(String, String)>,
+    pub media: Vec<String>,
     pub renders_dir: PathBuf,
 }
 
@@ -621,11 +638,34 @@ pub fn parse_input(o: &serde_json::Map<String, Value>) -> Result<Input, String> 
             }
         }
     }
+    let media = parse_media(o.get("media"))?;
     let dir = o.get("renders_dir").and_then(Value::as_str).ok_or("renders_dir must be a string")?.trim();
     if !dir.starts_with('/') || dir.len() > 1024 || dir.chars().any(char::is_control) {
         return Err("renders_dir must be an absolute path.".into());
     }
-    Ok(Input { message, time_zone, history, renders_dir: dir.into() })
+    Ok(Input { message, time_zone, history, media, renders_dir: dir.into() })
+}
+
+/// `media`: at most 20 absolute paths of existing files, a repeated path counted once.
+fn parse_media(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let items = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_array().ok_or("media must be a list of absolute paths.")?,
+    };
+    if items.len() > MAX_ATTACHED {
+        return Err(format!("media has at most {MAX_ATTACHED} files."));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let path = item.as_str().ok_or("media must be a list of absolute paths.")?;
+        if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control) || !Path::new(path).is_file() {
+            return Err(format!("media must be absolute paths of existing files: {}", clip(path, 120)));
+        }
+        if !out.iter().any(|p| p == path) {
+            out.push(path.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// `chat.agent`: create the job, register the run and work on a thread.
@@ -648,6 +688,7 @@ pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Inpu
         job,
         message: input.message,
         history: input.history,
+        media: input.media,
         tz,
         tz_name: input.time_zone,
         renders_dir: input.renders_dir,
@@ -754,6 +795,7 @@ mod tests {
             job,
             message: "hazme un video".into(),
             history: vec![("user".into(), "hola".into()), ("assistant".into(), "¿qué video?".into())],
+            media: Vec::new(),
             tz: jiff::tz::TimeZone::UTC,
             tz_name: "UTC".into(),
             renders_dir: base.join("renders"),
@@ -951,6 +993,69 @@ mod tests {
         assert_eq!((got["state"].as_str(), got["reply"].as_str()), (Some("done"), Some("x")));
         assert_eq!(lock(&s).get_ai_job(job).unwrap().unwrap().kind, "chat_agent");
         assert_eq!(flow::command(&s, &runner, "agent.get", &json!({"job": 999}).to_string()).unwrap().unwrap_err(), "There is no such agent run.");
+    }
+
+    #[test]
+    fn chat_agent_media_is_validated_and_reaches_the_model() {
+        let s = store();
+        let base = scratch("media");
+        let img = base.join("foto uno.png");
+        let clip = base.join("clip.mp4");
+        std::fs::write(&img, b"x").unwrap();
+        std::fs::write(&clip, b"y").unwrap();
+        let script = Script::new(vec![act("ok", vec![])]);
+        let runner: Arc<dyn ModelRunner> = script.clone();
+        let call = |media: Value| {
+            let body = json!({"message": "usa mis fotos", "time_zone": "UTC", "renders_dir": base.join("renders"), "media": media});
+            flow::command(&s, &runner, "chat.agent", &body.to_string()).expect("ours")
+        };
+        let too_many: Vec<String> = (0..21).map(|_| img.to_string_lossy().into_owned()).collect();
+        let bad = |p: &Path| json!([p.to_string_lossy()]);
+        let cases = [
+            (json!("x"), "media must be a list"),
+            (json!([5]), "media must be a list of absolute paths"),
+            (json!(["foto.png"]), "media must be absolute paths of existing files: foto.png"),
+            (bad(&base.join("missing.png")), "media must be absolute paths of existing files"),
+            (bad(&base), "media must be absolute paths of existing files"),
+            (json!(too_many), "media has at most 20 files."),
+        ];
+        for (media, why) in cases {
+            let e = call(media).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        assert!(lock(&s).board_jobs(DEFAULT_WORKSPACE, 10).unwrap().is_empty(), "rejected media creates no job");
+        assert_eq!(script.calls.load(Ordering::SeqCst), 0);
+
+        let job = call(json!([img.to_string_lossy(), clip.to_string_lossy(), img.to_string_lossy()])).unwrap()["job"].as_i64().unwrap();
+        for _ in 0..300 {
+            let got = flow::command(&s, &runner, "agent.get", &json!({"job": job}).to_string()).unwrap().unwrap();
+            if got["state"] != "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = script.prompts.lock().unwrap()[0].clone();
+        assert!(p.contains("Media the owner attached"), "{p}");
+        assert_eq!(p.matches(&*img.to_string_lossy()).count(), 1, "a repeated path is listed once");
+        assert!(p.contains(&*clip.to_string_lossy()));
+        // No media: no section, and the old requests keep working.
+        assert!(!script_prompt_without_media(&s, &base).contains("Media the owner attached"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn script_prompt_without_media(s: &Shared, base: &Path) -> String {
+        let script = Script::new(vec![act("ok", vec![])]);
+        let runner: Arc<dyn ModelRunner> = script.clone();
+        let body = json!({"message": "hola", "time_zone": "UTC", "renders_dir": base.join("renders")});
+        let job = flow::command(s, &runner, "chat.agent", &body.to_string()).unwrap().unwrap()["job"].as_i64().unwrap();
+        for _ in 0..300 {
+            if flow::command(s, &runner, "agent.get", &json!({"job": job}).to_string()).unwrap().unwrap()["state"] != "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = script.prompts.lock().unwrap()[0].clone();
+        p
     }
 
     #[test]
