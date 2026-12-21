@@ -20,10 +20,10 @@ S7 — Planner: the Planner prompt lists the workspace's active campaigns (name,
 
 ## Tasks
 
-T1 S2 S3 S4 — store (campaigns, campaign_occurrences with unique key campaign+date+time+account; idempotent migration) and the occurrence engine (pure functions taking `now`), extension on the maintenance loop, variant choice. Route: worker. Commit: -.
-T2 S5 — auto-generate / auto-approve with limits. Route: worker. Commit: -.
-T3 S6 S7 — protocol commands, planner prompt, docs (`docs/daemon-protocol.md` Campaigns section, `docs/ui-handoff.md` section 3). Route: worker. Commit: -.
-T4 S1-S7 — integrated checks and independent verification (item 3 contract, item 4 concurrency with the scheduler and plan.accept, item 1 new tables). Route: parent + gentle-ai-verify. Commit: -.
+T1 S2 S3 S4 — store (campaigns, campaign_occurrences with unique key campaign+date+time+account; idempotent migration) and the occurrence engine (pure functions taking `now`), extension on the maintenance loop, variant choice. Route: worker. Commit: 1a0a2a5.
+T2 S5 — auto-generate / auto-approve with limits. Route: worker. Commit: 1a0a2a5.
+T3 S6 S7 — protocol commands, planner prompt, docs (`docs/daemon-protocol.md` Campaigns section, `docs/ui-handoff.md` section 3). Route: worker. Commit: 1a0a2a5.
+T4 S1-S7 — integrated checks and independent verification (item 3 contract, item 4 concurrency with the scheduler and plan.accept, item 1 new tables). Route: parent + gentle-ai-verify + worker (B1 fix). Commit: 5380bbf.
 
 ## Log
 
