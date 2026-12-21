@@ -7,6 +7,7 @@ For the agent working on `crates/pusher-gpui`. The daemon side is done in the br
 | Workspaces | `feat/workspaces` (571d5ce) | done, verified |
 | Metrics | `feat/metrics` (on top of `feat/workspaces`; protocol in 808c97e) | protocol final; daemon-side learning (planner prompt) in progress, no GUI impact |
 | Campaigns | `feat/campaigns` (on top of `feat/metrics`) | daemon done; GUI is section 3 |
+| Experiments | `feat/experiments` (on top of `feat/campaigns`) | daemon done; GUI is section 4 |
 
 Get the daemon with `git merge feat/workspaces` (later `feat/metrics`) into the GUI branch. Branch `feat/workspaces` started at `c83cc78`; it only touches `crates/pusherd`, docs, `scripts/check-daemon-slots.sh` and `odd/tasks/`, so it should merge cleanly with GUI work.
 
@@ -95,3 +96,20 @@ Full contract: "Campaigns" section of `docs/daemon-protocol.md`. A campaign is a
 7. **Preview**: list `occurrences` with date/time, account, variant title and verdict; show `reason` for `skipped` rows. `total` can exceed the 100 rows returned.
 8. **Calendar** needs nothing new: campaign slots appear in `slots.overview` with their variant and, if the campaign has consent, `auto_publish`.
 9. **Chat**: no change; the Planner knows the active campaigns. Campaigns are not created from chat yet.
+
+## 4. Experiments
+
+Full contract: "Experiments" section of `docs/daemon-protocol.md`. Compare 2-4 groups (arms) of approved variants posted under balanced conditions. All commands are scoped: pass `workspace`.
+
+### Commands
+- `experiment.preview {name, arms:[{label, variant_ids}], accounts, times, time_zone, starts_on?, metric?, auto_publish?}` → `{posts, total, ok, arms}`; stores nothing
+- `experiment.create {…same…}` → `{id, posts}`
+- `experiment.list {}` → `{experiments:[summary]}`; `experiment.get {id}`; `experiment.cancel {id}` → `{cancelled}`; `experiment.promote {id, count}` → `{job}`
+
+### What the GUI must show and send
+1. **Create form**: name, 2-4 arms (label + pick 1-6 approved variants each), accounts, at least two times in different hours, time zone, optional start date, metric (Views / Engagement), optional auto-publish consent. Always offer **Preview** first (`ok` false means some post is `refused`; show each `reason`). Show refusals as is.
+2. **List**: name, `status` (running / finished), `measured / posts`, and the verdict (`leader`, `lift` as %, `confidence`).
+3. **Detail** (`experiment.get`): per arm the means (`mean_views`, `mean_engagement`) and its posts with state and numbers; unmeasured posts show "not measured yet" (never zero). Show the verdict: when `leader` is null show `verdict.reason`. Say "likely" vs "clear" plainly; there is no statistical significance claim. Refresh on demand; numbers arrive at 24 h after posting.
+4. **Cancel**: confirm; planned slots are cancelled and variants go back to approved; posts already made and their numbers stay.
+5. **Promote** (only when `status` is `finished` and `verdict.leader` is set): ask for `count` 1-10, call `experiment.promote`, then follow the returned job like `variants.generate` (`ai.job`).
+6. **Calendar** needs nothing new: experiment posts appear as ordinary slots. **Chat**: no change.
