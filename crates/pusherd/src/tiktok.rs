@@ -524,6 +524,9 @@ pub fn refresh_profile(store: &Shared, id: i64, now: i64) -> Result<(), String> 
 
 /// One pass: renew tokens that are about to expire, refresh stale numbers.
 pub fn maintain(store: &Shared, now: i64) {
+    // Campaigns first: local work that should not wait behind network calls.
+    let runner: crate::flow::Runner = std::sync::Arc::new(crate::runner::CliRunner);
+    crate::campaigns::extend(store, &runner, now);
     let accounts = lock(store).list_accounts().unwrap_or_default();
     for a in accounts.iter().filter(|a| a.auth_state == "linked") {
         let stale = a.stats_at.is_none_or(|t| now - t >= STATS_EVERY_SECS);

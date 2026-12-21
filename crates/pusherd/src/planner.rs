@@ -140,7 +140,8 @@ fn prompt(
          each is one approved variant posted on one account at an exact local date and time.\n\n\
          Current local date and time in {tz_name}: {current}\nAll dates and times you write are local to {tz_name}.\n\n\
          Linked accounts:\n{accounts}\n\nApproved variants (the only ones you may use, each at most once):\n{variants}\n\n\
-         Already planned slots:\n{existing}\n\n{learned}Rules the owner stated (the system rejects any plan that breaks them):\n{rules}\n\n\
+         Already planned slots:\n{existing}\n\n\
+         Active campaigns (standing instructions that post on their own; do not propose slots that clash with them):\n{campaigns}\n\n{learned}Rules the owner stated (the system rejects any plan that breaks them):\n{rules}\n\n\
          Owner's message:\n{message}\n\n\
          Answer with JSON: \"reply\" is a short answer to the owner in their language, written as a PROPOSAL (\"I propose…\"), never as done: nothing is scheduled until the owner accepts; \"proposals\" is a list of at most {MAX_PROPOSALS} \
          objects {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM, 24 hours)}}. Use only the ids above and only future times.",
@@ -148,6 +149,7 @@ fn prompt(
         accounts = list(accounts),
         variants = list(variants),
         existing = list(existing),
+        campaigns = crate::campaigns::prompt_block(&s, ws),
         learned = learned,
     ))
 }

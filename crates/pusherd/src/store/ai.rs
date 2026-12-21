@@ -70,6 +70,11 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             conn.execute(&format!("ALTER TABLE ai_jobs ADD COLUMN {name} {ty}"), [])?;
         }
     }
+    // The AI job that wrote a variant (NULL: written by hand or before this was recorded).
+    let variant_cols: Vec<String> = conn.prepare("PRAGMA table_info(variants)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !variant_cols.iter().any(|c| c == "job_id") {
+        conn.execute("ALTER TABLE variants ADD COLUMN job_id INTEGER", [])?;
+    }
     Ok(())
 }
 
@@ -281,13 +286,19 @@ impl Store {
 
     /// Add several variants in one transaction, so a template never ends up
     /// with half of a generated batch.
+    #[cfg(test)]
     pub fn add_variants(&mut self, template_id: i64, items: &[(String, Value)], now: i64) -> rusqlite::Result<Vec<i64>> {
+        self.add_variants_from_job(template_id, items, now, None)
+    }
+
+    /// Like `add_variants`, recording the AI job that wrote them.
+    pub fn add_variants_from_job(&mut self, template_id: i64, items: &[(String, Value)], now: i64, job: Option<i64>) -> rusqlite::Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
         let mut ids = Vec::new();
         for (title, brief) in items {
             tx.execute(
-                "INSERT INTO variants (template_id, title, brief, status, created_at) VALUES (?1, ?2, ?3, 'draft', ?4)",
-                params![template_id, title, brief.to_string(), now],
+                "INSERT INTO variants (template_id, title, brief, status, created_at, job_id) VALUES (?1, ?2, ?3, 'draft', ?4, ?5)",
+                params![template_id, title, brief.to_string(), now, job],
             )?;
             ids.push(tx.last_insert_rowid());
         }

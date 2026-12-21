@@ -1,3 +1,4 @@
+mod campaigns;
 mod compose;
 mod control;
 mod flow;
