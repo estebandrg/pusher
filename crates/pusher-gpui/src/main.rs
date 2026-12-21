@@ -4,6 +4,9 @@ mod appearance;
 mod assets;
 mod channel_schedule;
 mod chat_planner;
+mod agent_model;
+mod chat_agent;
+mod chat_cards;
 mod planner_model;
 mod daemon_launch;
 mod decisions;
@@ -26,6 +29,8 @@ mod metrics;
 mod pages;
 mod store;
 mod sidebar;
+mod postcards;
+mod social;
 mod tokens;
 mod ui;
 mod workspaces;
@@ -54,7 +59,14 @@ const NAV_ITEM_H: f32 = 38.0;
 const SPLITTER_STEP: f32 = 16.0;
 const PAGE_ANIM_MS: u64 = 2_000;
 const TYPING_MS: u64 = 1_050;
-const GREETING: &str = "Hi. Tell me what to create and when — for example: “make 3 variations from this clip and post them to @cuenta1 and @cuenta2 at 18:00”.";
+const GREETING: &str = "Hi, I'm the Pusher agent. I create and render videos, templates and variants, schedule posts and add accounts. Tell me what you want — for example: “make a 2-second video of an expanding circle as a template” or “schedule my approved variants on @cuenta1 at 18:00”.";
+/// The opening line earlier versions stored in every new chat.
+const LEGACY_GREETING: &str = "Hi. Tell me what to create and when — for example: “make 3 variations from this clip and post them to @cuenta1 and @cuenta2 at 18:00”.";
+
+/// True for the synthetic opening message (current or from an earlier version).
+pub(crate) fn is_greeting(text: &str) -> bool {
+    text == GREETING || text == LEGACY_GREETING
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -111,6 +123,8 @@ pub struct Message {
     from_user: bool,
     text: SharedString,
     born: Instant,
+    /// The agent's activity cards that came with this reply.
+    card: Option<serde_json::Value>,
 }
 
 /// The one real job this UI can queue on pusherd.
@@ -183,6 +197,7 @@ pub struct PusherApp {
     input_focus: FocusHandle,
     drafts: HashMap<u64, String>,
     rename: Option<sidebar::Rename>,
+    confirm_delete: Option<u64>,
     rename_focus: FocusHandle,
     recent: Vec<(PathBuf, String)>,
     metrics: metrics::Dashboard,
@@ -202,6 +217,7 @@ pub struct PusherApp {
     studio: studio::Studio,
     overview: calendar_page::Overview,
     chat_plans: HashMap<u64, chat_planner::ChatPlan>,
+    chat_agent: chat_agent::AgentState,
 
     chat_scroll: ScrollHandle,
     draft_scroll: ScrollHandle,
@@ -243,7 +259,7 @@ impl PusherApp {
             .unwrap_or_else(|| store.create(GREETING, now_secs()));
         let messages = Self::load_messages(&store, current, now);
         let appearance_path = client.data_dir().join("appearance.conf");
-        let channel_schedule = channel_schedule::ChannelSchedule::load(client.local_dir().join("channel-schedule.json"), cx);
+        let channel_schedule = channel_schedule::ChannelSchedule::new(cx);
         let decisions = decisions::Decisions::new(cx, &client);
         let studio = studio::Studio::new(cx);
         let overview = calendar_page::Overview::new(cx);
@@ -260,6 +276,7 @@ impl PusherApp {
             input_focus: cx.focus_handle().tab_stop(true),
             drafts: HashMap::new(),
             rename: None,
+            confirm_delete: None,
             rename_focus: cx.focus_handle(),
             recent: Vec::new(),
             metrics: metrics::Dashboard::new(),
@@ -279,6 +296,7 @@ impl PusherApp {
             studio,
             overview,
             chat_plans: HashMap::new(),
+            chat_agent: Default::default(),
 
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),
@@ -378,6 +396,7 @@ impl PusherApp {
         Self::studio_demo_open(cx);
         Self::start_thumb_tick(cx);
         Self::start_overview_tick(cx);
+        app.agent_resume(cx);
         if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
             app.toggle_media(cx);
         }
@@ -398,6 +417,7 @@ impl PusherApp {
                         from_user: m.from_user,
                         text: m.text.clone().into(),
                         born,
+                        card: m.card.clone(),
                     })
                     .collect()
             })
@@ -430,6 +450,7 @@ impl PusherApp {
         self.current = id;
         self.messages = Self::load_messages(&self.store, id, Instant::now());
         self.chat_scroll.scroll_to_bottom();
+        self.agent_resume(cx);
         self.go(Page::Chat, cx);
         cx.notify();
     }
@@ -537,30 +558,33 @@ impl PusherApp {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let mut text = self.input.trim().to_string();
+        let text = self.input.trim().to_string();
         if self.typing || (text.is_empty() && self.media.selected.is_empty()) {
             return;
         }
-        if !self.media.selected.is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str("Local media references:\n");
-            text.push_str(&self.media.references());
-        }
+        // The files go to the agent as attachments; the transcript only names them.
+        let media = self.media.selected.clone();
+        let shown = if media.is_empty() {
+            text.clone()
+        } else {
+            let names = format!("Attached:\n{}", self.media.references());
+            if text.is_empty() { names } else { format!("{text}\n\n{names}") }
+        };
+        let text = if text.is_empty() { "Use the attached media.".to_owned() } else { text };
         let sid = self.current;
-        self.store.push(sid, true, &text, now_secs());
+        self.store.push(sid, true, &shown, now_secs());
         self.messages.push(Message {
             from_user: true,
-            text: text.clone().into(),
+            text: shown.into(),
             born: Instant::now(),
+            card: None,
         });
         self.input.clear();
         self.typing = true;
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
 
-        self.plan_submit(sid, text, cx);
+        self.agent_submit_media(sid, text, media, cx);
     }
 
     fn is_paste(key: &gpui::Keystroke) -> bool {
@@ -625,10 +649,6 @@ impl PusherApp {
         });
     }
 
-    fn queue_render(&mut self, cx: &mut Context<Self>) {
-        self.start_render(None, cx);
-    }
-
     fn queue_selected(&mut self, cx: &mut Context<Self>) {
         if !self.daemon_online || self.media.selected.is_empty() {
             return;
@@ -658,7 +678,7 @@ impl PusherApp {
                         (project, c.root.join("renders"), format!("ui-media-{}.mp4", ts.as_nanos()))
                     }
                     None => {
-                        let project = sample.ok_or("sample project not found (set PUSHER_SAMPLE_PROJECT)")?;
+                        let project = sample.ok_or("nothing to render")?;
                         (PathBuf::from(project), c.root.join("renders"), format!("ui-sample-{}.mp4", ts.as_secs()))
                     }
                 };
@@ -954,9 +974,10 @@ impl PusherApp {
             .top(px(pos * NAV_PITCH))
             .h(px(NAV_ITEM_H))
             .rounded(px(12.0))
-            .bg(rgb(tokens::ROW_ACTIVE))
+            .bg(ui::wash(0x4d1f37, 0x24111e))
+            .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.15, 14.)])
             .border_1()
-            .border_color(hex_a(tokens::ACCENT, 0x40))
+            .border_color(hex_a(tokens::ACCENT, 0x64))
             .opacity(if self.page == Page::Chat { 0.0 } else { 1.0 });
         ui::panel()
             .w(px(tokens::RAIL_W))
@@ -1001,7 +1022,7 @@ impl PusherApp {
             .on_hover(self.hover_tween(&sid, cx))
             .child(ui::icon(
                 page.icon(),
-                24.0,
+                21.0,
                 if active {
                     rgb(tokens::ACCENT)
                 } else {
@@ -1196,21 +1217,27 @@ impl PusherApp {
                         cx.notify();
                     }))))
             .child(ui::glass_card().flex_none().flex().flex_col().gap_3().p_4()
-                .child(Self::label("Motion"))
+                .child(ui::section_label("sparkles", "Motion", tokens::LILAC))
                 .child(div().flex().items_center().justify_between().gap_2()
                     .child(div().flex_1().min_w_0().child("Animations")
                         .child(div().text_size(px(12.)).text_color(muted(0.68))
                             .child(if prefs.animations && ui::reduced_motion() { "Paused by system preferences" } else { "Logo, transitions and background effects" })))
-                    .child(Self::control("animations", if prefs.animations { "On" } else { "Off" })
-                        .bg(rgb(if prefs.animations { tokens::ROW_ACTIVE } else { tokens::FIELD }))
-                        .aria_label("Toggle animations")
+                    .child(div().id("animations").tab_index(0).flex().items_center().gap_2()
+                        .cursor_pointer().rounded(px(8.)).border_1().border_color(hex_a(tokens::ACCENT, 0))
+                        .focus(|s| s.border_color(rgb(tokens::ACCENT)))
+                        .aria_label(if prefs.animations { "Turn animations off" } else { "Turn animations on" })
+                        .child(div().text_size(px(12.)).text_color(muted(0.8)).child(if prefs.animations { "On" } else { "Off" }))
+                        .child(div().relative().w(px(42.)).h(px(24.)).rounded_full()
+                            .bg(if prefs.animations { ui::wash(0xff9eb8, tokens::ACCENT) } else { ui::wash(0x514350, 0x352d3a) })
+                            .child(div().absolute().top(px(3.)).left(px(if prefs.animations { 21. } else { 3. }))
+                                .size(px(18.)).rounded_full().bg(rgb(0xfff8fc)).shadow(vec![ui::shadow(0.3,4.,1.,0.)])))
                         .on_click(cx.listener(move |a, _, _, c| {
                             let mut next = prefs;
                             next.animations = !next.animations;
                             a.apply_appearance(next, c)
                         })))))
             .child(ui::glass_card().flex_none().flex().flex_col().gap_3().p_4()
-            .child(Self::label("Appearance"))
+            .child(ui::section_label("layers", "Appearance", tokens::PEACH))
             .child(div().flex().items_center().justify_between().gap_2()
                 .child(div().text_size(px(13.0)).child(format!("Transparency · {level}%")))
                 .child(div().flex().gap_1()
@@ -1368,7 +1395,7 @@ impl Render for PusherApp {
         let layout = self.workspace_layout(vw);
         let page_t = logic::progress(frame.since, Duration::ZERO, Duration::from_millis(260));
         let content = if self.settings_open { self.settings(cx).into_any_element() } else { match self.page {
-            Page::Chat => self.chat_view(&frame, focused, layout.composer < 580.0, cx),
+            Page::Chat => self.chat_view(&frame, focused, layout.composer, vh, cx),
             Page::Calendar => self.calendar_view(&frame, cx),
             Page::Posts => self.posts_view(&frame, cx),
             Page::Metrics => self.metrics_view(cx),
@@ -1438,19 +1465,13 @@ impl Render for PusherApp {
     }
 }
 
+/// The dev fixture project; only reachable in debug builds that set PUSHER_SAMPLE_PROJECT.
 fn sample_project() -> Option<String> {
-    if let Some(p) = std::env::var_os("PUSHER_SAMPLE_PROJECT") {
-        let p = PathBuf::from(p);
-        if p.is_dir() {
-            return Some(p.to_string_lossy().into_owned());
-        }
+    if !cfg!(debug_assertions) {
+        return None;
     }
-    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spike/sample");
-    fallback
-        .canonicalize()
-        .ok()
-        .filter(|p| p.is_dir())
-        .map(|p| p.to_string_lossy().into_owned())
+    let p = PathBuf::from(std::env::var_os("PUSHER_SAMPLE_PROJECT")?);
+    p.is_dir().then(|| p.to_string_lossy().into_owned())
 }
 
 fn main() {

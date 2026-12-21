@@ -12,6 +12,7 @@ use gpui::{ClickEvent, Context, Div, FontWeight, SharedString, div, prelude::*, 
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)] // the planner flow is kept, but chat now goes through the agent
 const CALL: Duration = Duration::from_secs(10);
 
 /// The plan offered in one chat session.
@@ -23,7 +24,7 @@ pub(crate) struct ChatPlan {
     pub busy: bool,
 }
 
-fn time_zone() -> String {
+pub(crate) fn time_zone() -> String {
     jiff::tz::TimeZone::system().iana_name().unwrap_or("UTC").to_owned()
 }
 
@@ -31,11 +32,12 @@ impl PusherApp {
     fn say(&mut self, sid: u64, text: String) {
         self.store.push(sid, false, &text, now_secs());
         if self.current == sid {
-            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now() });
+            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now(), card: None });
         }
     }
 
     /// Ask the Planner. The typing indicator stays on until it answers.
+    #[allow(dead_code)]
     pub(crate) fn plan_submit(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {

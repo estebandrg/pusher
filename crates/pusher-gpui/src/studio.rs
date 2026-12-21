@@ -130,7 +130,7 @@ pub(crate) struct Studio {
 impl Studio {
     pub(crate) fn new(cx: &mut Context<PusherApp>) -> Self {
         Self {
-            tab: match std::env::var("PUSHER_FLOW_TAB").ok().as_deref() {
+            tab: match dev_var("PUSHER_FLOW_TAB").as_deref() {
                 Some("media") => Tab::Media,
                 Some("board") => Tab::Board,
                 Some("variants") => Tab::Variants,
@@ -146,7 +146,7 @@ impl Studio {
             usage: vec![],
             thumbs: HashMap::new(),
             thumbing: false,
-            media_selected: std::env::var_os("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
+            media_selected: dev_var("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
             board: vec![],
             accounts: vec![],
             available_accounts: vec![],
@@ -156,7 +156,7 @@ impl Studio {
             acc_handle: String::new(),
             acc_note: String::new(),
             acc_hue: 0,
-            acc_selected: std::env::var("PUSHER_ACCOUNT_OPEN").ok().and_then(|v| v.parse().ok()),
+            acc_selected: dev_var("PUSHER_ACCOUNT_OPEN").and_then(|v| v.parse().ok()),
             acc_key: String::new(),
             acc_secret: String::new(),
             acc_confirm: None,
@@ -165,7 +165,7 @@ impl Studio {
             sched_auto: false,
             sched_account: None,
             sched_date: String::new(),
-            sched_time: "18:00".into(),
+            sched_time: String::new(),
             pub_open: None,
             creator: None,
             creator_error: None,
@@ -184,7 +184,7 @@ impl Studio {
             secret_focus: cx.focus_handle().tab_stop(true),
             usage_days: 30,
             daily: vec![],
-            open_role: std::env::var("PUSHER_MODELS_OPEN").ok().and_then(|v| v.parse().ok()),
+            open_role: dev_var("PUSHER_MODELS_OPEN").and_then(|v| v.parse().ok()),
             selected: None,
             form_open: false,
             name: String::new(),
@@ -227,7 +227,7 @@ impl PusherApp {
     /// Test hook: PUSHER_FLOW_SWITCH=media|variants|templates switches the Flow
     /// tab a few seconds after start, as a click would, to exercise the redraw.
     pub(crate) fn studio_demo_switch(cx: &mut Context<Self>) {
-        let Some(target) = std::env::var("PUSHER_FLOW_SWITCH").ok() else { return };
+        let Some(target) = dev_var("PUSHER_FLOW_SWITCH") else { return };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(8)).await;
             let _ = this.update(cx, |app, cx| {
@@ -629,7 +629,15 @@ impl PusherApp {
     pub(crate) fn studio_view(&self, _frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
         let tab = |id: &'static str, label: &str, t: Tab, cx: &mut Context<Self>| {
-            chip_button(id.into(), label.to_owned(), s.tab == t, tokens::ACCENT).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+            let (symbol, hue) = match t {
+                Tab::Board => ("layers", tokens::SKY_BLUE),
+                Tab::Templates => ("layout-template", tokens::PEACH),
+                Tab::Variants => ("git-branch", tokens::ACCENT),
+                Tab::Media => ("video", tokens::LILAC),
+            };
+            chip_button(id.into(), label.to_owned(), s.tab == t, hue)
+                .flex().items_center().gap_2().h(px(32.))
+                .child(ui::icon(symbol, 14., rgb(hue))).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 app.studio.tab = t;
                 if t == Tab::Media {
                     app.refresh_media(cx);
@@ -643,10 +651,6 @@ impl PusherApp {
             .items_center()
             .gap(px(8.0))
             .child(ui::page_title("flow", "Flow"))
-            .child(tab("flow-tab-board", "Board", Tab::Board, cx))
-            .child(tab("flow-tab-templates", &format!("Templates {}", s.templates.len()), Tab::Templates, cx))
-            .child(tab("flow-tab-variants", &format!("Variants {}", s.variants.len()), Tab::Variants, cx))
-            .child(tab("flow-tab-media", &format!("Media {}", self.media.entries().len()), Tab::Media, cx))
             .child(div().flex_1())
             .child(button("flow-new", if s.form_open { "Close form" } else { "New template" }, true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                 app.studio.form_open = !app.studio.form_open;
@@ -658,6 +662,11 @@ impl PusherApp {
                 }
                 cx.notify();
             })));
+        let tabs = div().flex().flex_none().flex_wrap().gap_2()
+            .child(tab("flow-tab-board", "Board", Tab::Board, cx))
+            .child(tab("flow-tab-templates", &format!("Templates {}", s.templates.len()), Tab::Templates, cx))
+            .child(tab("flow-tab-variants", &format!("Variants {}", s.variants.len()), Tab::Variants, cx))
+            .child(tab("flow-tab-media", &format!("Media {}", self.media.entries().len()), Tab::Media, cx));
         let body = self.studio_gate(cx).unwrap_or_else(|| match s.tab {
             Tab::Board => self.board_view(cx),
             Tab::Templates => self.studio_templates(narrow, cx),
@@ -674,6 +683,7 @@ impl PusherApp {
             .p(px(12.0))
             .gap(px(8.0))
             .child(header)
+            .child(tabs)
             .children(s.message.clone().map(|(t, m)| note(t, &m)))
             .child(body)
             .into_any_element()
@@ -681,6 +691,29 @@ impl PusherApp {
 
     fn studio_templates(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
+        if s.templates.is_empty() {
+            if s.form_open {
+                return self.studio_form(cx).flex_1().into_any_element();
+            }
+            return div().id("flow-intro").flex_1().min_h_0().overflow_y_scroll()
+                .child(ui::glass_card().flex().flex_col().items_center().p_4().gap_3()
+                    .child(crate::postcards::storyboard())
+                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                        .child("Start with a template"))
+                    .child(div().w_full().max_w(px(440.)).flex().flex_col().gap_3().py_2()
+                        .children([
+                            ("layout-template", tokens::PEACH, "Set the style", "Describe the hook, pacing and tone to reuse."),
+                            ("git-branch", tokens::LILAC, "Explore variations", "Analyze the template and generate alternate scripts."),
+                            ("calendar", tokens::MINT, "Plan a release", "Review a variant, then choose an account and time."),
+                        ].map(|(icon, hue, title, hint)| {
+                            div().flex().items_center().gap_3()
+                                .child(ui::icon_tile(icon, 36., hue))
+                                .child(div().flex_1().min_w_0()
+                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                                    .child(div().text_size(px(12.)).text_color(muted(0.72)).child(hint)))
+                        }))))
+                .into_any_element();
+        }
         let rows: Vec<_> = s.templates.iter().map(|t| {
             let id = t.id;
             let active = s.selected_template().is_some_and(|x| x.id == id) && !s.form_open;
@@ -708,9 +741,7 @@ impl PusherApp {
                 }))
         }).collect();
         let list = ui::panel().flex().flex_col().min_h_0().p(px(6.0)).child(
-            div().id("template-list").flex().flex_col().flex_1().min_h_0().gap(px(2.0)).overflow_y_scroll().children(rows).children(s.templates.is_empty().then(|| {
-                div().p(px(10.0)).text_size(px(12.5)).text_color(muted(0.65)).child("No templates yet. A template captures the style and rules new videos should follow.")
-            })),
+            div().id("template-list").flex().flex_col().flex_1().min_h_0().gap(px(2.0)).overflow_y_scroll().children(rows),
         );
         let right = if s.form_open { self.studio_form(cx) } else { self.studio_detail(cx) };
         if narrow {
@@ -746,7 +777,7 @@ impl PusherApp {
             .gap(px(10.0))
             .p(px(14.0))
             .overflow_y_scroll()
-            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("New template"))
+            .child(ui::section_label("layout-template", "New template", tokens::PEACH))
             .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("A model reads the name, notes and file names, and writes down the style, structure and rules. It cannot open the files themselves."))
             .child(self.studio_field(Field::Name, "tpl-name".into(), "Name", &s.name, "e.g. Night walk reel", false, cx))
             .child(self.studio_field(Field::Notes, "tpl-notes".into(), "Notes: style, pace, what to keep", &s.notes, "Fast cuts, neon mood, no voice-over, 15 seconds…", true, cx))
@@ -856,7 +887,7 @@ impl PusherApp {
             })
         }).collect();
         ui::panel().id("variants-pane").flex().flex_col().flex_1().min_h_0().gap(px(12.0)).p(px(12.0)).overflow_y_scroll()
-            .children(groups.is_empty().then(|| div().text_size(px(12.5)).text_color(muted(0.65)).child("No variants yet. Analyse a template, then generate variants from its page. Scheduling and publishing come next.")))
+            .children(groups.is_empty().then(|| ui::empty_state("git-branch", "No variants yet", "Analyze a template, then generate scripts from its detail page.")))
             .children(groups)
             .into_any_element()
     }
@@ -875,7 +906,7 @@ pub(crate) fn role_label(role: &str) -> String {
     match role {
         "template_analyst" => "Template analyst".into(),
         "variant_writer" => "Variant writer".into(),
-        "planner" => "Planner".into(),
+        "planner" => "Agent".into(),
         "connection_test" => "Connection test".into(),
         other => other.to_owned(),
     }

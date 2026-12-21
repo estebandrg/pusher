@@ -62,13 +62,34 @@ pub fn glow_shadow(hex: u32, alpha: f32, blur: f32) -> BoxShadow {
     }
 }
 
-/// Gentle Shell panel: near-black fill, 16px corners, neutral hairline border.
+pub fn wash(first: u32, last: u32) -> gpui::Background {
+    linear_gradient(145., linear_color_stop(rgb(first), 0.), linear_color_stop(rgb(last), 1.))
+}
+
+pub fn mark(name: &str, side: f32, hue: u32) -> Svg {
+    svg().path(SharedString::from(format!("brand/{name}.svg")))
+        .size(px(side)).flex_none().text_color(rgb(hue))
+}
+
+pub fn section_label(icon_name: &str, text: &'static str, hue: u32) -> Div {
+    div().flex().items_center().gap_2().flex_none()
+        .child(icon(icon_name, 16., rgb(hue)))
+        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(tokens::TEXT)).child(text))
+}
+
+/// A single engraved orbit shared by illustrated empty states.
+pub fn orbit() -> Svg {
+    svg().path("brand/orbit.svg").w(px(272.)).h(px(112.))
+        .text_color(hex_a(tokens::ACCENT, 0xb0))
+}
+
 pub fn panel() -> Div {
     div()
         .rounded(px(tokens::PANEL_RADIUS))
-        .bg(hex_a(tokens::PANEL, 0xf4))
+        .bg(linear_gradient(168., linear_color_stop(hex_a(0x160f16, 0xf7), 0.), linear_color_stop(hex_a(0x09080c, 0xf4), 1.)))
         .border_1()
-        .border_color(rgb(tokens::PANEL_BORDER))
+        .border_color(hex_a(0xf2bad6, 0x24))
 }
 
 /// Rosefall surfaces use a tinted edge rather than a white overlay.
@@ -77,11 +98,11 @@ pub fn glass_card() -> Div {
         .rounded(px(14.0))
         .bg(linear_gradient(
             155.0,
-            linear_color_stop(rgb(0x21151e), 0.0),
-            linear_color_stop(rgb(0x120d12), 1.0),
+            linear_color_stop(rgb(0x221923), 0.0),
+            linear_color_stop(rgb(0x110f16), 1.0),
         ))
         .border_1()
-        .border_color(hex_a(tokens::ACCENT, 0x32))
+        .border_color(hex_a(0xffc8e0, 0x25))
         .shadow(vec![shadow(0.22, 14.0, 5.0, -4.0)])
 }
 
@@ -104,9 +125,15 @@ pub fn icon_tile(name: &str, tile: f32, hue: u32) -> Div {
 }
 
 pub fn page_title(symbol: &str, title: &'static str) -> Div {
+    let hue = match symbol {
+        "flow" | "cpu" | "settings" => tokens::LILAC,
+        "calendar" | "decisions" => tokens::PEACH,
+        "activity" => tokens::MINT,
+        _ => tokens::ACCENT,
+    };
     div().flex().flex_none().items_center().gap_2()
-        .child(icon_tile(symbol, 32.0, tokens::ACCENT))
-        .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(icon_tile(symbol, 34., hue).shadow(vec![glow_shadow(hue, 0.12, 16.)]))
+        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::TEXT)).child(title))
 }
 
 pub fn badge(label: &str, hue: u32) -> Div {
@@ -384,8 +411,10 @@ pub fn empty_state(icon_name: &str, title: &str, hint: &str) -> Div {
         .gap_2()
         .py_6()
         .child(
-            icon_tile(icon_name, 44.0, tokens::ACCENT)
-                .shadow(vec![glow_shadow(tokens::ACCENT, 0.25, 26.0)]),
+            div().relative().flex().items_center().justify_center().h(px(112.)).w_full().overflow_hidden()
+                .child(orbit().absolute())
+                .child(icon_tile(icon_name, 54., tokens::ACCENT)
+                    .shadow(vec![glow_shadow(tokens::ACCENT, 0.28, 32.)])),
         )
         .child(
             div()
@@ -393,5 +422,5 @@ pub fn empty_state(icon_name: &str, title: &str, hint: &str) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.to_owned()),
         )
-        .child(div().text_size(px(12.0)).text_color(muted(0.5)).child(hint.to_owned()))
+        .child(div().max_w(px(460.)).text_center().text_size(px(12.0)).text_color(muted(0.72)).child(hint.to_owned()))
 }

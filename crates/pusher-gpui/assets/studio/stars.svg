@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 220" fill="#fff">
+ <path d="M70 29q1 9 10 10-9 1-10 10-1-9-10-10 9-1 10-10M563 153q1 9 10 10-9 1-10 10-1-9-10-10 9-1 10-10M517 23q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7M125 172q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7"/>
+ <g opacity=".8">
+ <circle cx="102" cy="19" r="1.6"/><circle cx="28" cy="69" r="2"/><circle cx="546" cy="46" r="2"/><circle cx="479" cy="17" r="1.3"/><circle cx="596" cy="95" r="1.6"/><circle cx="31" cy="158" r="1.6"/><circle cx="98" cy="160" r="1"/><circle cx="459" cy="198" r="1.8"/><circle cx="593" cy="183" r="1.2"/><circle cx="623" cy="58" r="1.3"/><circle cx="195" cy="34" r="1.1"/><circle cx="197" cy="205" r="1.9"/><circle cx="73" cy="203" r="1.3"/>
+ </g>
+</svg>

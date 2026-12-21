@@ -3,6 +3,7 @@
 //! connection). Nothing here talks to TikTok.
 
 use super::*;
+use crate::social;
 use crate::flow_model::*;
 
 const ACCOUNT_HUES: [u32; 6] = [tokens::ACCENT, tokens::LILAC, tokens::PEACH, tokens::MINT, tokens::SKY_BLUE, tokens::ACCENT_STRONG];
@@ -15,12 +16,14 @@ fn caption(text: &str) -> Div {
     div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(muted(0.55)).child(text.to_uppercase())
 }
 
-fn channel_avatar(handle: &str, hue: u32) -> Div {
-    div().size(px(44.0)).flex_none().flex().items_center().justify_center()
+fn channel_avatar(handle: &str, hue: u32, network: &str) -> Div {
+    div().relative().size(px(44.0)).flex_none().flex().items_center().justify_center()
         .rounded_full().border_1().border_color(hex_a(hue, 0x78))
         .bg(hex_a(hue, 0x20)).text_color(rgb(hue))
         .font_weight(FontWeight::BOLD).text_size(px(18.0))
         .child(initial(handle))
+        .child(div().absolute().right(px(-4.)).bottom(px(-3.)).rounded(px(7.))
+            .bg(rgb(tokens::BG)).p(px(2.)).child(social::logo(network, 18.)))
 }
 
 impl PusherApp {
@@ -90,18 +93,20 @@ impl PusherApp {
 
     pub(crate) fn accounts_view(&self, _frame: &Frame, _cx_narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
+        let onboarding = s.network_filter == "All" && !s.linked_only && s.accounts.is_empty()
+            && s.available_accounts.is_empty() && !s.acc_form_open;
         let header = div().flex().flex_none().items_center().gap(px(8.0))
             .child(ui::page_title("users", "Accounts"))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
-                .text_color(muted(0.65)).child(format!("{} in workspace", s.accounts.len())))
-            .child(button("acc-add-toggle", if s.acc_form_open { "Close" } else { "Add account" }, !s.acc_form_open).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+                .text_color(muted(0.65)).children((!s.accounts.is_empty()).then(|| format!("{} in workspace", s.accounts.len()))))
+            .children((!onboarding).then(|| button("acc-add-toggle", if s.acc_form_open { "Close" } else { "Add account" }, !s.acc_form_open).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                 app.studio.acc_form_open = !app.studio.acc_form_open;
                 if app.studio.acc_form_open {
                     let f = app.studio.handle_focus.clone();
                     window.focus(&f, cx);
                 }
                 cx.notify();
-            })));
+            }))));
         let body = self.studio_gate(cx).unwrap_or_else(|| {
             let visible = |a: &&AccountView| a.matches_filter(s.network_filter, s.linked_only);
             let available: Vec<_> = s.available_accounts.iter().filter(visible).collect();
@@ -109,11 +114,13 @@ impl PusherApp {
             div().id("accounts-body").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).overflow_y_scroll()
                 .child(div().flex().flex_none().flex_wrap().gap_2()
                     .children(["All", "TikTok", "YouTube", "Instagram"].map(|name| {
-                        chip_button(format!("network-{name}").into(), name.into(), s.network_filter == name, tokens::ACCENT)
+                        social::filter(name, s.network_filter == name)
                             .on_click(cx.listener(move |a, _, _, c| { a.studio.network_filter = name; c.notify() }))
                     }))
-                    .child(chip_button("linked-only".into(), "Linked only".into(), s.linked_only, tokens::MINT)
-                        .on_click(cx.listener(|a, _, _, c| { a.studio.linked_only = !a.studio.linked_only; c.notify() }))))
+                    .children((s.linked_only || !s.accounts.is_empty() || !s.available_accounts.is_empty()).then(|| chip_button("linked-only".into(), "Linked only".into(), s.linked_only, tokens::MINT)
+                        .flex().items_center().gap_1().h(px(34.)).rounded(px(11.))
+                        .child(ui::icon(if s.linked_only { "circle-check" } else { "link" }, 14., rgb(tokens::MINT)))
+                        .on_click(cx.listener(|a, _, _, c| { a.studio.linked_only = !a.studio.linked_only; c.notify() })))))
                 .children((available.is_empty() && cards.is_empty() && (s.network_filter != "All" || s.linked_only))
                     .then(|| note(Tone::Info, "No accounts match these filters.")))
                 .children(s.acc_form_open.then(|| self.account_form(cx)))
@@ -124,7 +131,7 @@ impl PusherApp {
                             let id = a.id;
                             div().flex().items_center().gap_2()
                                 .child(div().flex_1().min_w_0().truncate().child(a.handle.clone()))
-                                .child(pill(a.platform().0, a.platform().1))
+                                .child(social::badge(a.platform().0, a.platform().1))
                                 .child(button(SharedString::from(format!("attach-{id}")), "Add to workspace", false)
                                     .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                         app.account_call("workspace.link_account",
@@ -134,14 +141,15 @@ impl PusherApp {
                         }))
                 }))
                 .children(cards)
-                .children((s.network_filter == "All" && !s.linked_only && s.accounts.is_empty() && s.available_accounts.is_empty() && !s.acc_form_open).then(|| {
-                    ui::glass_card().flex().flex_col().items_center().gap_3().p_6()
-                        .child(ui::icon_tile("users", 52.0, tokens::ACCENT))
+                .children(onboarding.then(|| {
+                    ui::glass_card().flex().flex_none().flex_col().items_center().gap_3().p_4().pb_6()
+                        .bg(ui::wash(0x2c1728, 0x100f18))
+                        .child(social::constellation())
                         .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD)
-                            .child("Add your first TikTok channel"))
+                            .child("Add your first account"))
                         .child(div().text_size(px(13.0)).text_color(muted(0.74))
-                            .child("Choose a calendar color now. Connect TikTok when you’re ready."))
-                        .child(button("acc-add-first", "Add your first account", true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+                            .child("Start with a TikTok handle. Connect it when you’re ready."))
+                        .child(button("acc-add-first", "Add TikTok account", true).h(px(38.)).child(ui::icon("arrow-up-right", 16., rgb(tokens::BG))).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                             app.studio.acc_form_open = true;
                             let f = app.studio.handle_focus.clone();
                             window.focus(&f, cx);
@@ -162,7 +170,7 @@ impl PusherApp {
         let s = &self.studio;
         let hue = hue_of(s.acc_hue);
         let handle = s.acc_handle.trim();
-        let preview = if handle.is_empty() { "@yourchannel" } else { handle };
+        let preview = if handle.is_empty() { "@youraccount" } else { handle };
         let swatches = ["Rose", "Lilac", "Peach", "Mint", "Sky", "Coral"]
             .into_iter().enumerate().map(|(index, name)| {
                 let i = index as i64;
@@ -183,9 +191,9 @@ impl PusherApp {
             }).collect::<Vec<_>>();
         let identity = div().flex().items_center().gap_3().p_3()
             .rounded(px(12.0)).bg(hex_a(hue, 0x12)).border_1().border_color(hex_a(hue, 0x34))
-            .child(channel_avatar(preview, hue))
+            .child(channel_avatar(preview, hue, "TikTok"))
             .child(div().flex().flex_col().flex_1().min_w_0().gap_1()
-                .child(caption("Channel preview"))
+                .child(caption("Account preview"))
                 .child(div().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD)
                     .child(preview.to_owned()))
                 .children((!s.acc_note.trim().is_empty()).then(|| {
@@ -193,16 +201,16 @@ impl PusherApp {
                         .child(s.acc_note.clone())
                 })));
         ui::glass_card().flex().flex_none().flex_col().gap_3().p_4()
-            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD)
-                .child("New TikTok channel"))
+            .child(div().flex().items_center().gap_2().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
+                .child(social::logo("TikTok", 28.)).child("New TikTok account"))
             .child(identity)
-            .child(self.studio_field(Field::Handle, "acc-handle".into(), "TikTok handle", &s.acc_handle, "@yourchannel", false, cx))
-            .child(self.studio_field(Field::AccNote, "acc-note".into(), "Note (optional)", &s.acc_note, "What this channel is for", false, cx))
+            .child(self.studio_field(Field::Handle, "acc-handle".into(), "TikTok handle", &s.acc_handle, "@youraccount", false, cx))
+            .child(self.studio_field(Field::AccNote, "acc-note".into(), "Note (optional)", &s.acc_note, "What this account is for", false, cx))
             .child(div().flex().flex_wrap().items_center().gap_2()
                 .child(caption("Calendar color")).children(swatches))
             .child(div().border_t_1().border_color(hex_a(tokens::TEXT, 0x1c)).pt_3()
                 .text_size(px(12.5)).text_color(muted(0.74))
-                .child("This saves the channel in Pusher. Open its card to connect TikTok separately."))
+                .child("This saves the account in Pusher. Open its card to connect TikTok separately."))
             .child(div().flex().justify_end().gap_2()
                 .child(button("acc-save", "Add account", true).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     let body = json!({ "handle": app.studio.acc_handle, "note": app.studio.acc_note, "hue": app.studio.acc_hue });
@@ -288,12 +296,12 @@ impl PusherApp {
                 app.studio.acc_secret.clear();
                 cx.notify();
             }))
-            .child(channel_avatar(&a.handle, hue))
+            .child(channel_avatar(&a.handle, hue, a.platform().0))
             .child(div().flex().flex_col().flex_1().min_w_0()
                 .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(a.handle.clone()))
                 .children(shown_name.clone().map(|n| div().text_size(px(12.0)).text_color(muted(0.75)).truncate().child(n)))
                 .children((!a.note.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.5)).truncate().child(a.note.clone()))))
-            .child(pill(a.platform().0, a.platform().1))
+            .child(social::badge(a.platform().0, a.platform().1))
             .child(pill(label, label_hue))
             .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT)));
 

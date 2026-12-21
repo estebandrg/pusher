@@ -40,7 +40,7 @@ impl PusherApp {
                             .justify_between()
                             .h(px(34.0))
                             .px(px(6.0))
-                            .child(Self::label("Chats"))
+                            .child(ui::section_label("message-square", "Chats", tokens::ACCENT))
                             .child(self.mini_button(
                                 "new-chat",
                                 "message-square-plus",
@@ -95,7 +95,8 @@ impl PusherApp {
             .gap_1()
             .p_2()
             .rounded(px(10.))
-            .bg(hex_a(tokens::ROW_ACTIVE, if active { 255 } else { 0 }))
+            .border_1().border_color(hex_a(tokens::ACCENT, if active { 66 } else { 0 }))
+            .bg(if active { ui::wash(0x3a172c,0x20151f) } else { ui::wash(0x18131c,0x151119) })
             .hover(|d| d.bg(hex_a(tokens::ACCENT, 32)));
         if let Some(e) = self.rename.as_ref().filter(|e| e.id == id) {
             return row
@@ -152,8 +153,9 @@ impl PusherApp {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(muted(0.58))
+                        .flex().items_center().gap_1().text_size(px(11.))
+                        .text_color(muted(0.65))
+                        .child(ui::icon("clock", 11., muted(0.57)))
                         .child(store::relative(clock, s.updated)),
                 )
                 .on_click(cx.listener(move |a, _, w, c| {
@@ -176,10 +178,34 @@ impl PusherApp {
                 c.notify()
             })),
         )
-        .child(
+        .children((self.confirm_delete != Some(id)).then(|| {
             action("delete", id, "x", "Delete chat")
-                .on_click(cx.listener(move |a, _, _, c| a.delete_session(id, c))),
-        )
+                .on_click(cx.listener(move |a, _, _, c| {
+                    if delete_click(&mut a.confirm_delete, id) {
+                        a.delete_session(id, c);
+                    }
+                    c.notify()
+                }))
+        }))
+        .children((self.confirm_delete == Some(id)).then(|| {
+            div().flex().items_center().gap_1()
+                .child(div().text_size(px(12.)).text_color(rgb(tokens::ACCENT)).child("Delete?"))
+                .child(
+                    action("delete-confirm", id, "check", "Confirm: delete this chat")
+                        .on_click(cx.listener(move |a, _, _, c| {
+                            if delete_click(&mut a.confirm_delete, id) {
+                                a.delete_session(id, c);
+                            }
+                            c.notify()
+                        })),
+                )
+                .child(
+                    action("delete-keep", id, "x", "Keep chat").on_click(cx.listener(|a, _, _, c| {
+                        a.confirm_delete = None;
+                        c.notify()
+                    })),
+                )
+        }))
     }
     fn finish_title(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = &mut self.rename {
@@ -234,11 +260,18 @@ impl PusherApp {
     pub(crate) fn refresh_recent(&mut self, cx: &mut Context<Self>) {
         self.recent_generation += 1;
         let generation = self.recent_generation;
-        let paths = self.media.entries().to_vec();
+        let mut paths = self.media.entries().to_vec();
+        // Videos the agent rendered live in the renders folder, not in the library.
+        let renders = self.client.root.join("renders");
         cx.spawn(async move |this, cx| {
             let videos = cx
                 .background_executor()
-                .spawn(async move { media::recent_paths(&paths) })
+                .spawn(async move {
+                    if let Ok(dir) = std::fs::read_dir(&renders) {
+                        paths.extend(dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "mp4")));
+                    }
+                    media::recent_paths(&paths)
+                })
                 .await;
             if !matches!(
                 this.update(cx, |app, cx| {
@@ -284,7 +317,7 @@ impl PusherApp {
             .min_h_0()
             .border_t_1()
             .border_color(hex_a(tokens::ACCENT, 48))
-            .child(div().px_2().py_3().child(Self::label("Recent videos")))
+            .child(div().px_2().py_3().child(ui::section_label("clapperboard", "Recent videos", tokens::LILAC)))
             .child(
                 div()
                     .id("recent-scroll")
@@ -292,11 +325,14 @@ impl PusherApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(self.recent.is_empty().then(|| {
-                        div()
-                            .px_2()
-                            .text_size(px(13.))
-                            .text_color(muted(0.64))
-                            .child("No videos in this workspace")
+                        div().flex().flex_col().items_center().gap_2().py_3().px_1()
+                            .child(crate::postcards::film())
+                            .child(div().text_size(px(12.)).text_color(muted(0.72)).child("No videos yet"))
+                            .child(crate::decisions::button("recent-library", "Open library", false)
+                                .child(ui::icon("arrow-up-right", 14., rgb(tokens::LILAC)))
+                                .on_click(cx.listener(|app, _, _, c| {
+                                    if !app.media.open { app.toggle_media(c); }
+                                })))
                     }))
                     .children(self.recent.iter().enumerate().map(|(i, (p, time))| {
                         let path = p.clone();
@@ -305,15 +341,17 @@ impl PusherApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .p_1()
-                            .rounded(px(10.))
+                            .p_1().mb_1()
+                            .bg(ui::wash(0x211926, 0x16121b))
+                            .border_1().border_color(hex_a(tokens::LILAC, 0x20))
+                            .rounded(px(12.))
                             .cursor_pointer()
                             .hover(|s| s.bg(hex_a(tokens::ACCENT, 32)))
                             .child(
                                 div()
                                     .flex_none()
-                                    .w(px(74.))
-                                    .h(px(48.))
+                                    .w(px(36.)) // 9:16, like the videos: Cover shows the whole frame
+                                    .h(px(64.))
                                     .rounded(px(8.))
                                     .overflow_hidden()
                                     .child(self.media_picture(p, gpui::ObjectFit::Cover, false)),
@@ -337,7 +375,8 @@ impl PusherApp {
                                     .child(
                                         div()
                                             .text_size(px(11.))
-                                            .text_color(rgb(tokens::ACCENT))
+                                            .flex().items_center().gap_1().text_color(rgb(tokens::LILAC))
+                                            .child(ui::icon("play", 11., rgb(tokens::LILAC)))
                                             .child(time.clone()),
                                     ),
                             )
@@ -366,4 +405,32 @@ fn action(prefix: &str, id: u64, icon: &'static str, label: &'static str) -> Sta
         .cursor_pointer()
         .hover(|d| d.bg(hex_a(tokens::ACCENT, 50)))
         .child(ui::icon(icon, 14., rgb(tokens::ICON_IDLE)))
+}
+
+/// Deleting a chat takes two clicks: the first arms `id`, the second on the
+/// same chat confirms. Arming another chat moves the confirmation.
+pub(crate) fn delete_click(pending: &mut Option<u64>, id: u64) -> bool {
+    if *pending == Some(id) {
+        *pending = None;
+        true
+    } else {
+        *pending = Some(id);
+        false
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::delete_click;
+
+    #[test]
+    fn deleting_a_chat_needs_a_second_click_on_the_same_chat() {
+        let mut pending = None;
+        assert!(!delete_click(&mut pending, 3));
+        assert_eq!(pending, Some(3));
+        assert!(!delete_click(&mut pending, 4), "another chat re-arms instead of deleting");
+        assert_eq!(pending, Some(4));
+        assert!(delete_click(&mut pending, 4));
+        assert_eq!(pending, None);
+    }
 }

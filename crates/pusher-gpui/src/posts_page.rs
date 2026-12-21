@@ -243,8 +243,8 @@ impl PusherApp {
                 .min_h_0()
                 .gap(px(8.0))
                 .overflow_y_scroll()
-                .child(self.render_queue_card(f, cx))
-                .children(cards.is_empty().then(|| ui::empty_state("clapperboard", "No videos yet", "Once a planned slot has been created it shows up here, with what happened when it was published.")))
+                .children(self.render_queue_card(f))
+                .children(cards.is_empty().then(|| ui::empty_state("clapperboard", "No posts yet", "Schedule a variant from Flow, or ask the agent in Chat to schedule one. Its rendered and published posts show up here, with what happened when they were published.")))
                 .children(cards)
                 .into_any_element()
         });
@@ -267,54 +267,41 @@ impl PusherApp {
             .into_any_element()
     }
 
-    /// The sample render the daemon can run: the real job, as before, in one compact row.
-    fn render_queue_card(&self, f: &Frame, cx: &mut Context<Self>) -> Div {
-        let busy = self.job_busy;
-        let (status_text, state): (String, &str) = match &self.job {
-            Some(j) => (j.detail.to_string(), j.state.as_ref()),
-            None => (
-                "Renders spike/sample with HyperFrames at 1080×1920.".to_string(),
-                "idle",
-            ),
-        };
+    /// Progress of the render the owner started from the media drawer. It only
+    /// shows while there is such a job; renders of slots, variants and the
+    /// agent are shown on their own cards.
+    fn render_queue_card(&self, f: &Frame) -> Option<Div> {
+        let j = self.job.as_ref()?;
+        let state = j.state.as_ref();
         let live = matches!(state, "rendering" | "queued" | "sending");
         let bar = self.job_bar.value(f.now);
-        ui::glass_card()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.0))
-            .p(px(10.0))
-            .child(ui::icon("activity", 14.0, muted(0.6)))
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(match self.job.as_ref().and_then(|j| j.id) {
-                        Some(id) => format!("Sample render · job #{id}"),
-                        None => "Sample render".to_string(),
-                    }),
-            )
-            .children((state != "idle").then(|| ui::status_chip(state)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.0))
-                    .text_color(muted(0.6))
-                    .child(status_text),
-            )
-            .children(
-                (self.job.is_some() && state != "failed")
-                    .then(|| ui::progress_bar(140.0, bar, live)),
-            )
-            .child(
-                button(
-                    "render-sample",
-                    if busy { "Working…" } else { "Render sample" },
-                    true,
+        Some(
+            ui::glass_card()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .p(px(10.0))
+                .child(ui::icon("activity", 14.0, muted(0.6)))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(match j.id {
+                            Some(id) => format!("Render · job #{id}"),
+                            None => "Render".to_string(),
+                        }),
                 )
-                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.queue_render(cx))),
-            )
+                .child(ui::status_chip(state))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(muted(0.6))
+                        .child(j.detail.to_string()),
+                )
+                .children((state != "failed").then(|| ui::progress_bar(140.0, bar, live))),
+        )
     }
 }

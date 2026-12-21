@@ -102,6 +102,17 @@ impl Decisions {
     }
 }
 
+/// What the Decisions page says when Engram does not answer.
+fn unavailable_copy(address: &str, queued: usize) -> String {
+    let mut text = format!("Decisions are kept in Engram, and it is not answering at {address}. Start it with `engram run -d`, then press Retry.");
+    if queued > 0 {
+        text.push_str(&format!(" {queued} decision(s) recorded meanwhile wait in an outbox and are sent once it answers."));
+    } else {
+        text.push_str(" Decisions you record meanwhile wait in an outbox and are sent once it answers.");
+    }
+    text
+}
+
 /// Negative IDs only identify pending rows in this workspace; Engram assigns
 /// the durable IDs on sync. Show the newest edit of each topic first.
 fn pending_decisions(outbox: &Outbox, query: &str) -> Vec<Memory> {
@@ -169,13 +180,14 @@ fn push_line(field: &mut String, text: &str, max: usize) {
 
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
     let (bg, border, ink) = if primary {
-        (rgb(tokens::ACCENT), rgb(0xff94bd), tokens::BG)
+        (ui::wash(0xff9cbe, 0xf55d9e), rgb(0xffa2c6), 0x2c0b1d)
     } else {
-        (hex_a(tokens::TEXT, 0x0d), hex_a(tokens::TEXT, 0x26), tokens::TEXT)
+        (ui::wash(0x2a202b, 0x1c1720), hex_a(tokens::TEXT, 0x26), tokens::TEXT)
     };
     div().id(id).tab_index(0).flex_none().flex().items_center().justify_center()
         .gap(px(6.0)).h(px(32.0)).px(px(12.0)).rounded(px(9.0))
         .border_1().border_color(border).bg(bg)
+        .shadow(if primary { vec![ui::glow_shadow(tokens::ACCENT, 0.16, 14.)] } else { vec![] })
         .text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(ink))
         .cursor_pointer()
         .focus(|s| s.border_color(rgb(tokens::TEXT)))
@@ -673,12 +685,13 @@ impl PusherApp {
         let items: Vec<_> = d.items.iter().collect();
         let left: Div = match (&d.engram, &d.load) {
             (Err(reason), _) => self.decisions_notice("triangle-alert", "Engram is not configured", reason, cx),
-            (_, Load::Unavailable(reason)) => self.decisions_notice(
+            (Ok(engram), Load::Unavailable(_)) => self.decisions_notice(
                 "plug",
-                "Engram is not running",
-                &format!("{reason} Decisions you record meanwhile wait in a local outbox."),
+                "Decisions need Engram",
+                &unavailable_copy(&engram.address(), d.queued),
                 cx,
             ),
+            (_, Load::Unavailable(reason)) => self.decisions_notice("plug", "Decisions need Engram", reason, cx),
             (_, Load::Failed(reason)) => self.decisions_notice("triangle-alert", "Could not load decisions", reason, cx),
             _ => self.decisions_list(&items, cx),
         };
@@ -735,6 +748,9 @@ impl PusherApp {
                     .overflow_y_scroll()
                     .children(rows)
                     .children(empty.map(|(text, clearable)| {
+                        if !clearable && d.load == Load::Ready {
+                            return ui::empty_state("decisions", "No decisions yet", &text);
+                        }
                         div()
                             .flex()
                             .flex_col()
@@ -884,7 +900,7 @@ impl PusherApp {
             .overflow_y_scroll()
             .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Record a decision"))
             .child(div().text_size(px(12.0)).text_color(muted(0.6)).child(
-                "Saved locally for this workspace. Reuse a title to update it. Ctrl+Enter saves."
+                "Saved in Engram for this workspace; if Engram is not running it waits in an outbox and is sent when it answers. Reuse a title to update it. Ctrl+Enter saves."
             ))
             .child(self.decisions_field(0, "Title", &f.title, "e.g. Audience for the launch", false, cx))
             .child(self.decisions_field(1, "Marketing context", &f.what, "Audience, tone, positioning or campaign goals", true, cx))
@@ -973,6 +989,14 @@ impl PusherApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unavailable_state_names_engram_its_address_and_the_outbox() {
+        let none = unavailable_copy("127.0.0.1:7437", 0);
+        assert!(none.contains("127.0.0.1:7437") && none.contains("engram run -d") && none.contains("Retry"));
+        assert!(unavailable_copy("127.0.0.1:7437", 2).contains("2 decision(s)"));
+        assert!(!none.contains("Saved locally"));
+    }
 
     fn memory(id: i64, kind: &str) -> Memory {
         Memory {

@@ -200,13 +200,15 @@ impl PusherApp {
             Some(div().id(id).flex_none().flex().items_center().gap_2().p_2()
                 .rounded(px(12.0)).border_1().cursor_pointer()
                 .border_color(tokens::hex_a(tokens::ACCENT, if position.is_some() { 0xb0 } else { 0x22 }))
-                .bg(rgb(if position.is_some() { tokens::ROW_ACTIVE } else { tokens::SURFACE }))
+                .bg(if position.is_some() { ui::wash(0x41192e, 0x211520) } else { ui::wash(0x221a25, 0x141017) })
                 .hover(|s| s.border_color(rgb(tokens::ACCENT)))
-                .child(div().flex_none().size(px(52.0)).rounded(px(8.0)).overflow_hidden()
+                .child(div().flex_none().w(px(72.)).h(px(54.)).rounded(px(9.)).overflow_hidden()
                     .flex().items_center().justify_center().child(preview))
                 .child(div().flex().flex_col().min_w_0().flex_1().gap_1()
                     .child(div().truncate().text_size(px(12.5)).child(name))
-                    .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext)))
+                                    .child(div().flex().items_center().gap_1()
+                        .child(ui::icon(icon, 12., rgb(hue)))
+                        .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext))))
                 .child(div().flex().flex_none().items_center().justify_center()
                     .size(px(20.0)).rounded_full().border_1()
                     .border_color(tokens::hex_a(tokens::TEXT, 0x42))
@@ -224,14 +226,16 @@ impl PusherApp {
         }).collect::<Vec<_>>();
         let empty = if self.media.busy { "Loading local media…" }
             else if !filter.is_empty() { "No matching media." }
-            else { "No local media yet. Import files to get started." };
+            else { "Import videos, photos or audio to start your library." };
         let query = if self.media.query.is_empty() { "Search by name or type…".into() } else { self.media.query.clone() };
         ui::panel().flex().flex_col().min_w_0().min_h_0().gap_2().p_3().text_size(px(13.0))
             .child(div().flex_none().flex().items_center().justify_between().gap_2()
+                .child(ui::icon_tile("folder-open", 28., tokens::LILAC))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Media library"))
                 .child(button("close-media", "Close").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
             .child(div().flex_none().flex().flex_wrap().gap_2()
-                .child(crate::decisions::button("import-media", "Import files…", true).opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(crate::decisions::button("import-media", "Import files", true)
+                    .child(ui::icon("plus", 14., rgb(tokens::BG))).opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_media(cx))))
                 .child(button("refresh-media", "Refresh").opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.refresh_media(cx); cx.notify(); }))))
@@ -245,7 +249,7 @@ impl PusherApp {
                 .child(div().min_w_0().flex_1().truncate().child(query)))
             .child(div().id("media-list").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
                 .children(rows.is_empty().then(|| ui::glass_card().p_3().flex().flex_col()
-                    .items_center().gap_2().child(ui::icon_tile("folder-open", 40.0, tokens::ACCENT))
+                    .items_center().gap_2().child(crate::postcards::film())
                     .child(div().text_color(tokens::muted(0.78)).child(empty))))
                 .children(rows))
             .children((!self.media.status.is_empty()).then(|| div().id("media-status").max_h(px(72.0))

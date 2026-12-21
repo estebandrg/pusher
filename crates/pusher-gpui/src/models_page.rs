@@ -19,7 +19,7 @@ fn describe(role: &str) -> &'static str {
     match role {
         "template_analyst" => "reads a template and writes its style and rules",
         "variant_writer" => "writes video variants from an analysed template",
-        "planner" => "plans schedules from your requests (not used yet)",
+        "planner" => "runs the chat agent: makes videos, templates, variants and schedules from your requests",
         _ => "",
     }
 }
@@ -91,18 +91,24 @@ impl PusherApp {
                 }
                 cx.notify();
             }));
+        let (symbol, hue) = match role {
+            "template_analyst" => ("eye", tokens::SKY_BLUE),
+            "variant_writer" => ("pen-line", tokens::LILAC),
+            _ => ("sparkles", tokens::PEACH),
+        };
         line
-            .child(div().flex().flex_col().w(px(190.0)).min_w_0()
+            .child(ui::icon_tile(symbol, 30., hue))
+            .child(div().flex().flex_col().flex_1().min_w_0()
                 .child(div().child(label.to_owned()).text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD))
-                .child(div().text_size(px(12.0)).text_color(muted(0.5)).truncate().child(describe(role))))
-            .child(div().flex().flex_1().min_w_0().items_center().gap(px(8.0))
-                .child(match saved {
-                    Some(a) => mono(format!("{}/{}", a.provider, a.model)).truncate().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(provider_hue(&a.provider))),
-                    None => ui::badge("Unassigned", tokens::PEACH),
-                })
-                .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT))))
-            .child(div().w(px(150.0)).flex_none().text_size(px(12.5)).text_color(muted(0.7)).child(if calls > 0 { format!("{calls} calls · {}", fmt_tokens(tokens_total)) } else { "no calls yet".into() }))
-            .child(div().w(px(90.0)).flex_none().text_size(px(12.5)).text_color(muted(0.7)).child(if calls > 0 { fmt_cost(cost) } else { "—".into() }))
+                .child(div().text_size(px(12.0)).text_color(muted(0.5)).child(describe(role))))
+            .child(div().flex().flex_col().flex_none().items_end().gap(px(3.0))
+                .child(div().flex().items_center().gap(px(8.0))
+                    .child(match saved {
+                        Some(a) => mono(format!("{}/{}", a.provider, a.model)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(provider_hue(&a.provider))).into_any_element(),
+                        None => ui::badge("Unassigned", tokens::PEACH).into_any_element(),
+                    })
+                    .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14.0, rgb(tokens::ACCENT))))
+                .child(div().text_size(px(12.0)).text_color(muted(0.7)).child(if calls > 0 { format!("{calls} {} · {} · {}", if calls == 1 { "call" } else { "calls" }, fmt_tokens(tokens_total), fmt_cost(cost)) } else { "no calls yet".into() })))
     }
 
     /// Provider, model and test for one role.
@@ -222,7 +228,7 @@ impl PusherApp {
                 .child(div().flex().items_center().gap(px(6.0)).child(div().size(px(8.0)).rounded_full().bg(rgb(hue))).child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(t.provider.clone())))
                 .child(div().text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(fmt_tokens(t.tokens)))
                 .child(div().text_size(px(11.5)).text_color(muted(0.6)).child("tokens"))
-                .child(div().text_size(px(12.0)).text_color(muted(0.8)).child(format!("{} calls{} · {}", t.calls, if t.failures > 0 { format!(" ({} failed)", t.failures) } else { String::new() }, fmt_cost(t.cost_usd))))
+                .child(div().text_size(px(12.0)).text_color(muted(0.8)).child(format!("{} {}{} · {}", t.calls, if t.calls == 1 { "call" } else { "calls" }, if t.failures > 0 { format!(" ({} failed)", t.failures) } else { String::new() }, fmt_cost(t.cost_usd))))
         }).collect();
 
         let offset = i64::from(jiff::Zoned::now().offset().seconds());

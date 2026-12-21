@@ -1,59 +1,44 @@
 use super::*;
-use std::{fs, path::PathBuf};
+use serde_json::{Value, json};
 
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pusher-schedule-{}-{stamp}-{seq}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> PathBuf {
-        self.0.join("channel-schedule.json")
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+fn ov(id: i64, account: &str, at: i64, state: &str, title: &str) -> OvSlot {
+    OvSlot {
+        metrics: Value::Null, id, account: account.into(), at, local_hour: None, title: title.into(),
+        state: state.into(), reason: None, output: String::new(), output_exists: false, variant_id: None,
+        variant_title: String::new(), template_name: String::new(), auto_publish: None, publish: None,
     }
 }
 
 #[test]
-fn validates_local_date_wall_time_and_names() {
-    let slot = Slot::new(" Travel ", "  Río cuts  ", "2000-02-29", "23:59").unwrap();
-    assert_eq!((&*slot.channel, &*slot.title, &*slot.date, &*slot.time), ("Travel", "Río cuts", "2000-02-29", "23:59"));
-    assert!(Slot::new("a", "b", "2024-01-01", "00:00").is_ok());
-    for date in ["1900-02-29", "2025-02-29", "2025-04-31", "2025-01-00", "2025-00-01", "2025-13-01", "0000-01-01", "2025-4-01", "２０２５-01-01"] {
-        assert_eq!(Slot::new("a", "b", date, "08:30"), Err("Enter a valid calendar date (YYYY-MM-DD)."));
-    }
-    for time in ["24:00", "08:60", "8:30", "08:30Z", "08:30:00"] {
-        assert_eq!(Slot::new("a", "b", "2025-01-01", time), Err("Enter a local wall time (HH:MM, 00:00–23:59)."));
-    }
-    assert_eq!(Slot::new("  ", "b", "2025-01-01", "08:30"), Err("Enter a channel name (1–64 characters)."));
-    assert_eq!(Slot::new("a", "line\nbreak", "2025-01-01", "08:30"), Err("Enter a slot title (1–120 characters)."));
-    assert!(Slot::new(&"a".repeat(64), &"b".repeat(120), "2025-01-01", "08:30").is_ok());
-    assert!(Slot::new(&"a".repeat(65), "b", "2025-01-01", "08:30").is_err());
-    assert!(Slot::new("a", &"b".repeat(121), "2025-01-01", "08:30").is_err());
+fn daemon_slots_become_plan_rows_in_the_owners_zone() {
+    let tz = TimeZone::get("America/New_York").unwrap();
+    // 2026-12-21T01:30:00Z is still the 20th at 20:30 in New York.
+    let at = "2026-12-21T01:30:00Z".parse::<Timestamp>().unwrap().as_second();
+    let slots = from_overview(&[
+        ov(1, "@a", at, "planned", "Circle"),
+        ov(2, "@b", at, "published", ""),
+        ov(3, "@c", at, "failed", "Nope"),
+        ov(4, "@d", at, "cancelled", "Gone"),
+        ov(5, "@e", at, "missed", "Late"),
+        ov(6, "@f", at, "ready", "Done"),
+    ], &tz);
+    assert_eq!(slots.iter().map(|s| s.channel.as_str()).collect::<Vec<_>>(), ["@a", "@b", "@f"]);
+    assert_eq!((slots[0].date.as_str(), slots[0].time.as_str(), slots[0].state), ("2026-12-20", "20:30", "Planned"));
+    assert_eq!(slots[1].title, "Post #2");
+    assert_eq!(slots[1].confirmed_day.as_deref(), Some("2026-12-20"));
+    let p = pulse(Some(&slots), "2026-12-20").unwrap();
+    assert_eq!((p.uploaded_today, p.waiting), (1, 2));
 }
 
 #[test]
 fn timeline_branches_by_channel_and_preserves_ties() {
     assert!(timeline(&[]).0.is_empty());
     let slots = [
-        Slot::new("B", "later", "2026-05-02", "00:00").unwrap(),
-        Slot::new("A", "first", "2026-05-01", "08:00").unwrap(),
-        Slot::new("B", "same time", "2026-05-01", "08:00").unwrap(),
-        Slot::new("A", "second", "2026-05-01", "09:00").unwrap(),
-        Slot::new("C", "single", "2026-05-01", "13:00").unwrap(),
+        Slot::new("B", "later", "2026-05-02", "00:00"),
+        Slot::new("A", "first", "2026-05-01", "08:00"),
+        Slot::new("B", "same time", "2026-05-01", "08:00"),
+        Slot::new("A", "second", "2026-05-01", "09:00"),
+        Slot::new("C", "single", "2026-05-01", "13:00"),
     ];
     let (lanes, rows) = timeline(&slots);
     assert_eq!(lanes.iter().map(|l| (l.first, l.last)).collect::<Vec<_>>(), [(0, 2), (1, 4), (3, 3)]);
@@ -62,7 +47,7 @@ fn timeline_branches_by_channel_and_preserves_ties() {
 
 #[test]
 fn pulse_counts_local_dates_and_orders_waiting_without_deduplicating_slots() {
-    let slot = |date, time| Slot::new("A", "Edit", date, time).unwrap();
+    let slot = |date, time| Slot::new("A", "Edit", date, time);
     let mut slots = [slot("2026-12-31", "23:58"), slot("2027-01-01", "00:01"),
         slot("2026-12-31", "23:58"), slot("2027-01-01", "09:00"),
         slot("2027-01-01", "00:00"), slot("2027-01-01", "00:00")];
@@ -76,43 +61,3 @@ fn pulse_counts_local_dates_and_orders_waiting_without_deduplicating_slots() {
     assert_eq!(pulse(None, "2027-01-01"), None);
 }
 
-#[test]
-fn creates_and_updates_only_matching_snapshot() {
-    let fixture = Fixture::new();
-    let path = fixture.path();
-    let one = br#"{"version":1,"slots":[]}"#;
-    let two = br#"{"version":1,"slots":[{"title":"Example"}]}"#;
-    assert_eq!(read(&path).unwrap(), None);
-    assert!(!path.exists());
-    save(&path, None, one).unwrap();
-    assert_eq!(read(&path).unwrap().as_deref(), Some(one.as_slice()));
-    assert!(save(&path, None, two).is_err());
-    assert_eq!(fs::read(&path).unwrap(), one);
-    save(&path, Some(one), two).unwrap();
-    assert_eq!(read(&path).unwrap().as_deref(), Some(two.as_slice()));
-    assert!(save(&path, Some(one), one).is_err());
-    assert_eq!(fs::read(&path).unwrap(), two);
-    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
-}
-
-#[test]
-fn does_not_replace_external_invalid_file_or_unowned_staging_file() {
-    let fixture = Fixture::new();
-    let path = fixture.path();
-    fs::write(&path, b"malformed").unwrap();
-    assert!(save(&path, None, b"{}").is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"malformed");
-    let staging = fixture.0.join(".channel-schedule.json.pending");
-    fs::write(&staging, b"in use").unwrap();
-    let error = save(&path, Some(b"malformed"), b"{}").unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    assert_eq!(error.to_string(), format!("A save is pending or was interrupted at {}. Close all Pusher instances, move that pending file aside as a backup, then reopen Pusher.", staging.display()));
-    assert_eq!(fs::read(&path).unwrap(), b"malformed");
-    assert_eq!(fs::read(&staging).unwrap(), b"in use");
-    let backup = fixture.0.join("pending.backup");
-    fs::rename(&staging, &backup).unwrap();
-    save(&path, Some(b"malformed"), b"{}").unwrap();
-    assert_eq!(fs::read(&backup).unwrap(), b"in use");
-    assert_eq!(fs::read(&path).unwrap(), b"{}");
-    assert!(!staging.exists());
-}

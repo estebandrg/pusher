@@ -17,8 +17,8 @@ impl PusherApp {
     /// Test hook: PUSHER_SCHED_OPEN=<variant id> or PUSHER_PUB_OPEN=<variant id> opens that
     /// panel a few seconds after start, as a click would.
     pub(crate) fn studio_demo_open(cx: &mut Context<Self>) {
-        let sched: Option<i64> = std::env::var("PUSHER_SCHED_OPEN").ok().and_then(|v| v.parse().ok());
-        let publish: Option<i64> = std::env::var("PUSHER_PUB_OPEN").ok().and_then(|v| v.parse().ok());
+        let sched: Option<i64> = dev_var("PUSHER_SCHED_OPEN").and_then(|v| v.parse().ok());
+        let publish: Option<i64> = dev_var("PUSHER_PUB_OPEN").and_then(|v| v.parse().ok());
         if sched.is_none() && publish.is_none() {
             return;
         }
@@ -28,7 +28,7 @@ impl PusherApp {
                 if let Some(id) = sched {
                     app.studio.sched_open = Some(id);
                     app.studio.sched_account = app.studio.accounts.first().map(|a| a.id);
-                    if std::env::var_os("PUSHER_SCHED_AUTO").is_some() {
+                    if dev_var("PUSHER_SCHED_AUTO").is_some() {
                         app.studio.sched_auto = true;
                         if let Some(acc) = app.studio.sched_account {
                             app.load_creator(acc, cx);
@@ -239,13 +239,14 @@ impl PusherApp {
                 }).collect();
                 let vv = v.clone();
                 let vn = v.clone();
+                let example = example_slot_now();
                 out = out.child(div().flex().flex_col().gap(px(8.0)).p(px(10.0)).rounded_md().bg(rgb(tokens::PANEL))
-                    .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher renders the video ahead of time and keeps it ready. It never posts by itself: you publish it from here when it is ready."))
+                    .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher renders the video ahead of time and keeps it ready. Unless you turn on automatic posting below, it never posts by itself: you publish it from here when it is ready."))
                     .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Account")).children(accounts))
                     .children(s.accounts.is_empty().then(|| note(Tone::Bad, "Add an account in Accounts first.")))
                     .child(div().flex().flex_wrap().gap(px(10.0))
-                        .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, "2026-12-20", false, cx)))
-                        .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, "18:00", false, cx))))
+                        .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, &example.0, false, cx)))
+                        .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, &example.1, false, cx))))
                     .child(self.auto_publish_choice(v, cx))
                     .child(div().flex().flex_wrap().gap(px(8.0))
                         .child(button(SharedString::from(format!("sched-go-{id}")), "Schedule", true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vv, false, cx))))

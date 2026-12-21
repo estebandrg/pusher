@@ -1,0 +1,41 @@
+# Pusher chat agent
+The chat stops being a planner that only "proposes": it becomes an agent that acts (creates and renders videos, templates, variants, schedules) and shows each action as a live inline component. Messages lose their bubbles and take the composer's width.
+
+## Specs
+S1 “Se supone que ya deberia funcionar el chat fin a fin … el agente solo responde, no actua, no hay componentes de chat.”
+S2 “Implementa componentes para cada caso, creacionde video progreso ahi mismo”
+S3 “no me gustan las burbujas, y el ancho que ocupan los textos, deben ocupar lo mismo que ocupa el componente que contiene el prompt.” (reference: Gentle Shell transcript — plain text, no bubble, a compact activity row "Ran 2 commands · Used 2 tools · Edited 1 file" with icons and a duration)
+S4 “Añadi componentes hermosos innovadores con iconos, efectos, arte de chat. Hace todo muy bien y que ande.”
+S6 “Tambien analiza toda la UI buscando cosas incoherentes, esto debe apuntar a una version que ande realmente, no una preview, esto es real.”
+S5 “La IA debe poder hacer todo lo que le pida en relacion con todo, no puede negarse asi de estupida.” Example that must work end to end: “Podrias crearme un videode 2 segundos solo con una animacion de circulo expandiendose como template?” → a rendered 2 s 1080x1920 mp4 with progress shown in the chat.
+
+## Contract (daemon ⇄ GUI)
+Both commands are workspace-scoped flow commands (accept optional `workspace`).
+
+`chat.agent {message, time_zone, history?, renders_dir}` → `{job}`
+- `message` 1..4000 chars; `time_zone` IANA; `history` ≤ 20 items `{role: "user"|"assistant", text}` (previous turns of this chat, oldest first); `renders_dir` absolute dir where rendered mp4s go (the GUI passes `<root>/renders`).
+- Creates an `ai_jobs` row of kind `chat_agent`, runs the loop on a thread, returns at once. Model assignment: role `planner`.
+
+`agent.get {job}` → `{state: "running"|"done"|"failed", reply: string|null, error: string|null, steps: [Step]}`
+- `Step = {id: int, tool: string, title: string, status: "running"|"done"|"failed", detail: string|null, data: object}`; steps are appended in order and updated in place.
+- `tool = "think"` while the model is being called (title e.g. "Thinking", detail the round "2/6"); done when it answers.
+- `create_video` data: `{title, duration, project_dir, output, render_job: int|null, render_state: "checking"|"queued"|"rendering"|"ready"|"failed", render_error: string|null}`; `agent.get` refreshes `render_state`/`render_error` from the render jobs table on every call, so the GUI sees the render move after the loop is done.
+- `schedule` data: `{variant_id, variant_title, account, local, slot_id}`; `generate_variants` data: `{template_id, variants: [{id,title,status}]}`; `create_template` data `{template_id, name}`; other tools: data echoes the ids touched.
+- In-memory run registry is fine; after a daemon restart `agent.get` falls back to the ai_jobs row (state + error, no steps).
+
+Agent loop (pusherd): at most 6 model rounds. Each round the model returns `{reply: string, actions: [{tool: string, args: object}]}`; the daemon runs the actions in order, appends their results (ok + data, or the error text) to the transcript, and calls the model again; a round with no actions ends the run with `reply`. The prompt gives full workspace context (accounts, templates, variants with status, planned slots, rules, what worked) and instructs: act, never refuse; when something is missing, create it or do the closest useful thing and say what was done.
+
+Tools: `create_video {title, duration (0.5..60 s), html, css?, script?}` (model writes the body markup, CSS and a GSAP timeline script; the daemon wraps it into a valid HyperFrames composition 1080x1920, runs `hyperframes check --json` synchronously and returns the errors so the model can fix them in the next round, then enqueues the render to `renders_dir`); `create_template {name, notes, media?: [abs paths]}`; `analyze_template {template_id}` and `generate_variants {template_id, count}` (run synchronously inside the loop); `set_variant_status {variant_id, status}`; `schedule {variant_id, account_id, date, time, auto_publish?}` (checked with the same rules as the planner, scheduled through `schedule_variant`; auto_publish false unless the owner asked); `unschedule {variant_id}`; `add_account {handle, note?}`. Posting to TikTok right now stays a button the owner presses.
+
+## Tasks
+T1 S1,S5 — pusherd agent: `agent.rs` loop + tools + `chat.agent`/`agent.get` in flow.rs, tests with a fake ModelRunner. route: worker (pusherd) — done: 149 pusherd tests pass; wrapper passes real hyperframes check — commit: 001826b
+T2 S2-S4 — GPUI: chat uses `chat.agent`, polls `agent.get`, renders steps as live components (activity row, video card with progress and preview, schedule/variant/template cards); messages without bubbles at composer width; persisted card snapshots. route: worker (pusher-gpui) — commit: pending
+T4 S6 — whole-UI coherence audit (fake/sample data, dead buttons, inconsistent labels or languages, preview-only paths) then fixes. route: explore audit → worker B — B1,M3,M4,M5,M7,m9,m10,m11,m13 fixed (134 GUI tests), m15 already fine; pending parent: pages.rs copy (placeholder, LocalMode status, Decisions subtitle) after worker A, models_page planner copy done; not yet seen on screen — commit: pending
+T3 S1-S5 — end-to-end: real daemon + model renders the 2 s circle example; visual check in the app. route: parent — commit: pending
+
+## Log
+L1 Pusher es tonto y no es usable. Se supone que ya deberia funcionar el chat fin a fin [Image #1] . el agente solo responde, no actua, no hay componentes de chat. Implementa componentes para cada caso, creacionde video progreso ahi mismo, me gustaria no me gustan las burbujas, y el ancho que ocupan los textos, deben ocupar lo mismo que ocupa el componente que contiene el prompt. por ejemplo la segunda imagen esta que te voy a mandar [Image #2]  Añadi componentes hermosos innovadores con iconos, efectos, arte de chat. Hace todo muy bien y que ande. La IA debe poder hacer todo lo que le pida en relacion con todo, no puede negarse asi de estupida.
+L2 Image #1: chat with pink user bubbles and dark assistant bubbles; to "Podrias crearme un videode 2 segundos solo con una animacion de circulo expandiendose como template?" and "Si hazlo" the planner answered "Propongo que no haya ninguna propuesta, porque no hay cuentas ni variantes aprobadas." Image #2: Gentle Shell transcript, unbubbled full-width text, an activity row with icons ("Ran 2 commands · Used 2 tools · Edited 1 file · Delegated 1 task", 16.7s, chevron), markdown bullets and inline code chips.
+L3 Root cause (exploration): planner.rs is a schema-only model call (`claude -p --tools ""`) returning `{reply, proposals}`; no daemon method creates a video from a prompt; chat bubbles at pages.rs:47-82 with max_w 560, composer max_w 780 at pages.rs:134. Another session has uncommitted edits in crates/pusher-gpui (pages.rs, main.rs, chat_stage.rs…): never revert them.
+L5 Audit (T4) findings to fix after T1/T2 land: B1 Posts "Render sample" (posts_page.rs:270-316, main.rs:650-664) renders spike/sample → remove from product, render real slot/variant projects; M3 chat upload-plan panel (channel_schedule.rs, local channel-schedule.json) never reaches the daemon → read slots.overview / write via daemon (keep the S4 rails UI of chat-stage.md); M4 Decisions needs external Engram → honest state + retry; M5 "Planner" composer chip (chat_stage.rs:99-135) → real status (assigned model) matching the agent; M6 "Media" pastes paths as text → pass structured media to chat.agent; M7 delete chat without confirm (sidebar.rs:182) → confirm/undo; m9 fixed example dates as placeholders (calendar_page.rs ~995/1151, publish_pages.rs:247) → today-relative; m10 calendar empty state copy; m11 naming drift (Flow/Studio, Accounts/Crew/channel, slot/post/video) → one vocabulary in UI copy; m13 PUSHER_SCHED_AUTO test hook pre-ticks auto-publish → cfg(debug/test) only; m15 new chats seeded with GREETING may title the session. Checked fine: no fabricated metrics; offline states shown; settings persist.
+L4 Tambien analiza toda la UI buscando cosas incoherentes, esto debe apuntar a una version que ande realmente, no una preview, esto es real.

@@ -142,12 +142,19 @@ fn section(title: impl Into<SharedString>) -> Div {
         .flex_col()
         .gap_3()
         .p_4()
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
-        )
+        .child({
+            let title = title.into();
+            let (symbol, hue) = match title.as_ref() {
+                "Accounts" => ("users", tokens::SKY_BLUE),
+                "Top templates by views" => ("layout-template", tokens::PEACH),
+                "Top variants by views" => ("git-branch", tokens::LILAC),
+                "Views by posting hour · local time" => ("clock", tokens::MINT),
+                _ => ("activity", tokens::ACCENT),
+            };
+            div().flex().items_center().gap_2()
+                .child(ui::icon(symbol, 17., rgb(hue)))
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        })
 }
 
 fn ranking(data: &Value, name: &str, title: &str) -> Div {
@@ -216,7 +223,7 @@ fn bars<'a>(points: Vec<(String, &'a Value)>, history: bool) -> Div {
                                         .h_full()
                                         .rounded_full()
                                         .w(gpui::relative(fraction))
-                                        .bg(rgb(tokens::ACCENT)),
+                                        .bg(ui::wash(tokens::LILAC, tokens::ACCENT)),
                                 ),
                         )
                         .child(caption(views.to_string()).text_color(rgb(tokens::TEXT))),
@@ -237,13 +244,28 @@ fn overview(data: &Value, days: u64) -> Div {
     };
     div().flex().flex_col().gap_3()
         .child(div().flex().flex_wrap().gap_2()
-            .children([("posts","Measured posts"),("views","Views"),("likes","Likes"),("comments","Comments"),("shares","Shares")].map(|(key,label)|{
-                ui::glass_card().min_w(px(98.)).flex_1().p_3()
+            .children([
+                ("posts", "Measured posts", "clapperboard", tokens::PEACH),
+                ("views", "Views", "eye", tokens::SKY_BLUE),
+                ("likes", "Likes", "heart", tokens::ACCENT),
+                ("comments", "Comments", "message-square", tokens::LILAC),
+                ("shares", "Shares", "share", tokens::MINT),
+            ].map(|(key,label,symbol,hue)| {
+                let glyph = match symbol {
+                    "heart" | "share" => ui::mark(symbol, 18., hue),
+                    _ => ui::icon(symbol, 18., rgb(hue)),
+                };
+                ui::glass_card().min_w(px(150.)).flex_1().p_3().flex().flex_col().gap_1()
+                    .border_color(hex_a(hue, 0x36))
+                    .child(div().flex().items_center().justify_between()
+                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::TEXT))
+                            .child(if key!="posts" && hours.is_empty(){"—".into()}else{total(key).to_string()}))
+                        .child(glyph))
                     .child(caption(label))
-                    .child(div().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::ACCENT))
-                        .child(if key!="posts" && hours.is_empty(){"—".into()}else{total(key).to_string()}))
             })))
-        .child(caption("Until TikTok approves the app audit, posts remain private and have no per-video numbers."))
+        .child(div().flex().items_center().gap_2().px_1()
+            .child(crate::social::logo("TikTok", 22.))
+            .child(caption("Private posts have no video metrics until TikTok approves the app audit.").flex_1()))
         .child(section("Accounts")
             .children(accounts.is_empty().then(||caption("No linked accounts in this workspace.")))
             .children(accounts.into_iter().map(|row|{

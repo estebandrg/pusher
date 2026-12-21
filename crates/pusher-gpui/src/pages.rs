@@ -3,13 +3,13 @@
 #[path = "chat_stage.rs"]
 mod chat_stage;
 
-use crate::logic;
+use crate::{chat_cards, logic};
 use crate::tokens::{self, hex_a, muted};
 use crate::ui::{self, glass_card, icon, icon_tile, section_header};
 use crate::{Frame, PusherApp, reveal};
 use gpui::{
     AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight,
-    MouseButton, div, linear_color_stop, linear_gradient, prelude::*, px,
+    MouseButton, div, prelude::*, px,
     relative, rgb,
 };
 use std::time::Duration;
@@ -31,58 +31,24 @@ impl PusherApp {
     // ---------------------------------------------------------------- Chat --
 
     pub(crate) fn chat_view(
-        &self, f: &Frame, focused: bool, compact: bool, cx: &mut Context<Self>,
+        &self, f: &Frame, focused: bool, width: f32, height: f32, cx: &mut Context<Self>,
     ) -> AnyElement {
+        let compact = width < 580.;
         let reduced_motion = crate::ui::reduced_motion() || cx.reduce_motion() || std::env::var_os("PUSHER_REDUCED_MOTION")
             .is_some_and(|value| value == "1");
         // Hide only the synthetic opening message, not real transcript content.
         let messages = match self.messages.as_slice() {
-            [first, rest @ ..] if !first.from_user && first.text.as_ref() == crate::GREETING => rest,
+            [first, rest @ ..] if !first.from_user && crate::is_greeting(first.text.as_ref()) => rest,
             messages => messages,
         };
         let fresh = messages.is_empty() && !self.typing;
         let mut rows: Vec<AnyElement> = Vec::new();
         for m in messages {
-            let bubble = if m.from_user {
-                div()
-                    .max_w(px(560.0))
-                    .px_4()
-                    .py_3()
-                    .rounded_2xl()
-                    .rounded_br(px(6.0))
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(rgb(tokens::ACCENT), 0.0),
-                        linear_color_stop(rgb(tokens::ACCENT_STRONG), 1.0),
-                    ))
-                    .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.15, 16.0)])
-                    .text_size(px(14.0))
-                    .text_color(rgb(tokens::BG))
-                    .child(m.text.clone())
-            } else {
-                glass_card()
-                    .max_w(px(560.0))
-                    .px_4()
-                    .py_3()
-                    .rounded_2xl()
-                    .rounded_bl(px(6.0))
-                    .text_size(px(14.0))
-                    .child(m.text.clone())
-            };
-            let row = if m.from_user {
-                div().flex().justify_end().w_full().child(bubble)
-            } else {
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_3()
-                    .w_full()
-                    .child(Self::chat_avatar())
-                    .child(bubble)
-            };
-            rows.push(row.into_any_element());
+            rows.push(self.message_row(m, cx));
         }
-        if self.typing {
+        if let Some(live) = self.live_run(cx) {
+            rows.push(live);
+        } else if self.typing {
             rows.push(self.typing_row(reduced_motion).into_any_element());
         }
         if let Some(card) = self.plan_card(cx) {
@@ -108,7 +74,7 @@ impl PusherApp {
                 .whitespace_normal()
                 .text_color(if self.input.is_empty() { muted(0.75) } else { rgb(tokens::TEXT).into() })
                 .child(if self.input.is_empty() {
-                    "Write a note…".into()
+                    if compact { "What should we create?".into() } else { "Ask for a video, a template, variants or a schedule…".into() }
                 } else if self.input.ends_with('\n') {
                     // Keep the last blank line visible so Shift+Enter gives feedback.
                     format!("{}\u{200b}", self.input)
@@ -124,18 +90,17 @@ impl PusherApp {
 
         let send = chat_stage::face_button_base("chat-send")
             .aria_label("Send note")
-            .size(px(36.0)).rounded(px(10.0))
-            .bg(rgb(if can_send { tokens::ACCENT } else { tokens::PANEL_BORDER }))
+            .size(px(36.0)).rounded(px(12.0))
+            .bg(if can_send { ui::wash(0xffadc0, tokens::ACCENT) } else { ui::wash(0x433140, 0x302631) })
             .hover(move |style| style.bg(rgb(if can_send { 0xffa3c6 } else { tokens::PANEL_BORDER })))
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.submit(cx)))
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })));
 
-        let card = div().flex().flex_col().flex_none().gap_2()
-            .w(relative(if compact { 0.94 } else { 0.83 })).max_w(px(780.0)).min_w_0()
-            .px_4().pt_4().pb_3().rounded(px(16.0)).border_1()
+        let card = chat_cards::column(compact).flex().flex_col().flex_none().gap_2()
+            .px_4().pt_4().pb_3().rounded(px(21.)).border_1()
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
-            .bg(hex_a(0x21151d, 0xf5))
-            .shadow(vec![ui::shadow(0.32, 24.0, 8.0, -4.0)])
+            .bg(ui::wash(0x2b1b28, 0x17131c))
+            .shadow(vec![ui::shadow(0.36, 28., 10., -4.), ui::glow_shadow(tokens::ACCENT, if focused { 0.14 } else { 0.04 }, 32.)])
             .children((!self.media.selected.is_empty()).then(|| {
                 div().flex().flex_wrap().items_center().gap_2().text_size(px(12.0))
                     .child(div().flex_1().min_w_0().text_color(muted(0.85))
@@ -150,21 +115,30 @@ impl PusherApp {
                 .child(attach)
                 .child(chat_stage::LocalMode {
                     session: self.current,
-                    status: if self.daemon_online { "pusherd is connected. Ask for posts in plain words; you review the proposed slots before anything is scheduled." }
-                        else { "The planner is unavailable. Try again shortly." },
+                    status: if self.daemon_online { "pusherd is connected. The agent makes videos, templates, variants and schedules from what you ask." }
+                        else { "pusherd is offline. Messages are kept; try again when it is back." },
                 })
                 .child(div().flex_1())
+                .children((!compact && focused && can_send).then(|| {
+                    div().text_size(px(11.)).text_color(muted(0.6)).pr_2().child("Enter to send")
+                }))
                 .child(send));
 
         let stage = if fresh {
-            div().flex().flex_col().flex_1().min_h_0().items_center().justify_center()
-                .child(chat_stage::Lockup { elapsed: f.since, compact })
-                .child(div().h(relative(0.18)).flex_none())
+            let roomy = height >= 550. && width >= 346.;
+            div().flex().flex_col().flex_1().min_h_0().items_center().justify_center().overflow_hidden()
+                .child(div().relative().flex().w_full().min_h_0().items_center().justify_center()
+                    .h(relative(if roomy { 0.62 } else { 0.88 }))
+                    .child(crate::postcards::sky())
+                    .child(chat_stage::Lockup { elapsed: f.since, compact }))
+                .children(roomy.then(|| self.studio_shortcuts(width, height, cx)))
                 .into_any_element()
         } else {
-            div().id("chat-messages").flex().flex_1().min_h_0().flex_col().gap_4()
-                .px(px(if compact { 12.0 } else { 24.0 })).pt_4().pb_3()
-                .overflow_y_scroll().track_scroll(&self.chat_scroll).children(rows)
+            // Same column as the composer, so text and prompt always share one width.
+            div().id("chat-messages").flex().flex_1().min_h_0().flex_col().items_center()
+                .pt_4().pb_3()
+                .overflow_y_scroll().track_scroll(&self.chat_scroll)
+                .child(chat_cards::column(compact).flex().flex_col().gap_5().children(rows))
                 .into_any_element()
         };
 
@@ -176,8 +150,8 @@ impl PusherApp {
     }
 
     fn chat_avatar() -> Div {
-        div().size(px(30.0)).flex_none().flex().items_center().justify_center()
-            .child(icon("pusher-mark", 18.0, rgb(tokens::ACCENT)))
+        ui::icon_tile("pusher-mark", 32., tokens::ACCENT)
+            .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.14, 15.)])
     }
 
     fn typing_row(&self, reduced_motion: bool) -> Div {
@@ -277,7 +251,7 @@ impl PusherApp {
             crate::decisions::button(id, label, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.go(page, cx)))
         };
         page_body("workspace-scroll")
-            .child(section_header("decisions", "Decisions", "local to this workspace"))
+            .child(section_header("decisions", "Decisions", "kept in Engram, per workspace"))
             .child(div().flex().items_center().gap_2()
                 .child(div().min_w_0().flex_1().text_size(px(13.0)).text_color(muted(0.75))
                     .child("Keep audience notes, brand voice and campaign decisions here."))

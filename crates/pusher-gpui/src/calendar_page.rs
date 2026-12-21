@@ -4,6 +4,7 @@
 
 use crate::decisions::button;
 use crate::flow_model::{
+    example_slot_now,
     AssignmentView, fmt_local, parse_assignments, parse_local_datetime, parse_roles,
 };
 use crate::overview_model::{self as om, Kind, OvPublish, OvSlot};
@@ -209,6 +210,7 @@ impl PusherApp {
                             o.roles = parse_roles(&m);
                             o.assignments = parse_assignments(&m);
                             o.models_known = true;
+                            crate::flow_model::set_agent_model(crate::flow_model::agent_model_from(&o.assignments));
                         }
                         if o.selected
                             .is_some_and(|id| !o.slots.iter().any(|s| s.id == id))
@@ -218,7 +220,10 @@ impl PusherApp {
                         app.announce_missed();
                         app.overview_make_thumbs(cx);
                     }
-                    Err(e) if e.starts_with("connect") => o.load = Load::Offline,
+                    Err(e) if e.starts_with("connect") => {
+                        o.load = Load::Offline;
+                        crate::flow_model::set_agent_model(crate::flow_model::AgentModel::Offline);
+                    }
                     Err(e) if om::is_unknown_command(&e) => o.load = Load::Unsupported,
                     Err(e) => o.load = Load::Failed(e),
                 }
@@ -241,11 +246,11 @@ impl PusherApp {
         }
         self.overview.announced.extend(fresh.iter().copied());
         let body = format!(
-            "{} planned video{} did not run because Pusher was not running. Open Calendar to run, reschedule or discard.",
+            "{} planned post{} did not run because Pusher was not running. Open Calendar to run, reschedule or discard.",
             fresh.len(),
             if fresh.len() == 1 { "" } else { "s" }
         );
-        self.push_notice("triangle-alert", tokens::WARN, "Missed slots", body);
+        self.push_notice("triangle-alert", tokens::WARN, "Missed posts", body);
     }
 
     // ------------------------------------------------------------- actions --
@@ -255,7 +260,7 @@ impl PusherApp {
             .slots
             .iter()
             .find(|s| s.id == id)
-            .map_or_else(|| format!("Slot #{id}"), om::display_title)
+            .map_or_else(|| format!("Post #{id}"), om::display_title)
     }
 
     /// One daemon command about a slot; then a clear message and a reload.
@@ -655,7 +660,7 @@ impl PusherApp {
             );
 
         let body = self
-            .overview_gate("The calendar and its slots", cx)
+            .overview_gate("The calendar and its posts", cx)
             .unwrap_or_else(|| self.calendar_body(&zone, now, monday, cx));
         div()
             .id("calendar-page")
@@ -764,13 +769,13 @@ impl PusherApp {
 
         let empty = if o.slots.is_empty() {
             Some((
-                "No slots yet",
-                "Plan videos from Flow, or ask the Planner in Chat.",
+                "No posts yet",
+                "Ask the agent in Chat to create and schedule a video, or schedule a variant from Flow.",
             ))
         } else if week_total == 0 {
             Some((
                 "Nothing this week",
-                "No slots on these days for the chosen account. Use the arrows to look at other weeks.",
+                "No posts on these days for the chosen account. Use the arrows to look at other weeks.",
             ))
         } else {
             None
@@ -936,7 +941,7 @@ impl PusherApp {
                         .items_center()
                         .gap(px(8.0))
                         .child(ui::icon("triangle-alert", 16.0, rgb(tokens::WARN)))
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} missed slot{}", missed.len(), if missed.len() == 1 { "" } else { "s" }))),
+                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} missed post{}", missed.len(), if missed.len() == 1 { "" } else { "s" }))),
                 )
                 .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("These were due while Pusher was not running. Nothing was posted. Choose what happens to each one; nothing runs on its own."))
                 .children(items),
@@ -981,6 +986,7 @@ impl PusherApp {
                 ),
         );
         if open && with_fields {
+            let example = example_slot_now();
             out = out.child(
                 div()
                     .flex()
@@ -992,7 +998,7 @@ impl PusherApp {
                         "resched-date",
                         "Date (your time)",
                         &o.date,
-                        "2026-12-20",
+                        &example.0,
                         cx,
                     )))
                     .child(div().w(px(110.0)).child(self.ov_field(
@@ -1000,7 +1006,7 @@ impl PusherApp {
                         "resched-time",
                         "Time",
                         &o.time,
-                        "18:00",
+                        &example.1,
                         cx,
                     )))
                     .child(
@@ -1078,7 +1084,7 @@ impl PusherApp {
             actions = actions.child(
                 button(
                     SharedString::from(format!("cancel-{id}")),
-                    "Cancel slot",
+                    "Cancel post",
                     false,
                 )
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.slot_cancel(id, cx))),
@@ -1138,6 +1144,7 @@ impl PusherApp {
             .children(decide.then(|| self.decision_row(s, false, cx)))
             .children((decide && self.overview.resched == Some(id)).then(|| {
                 let o = &self.overview;
+                let example = example_slot_now();
                 div()
                     .flex()
                     .flex_wrap()
@@ -1148,7 +1155,7 @@ impl PusherApp {
                         "resched-date",
                         "Date (your time)",
                         &o.date,
-                        "2026-12-20",
+                        &example.0,
                         cx,
                     )))
                     .child(div().w(px(110.0)).child(self.ov_field(
@@ -1156,7 +1163,7 @@ impl PusherApp {
                         "resched-time",
                         "Time",
                         &o.time,
-                        "18:00",
+                        &example.1,
                         cx,
                     )))
                     .child(

@@ -327,6 +327,11 @@ impl Engram {
         Self { endpoint, token, project: project.to_owned(), session: Arc::default() }
     }
 
+    /// Where this client expects Engram, as `host:port`, for messages.
+    pub fn address(&self) -> String {
+        self.endpoint.host_header()
+    }
+
     pub fn for_workspace(dir: &std::path::Path, workspace: i64) -> Result<Self, Error> {
         let url = std::env::var("ENGRAM_URL").ok();
         let port = std::env::var("ENGRAM_PORT").ok();

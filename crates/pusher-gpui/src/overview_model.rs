@@ -340,7 +340,7 @@ pub fn publish_words(p: &OvPublish) -> String {
 
 pub fn auto_words(a: &OvAuto) -> String {
     let mut s = format!(
-        "Pusher posts it by itself at the slot time · {}",
+        "Pusher posts it by itself at the post time · {}",
         crate::flow_model::privacy_label(&a.privacy_level)
     );
     if a.ai_label {
@@ -366,7 +366,7 @@ pub fn display_title(s: &OvSlot) -> String {
     [&s.title, &s.variant_title]
         .iter()
         .find(|t| !t.trim().is_empty())
-        .map_or_else(|| format!("Slot #{}", s.id), |t| (*t).clone())
+        .map_or_else(|| format!("Post #{}", s.id), |t| (*t).clone())
 }
 
 #[cfg(test)]
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn a_slot_without_a_title_still_has_a_name() {
         let mut s = slot(7, "@a", 1, "planned");
-        assert_eq!(display_title(&s), "Slot #7");
+        assert_eq!(display_title(&s), "Post #7");
         s.variant_title = "Hook A".into();
         assert_eq!(display_title(&s), "Hook A");
         s.title = "Given".into();

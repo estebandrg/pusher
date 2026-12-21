@@ -149,7 +149,10 @@ impl PusherApp {
                     if !app.media.open { app.toggle_media(cx); }
                 }))))
             .children(big)
-            .children(tiles.is_empty().then(|| div().text_size(px(12.5)).text_color(muted(0.65)).child("No media yet. Import files from the library.")))
+            .children(tiles.is_empty().then(|| ui::glass_card().flex().flex_col().items_center().gap_2().p_4()
+                .child(crate::postcards::film())
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Your media collection"))
+                .child(div().text_size(px(12.5)).text_color(muted(0.7)).child("Import videos, images and audio from the library."))))
             .child(div().flex().flex_wrap().gap(px(10.0)).children(tiles))
             .into_any_element()
     }

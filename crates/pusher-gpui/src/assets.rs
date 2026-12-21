@@ -5,6 +5,18 @@ use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 const FILES: &[(&str, &[u8])] = &[
+    ("studio/dusk.svg", include_bytes!("../assets/studio/dusk.svg")),
+    ("studio/city.svg", include_bytes!("../assets/studio/city.svg")),
+    ("studio/tides.svg", include_bytes!("../assets/studio/tides.svg")),
+    ("studio/stars.svg", include_bytes!("../assets/studio/stars.svg")),
+    ("studio/film.svg", include_bytes!("../assets/studio/film.svg")),
+    ("studio/aurora.svg", include_bytes!("../assets/studio/aurora.svg")),
+    ("brand/tiktok.svg", include_bytes!("../assets/brand/tiktok.svg")),
+    ("brand/youtube.svg", include_bytes!("../assets/brand/youtube.svg")),
+    ("brand/instagram.svg", include_bytes!("../assets/brand/instagram.svg")),
+    ("brand/orbit.svg", include_bytes!("../assets/brand/orbit.svg")),
+    ("brand/heart.svg", include_bytes!("../assets/brand/heart.svg")),
+    ("brand/share.svg", include_bytes!("../assets/brand/share.svg")),
     ("brand/stage-shadow.svg", include_bytes!("../assets/brand/stage-shadow.svg")),
     ("brand/stage-grain.svg", include_bytes!("../assets/brand/stage-grain.svg")),
     ("brand/stage-ribbon.svg", include_bytes!("../assets/brand/stage-ribbon.svg")),
@@ -24,6 +36,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/eye.svg", include_bytes!("../assets/icons/eye.svg")),
     ("icons/file-text.svg", include_bytes!("../assets/icons/file-text.svg")),
     ("icons/folder.svg", include_bytes!("../assets/icons/folder.svg")),
+    ("icons/git-branch.svg", include_bytes!("../assets/icons/git-branch.svg")),
     ("icons/hard-drive.svg", include_bytes!("../assets/icons/hard-drive.svg")),
     ("icons/image.svg", include_bytes!("../assets/icons/image.svg")),
     ("icons/inbox.svg", include_bytes!("../assets/icons/inbox.svg")),
@@ -61,6 +74,13 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/message-square-plus.svg", include_bytes!("../assets/icons/message-square-plus.svg")),
     ("icons/search.svg", include_bytes!("../assets/icons/search.svg")),
     ("icons/settings.svg", include_bytes!("../assets/icons/settings.svg")),
+    ("agent/calendar-check.svg", include_bytes!("../assets/agent/calendar-check.svg")),
+    ("agent/user-plus.svg", include_bytes!("../assets/agent/user-plus.svg")),
+    ("agent/shapes.svg", include_bytes!("../assets/agent/shapes.svg")),
+    ("agent/external-link.svg", include_bytes!("../assets/agent/external-link.svg")),
+    ("agent/circle-play.svg", include_bytes!("../assets/agent/circle-play.svg")),
+    ("agent/wrench.svg", include_bytes!("../assets/agent/wrench.svg")),
+    ("agent/radio.svg", include_bytes!("../assets/agent/radio.svg")),
     ("fx/dot.svg", include_bytes!("../assets/fx/dot.svg")),
     ("fx/glow.svg", include_bytes!("../assets/fx/glow.svg")),
     ("fx/petal.svg", include_bytes!("../assets/fx/petal.svg")),
@@ -107,6 +127,13 @@ mod tests {
 
     #[test]
     fn load_finds_known_and_ignores_unknown() {
+        assert!(Assets.load("icons/git-branch.svg").unwrap().is_some());
+        for art in ["dusk", "city", "tides", "stars", "film", "aurora"] {
+            assert!(Assets.load(&format!("studio/{art}.svg")).unwrap().is_some(), "{art}");
+        }
+        for mark in ["tiktok", "youtube", "instagram", "orbit", "heart", "share"] {
+            assert!(Assets.load(&format!("brand/{mark}.svg")).unwrap().is_some(), "{mark}");
+        }
         assert!(Assets.load("icons/sparkles.svg").unwrap().is_some());
         assert!(Assets.load("icons/nope.svg").unwrap().is_none());
         assert!(Assets.list("icons/").unwrap().len() >= 25);

@@ -1,9 +1,9 @@
-//! Artwork and local-mode status for the unframed chat stage.
+//! Artwork and the agent status chip for the unframed chat stage.
 
 use crate::tokens::{self, hex_a, muted};
 use crate::ui::icon;
 use gpui::{
-    App, ClickEvent, Div, FocusHandle, IntoElement, KeyDownEvent, RenderOnce,
+    App, ClickEvent, Div, IntoElement, RenderOnce,
     Stateful, Window, div, prelude::*, px, relative, rgb, svg,
 };
 use std::time::Duration;
@@ -72,10 +72,7 @@ impl RenderOnce for Lockup {
     }
 }
 
-struct ModeState {
-    open: bool,
-    trigger: FocusHandle,
-}
+use crate::flow_model::{AgentModel, agent_model};
 
 #[derive(IntoElement)]
 pub(super) struct LocalMode {
@@ -84,53 +81,23 @@ pub(super) struct LocalMode {
 }
 
 impl RenderOnce for LocalMode {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(("chat-local-mode", self.session), cx, |_, cx| ModeState {
-            open: false,
-            trigger: cx.focus_handle().tab_stop(true),
-        });
-        let open = state.read(cx).open;
-        let trigger = state.read(cx).trigger.clone();
-        let toggle_state = state.clone();
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        // The caller's static copy is replaced by the live assignment below.
+        let _ = (self.status, self.session);
+        let state = agent_model();
+        let ready = matches!(state, AgentModel::Assigned { .. });
         div().id("chat-local-mode-control").relative().flex_none()
-            .on_mouse_down_out({
-                let state = state.clone();
-                move |_, _, cx| {
-                    if state.read(cx).open {
-                        state.update(cx, |state, cx| { state.open = false; cx.notify(); });
-                    }
-                }
-            })
-            .child(face_button("chat-local-mode-trigger").track_focus(&trigger).aria_expanded(open)
-                .bg(hex_a(tokens::ACCENT, if open { 0x29 } else { 0x10 }))
+            .child(face_button("chat-local-mode-trigger")
+                .bg(hex_a(tokens::ACCENT, 0x10))
                 .text_size(px(12.0)).text_color(rgb(tokens::TEXT))
-                .child("Planner")
-                .child(icon("chevron-down", 12.0, if open { rgb(tokens::ACCENT) } else { muted(0.80) }))
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    window.focus(&trigger, cx);
-                    toggle_state.update(cx, |state, cx| { state.open = !state.open; cx.notify(); });
-                })
-                .on_key_down({
-                    let state = state.clone();
-                    move |event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" && state.read(cx).open {
-                            state.update(cx, |state, cx| { state.open = false; cx.notify(); });
-                            cx.stop_propagation();
-                        }
+                .child(icon("sparkles", 15., if ready { rgb(tokens::LILAC) } else { muted(0.6) }))
+                .child(crate::flow_model::chip_label(&state))
+                .on_click(|_: &ClickEvent, window, cx| {
+                    // The Models page is where the agent's model is chosen.
+                    if let Some(Some(app)) = window.root::<crate::PusherApp>() {
+                        app.update(cx, |app, cx| app.go(crate::Page::Models, cx));
                     }
                 }))
-            .children(open.then(|| {
-                div().id("chat-local-mode-popover").absolute().bottom(px(43.0))
-                    .left(px(-43.0)).w(px(218.0)).p_3().rounded_lg()
-                    .border_1().border_color(hex_a(tokens::ACCENT, 0x52)).bg(rgb(tokens::SURFACE))
-                    .text_size(px(12.0)).flex().flex_col().gap_2()
-                    .child(div().flex().items_center().gap_2().text_color(rgb(tokens::TEXT))
-                        .child(div().w(px(3.0)).h(px(12.0)).rounded_full().bg(rgb(tokens::ACCENT)))
-                        .child("Planner"))
-                    .child(div().text_color(muted(0.80)).child("Messages go to the model assigned to Planner in Models. It proposes slots from your approved variants and accounts; nothing is scheduled until you accept."))
-                    .child(div().border_t_1().border_color(hex_a(tokens::TEXT, 0x22))
-                        .pt_2().text_color(rgb(tokens::TEXT)).child(self.status))
-            }))
     }
 }
 
@@ -146,4 +113,5 @@ mod tests {
         assert_eq!(layer_progress(950., 3, false), 1.);
         assert_eq!(layer_progress(0., 3, true), 1.);
     }
+
 }

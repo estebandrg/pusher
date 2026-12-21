@@ -160,7 +160,12 @@ pub fn parse_assignments(reply: &Value) -> Vec<AssignmentView> {
 
 /// `(role id, label)` in the order the daemon lists them.
 pub fn parse_roles(reply: &Value) -> Vec<(String, String)> {
-    reply["roles"].as_array().into_iter().flatten().map(|r| (text(r, "role"), text(r, "label"))).collect()
+    // The chat's model is called the Agent everywhere in the app (the chip, the board).
+    reply["roles"].as_array().into_iter().flatten().map(|r| {
+        let role = text(r, "role");
+        let label = if role == "planner" { "Agent".to_owned() } else { text(r, "label") };
+        (role, label)
+    }).collect()
 }
 
 // ----------------------------------------------- scheduling and publishing --
@@ -178,6 +183,29 @@ pub fn parse_local_datetime(date: &str, time: &str, tz: &jiff::tz::TimeZone) -> 
     let civil = d.at(h, m, 0, 0);
     let zoned = tz.to_ambiguous_zoned(civil).unambiguous().map_err(|_| "That local time does not exist or happens twice (a clock change). Pick another time.".to_string())?;
     Ok((zoned.timestamp().as_second(), h as u8))
+}
+
+/// The next full hour after `now` in the owner's zone, as the date and time a
+/// schedule form shows as its example.
+pub fn example_slot(now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> (String, String) {
+    let local = now.to_zoned(tz.clone());
+    let next = local
+        .start_of_day()
+        .ok()
+        .and_then(|day| day.checked_add(jiff::Span::new().hours(i64::from(local.hour()) + 1)).ok())
+        .unwrap_or(local);
+    (next.date().to_string(), next.strftime("%H:%M").to_string())
+}
+
+/// The example for "now" in the system zone.
+pub fn example_slot_now() -> (String, String) {
+    example_slot(jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
+}
+
+/// A developer hook (`PUSHER_*` variable): read only in debug builds, so a
+/// release build never changes behaviour because of the environment.
+pub fn dev_var(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) { std::env::var(name).ok() } else { None }
 }
 
 /// `2026-12-20 18:30` in the owner's zone.
@@ -659,8 +687,78 @@ pub fn analysis_sections(a: &Value) -> Vec<(&'static str, String)> {
     out
 }
 
+/// What the status chip says about the model behind the chat agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentModel {
+    /// Still asking pusherd.
+    Unknown,
+    Offline,
+    /// The planner role has no model assigned.
+    Unassigned,
+    Assigned { provider: String, model: String },
+}
+
+static AGENT_MODEL: std::sync::Mutex<AgentModel> = std::sync::Mutex::new(AgentModel::Unknown);
+
+/// Called whenever the overview learns (or fails to learn) the model assignments.
+pub fn set_agent_model(state: AgentModel) {
+    if let Ok(mut current) = AGENT_MODEL.lock() {
+        *current = state;
+    }
+}
+
+pub fn agent_model_from(assignments: &[AssignmentView]) -> AgentModel {
+    match assignments.iter().find(|a| a.role == "planner" && !(a.provider.is_empty() && a.model.is_empty())) {
+        Some(a) => AgentModel::Assigned { provider: a.provider.clone(), model: a.model.clone() },
+        None => AgentModel::Unassigned,
+    }
+}
+
+/// "Agent · claude sonnet": the chip text for a state.
+pub fn chip_label(state: &AgentModel) -> String {
+    match state {
+        AgentModel::Unknown => "Agent".into(),
+        AgentModel::Offline => "Agent · offline".into(),
+        AgentModel::Unassigned => "Agent · pick a model".into(),
+        AgentModel::Assigned { provider, model } => {
+            let name = [provider.as_str(), model.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+            format!("Agent · {name}")
+        }
+    }
+}
+
+pub fn agent_model() -> AgentModel {
+    AGENT_MODEL.lock().map(|s| s.clone()).unwrap_or(AgentModel::Unknown)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_example_post_time_is_the_next_full_hour_in_the_owners_zone() {
+        let tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        // 14:20 in New York -> 15:00 the same day.
+        assert_eq!(example_slot(at("2026-12-20T19:20:00Z"), &tz), ("2026-12-20".to_string(), "15:00".to_string()));
+        // Exactly on the hour still moves on to the next one.
+        assert_eq!(example_slot(at("2026-12-20T19:00:00Z"), &tz), ("2026-12-20".to_string(), "15:00".to_string()));
+        // 23:30 local rolls over to midnight of the next day.
+        assert_eq!(example_slot(at("2026-12-21T04:30:00Z"), &tz), ("2026-12-21".to_string(), "00:00".to_string()));
+        // What it shows is something the form accepts.
+        let (d, t) = example_slot(at("2026-12-20T19:20:00Z"), &tz);
+        assert!(parse_local_datetime(&d, &t, &tz).is_ok());
+    }
+
+    #[test]
+    fn the_chip_names_the_planner_model_or_why_there_is_none() {
+        let a = |role: &str, provider: &str, model: &str| AssignmentView { role: role.into(), provider: provider.into(), model: model.into() };
+        let state = agent_model_from(&[a("variant_writer", "opencode", "x"), a("planner", "claude", "sonnet")]);
+        assert_eq!(crate::flow_model::chip_label(&state), "Agent · claude sonnet");
+        assert_eq!(chip_label(&agent_model_from(&[a("planner", "claude", "")])), "Agent · claude");
+        assert_eq!(chip_label(&agent_model_from(&[a("variant_writer", "claude", "x")])), "Agent · pick a model");
+        assert_eq!(chip_label(&AgentModel::Offline), "Agent · offline");
+        assert_eq!(chip_label(&AgentModel::Unknown), "Agent");
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -688,7 +786,7 @@ mod tests {
         let p = parse_providers(&json!({"providers": [{"provider": "claude", "installed": true}, {"provider": "opencode"}]}));
         assert_eq!((p[0].installed, p[1].installed), (true, false));
         assert_eq!(parse_assignments(&json!({"assignments": [{"role": "planner", "provider": "claude", "model": "haiku"}]}))[0].model, "haiku");
-        assert_eq!(parse_roles(&json!({"roles": [{"role": "planner", "label": "Planner"}]})), [("planner".into(), "Planner".into())]);
+        assert_eq!(parse_roles(&json!({"roles": [{"role": "planner", "label": "Planner"}]})), [("planner".into(), "Agent".into())]);
     }
 
     #[test]

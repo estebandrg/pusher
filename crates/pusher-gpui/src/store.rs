@@ -15,6 +15,8 @@ pub fn now_secs() -> u64 {
 pub struct StoredMsg {
     pub from_user: bool,
     pub text: String,
+    /// Snapshot of the agent's activity cards for this reply (older files have none).
+    pub card: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,7 +103,10 @@ impl Store {
                     "custom_title": s.custom_title,
                     "updated": s.updated,
                     "messages": s.messages.iter()
-                        .map(|m| json!({"from_user": m.from_user, "text": m.text}))
+                        .map(|m| match &m.card {
+                            Some(card) => json!({"from_user": m.from_user, "text": m.text, "card": card}),
+                            None => json!({"from_user": m.from_user, "text": m.text}),
+                        })
                         .collect::<Vec<_>>(),
                 })
             })
@@ -126,7 +131,7 @@ impl Store {
             title: NEW_TITLE.to_string(),
             custom_title: false,
             updated: now,
-            messages: vec![StoredMsg { from_user: false, text: greeting.to_string() }],
+            messages: vec![StoredMsg { from_user: false, text: greeting.to_string(), card: None }],
         });
         self.save();
         id
@@ -134,11 +139,26 @@ impl Store {
 
     /// Append a message; the first user message names an untitled session.
     pub fn push(&mut self, id: u64, from_user: bool, text: &str, now: u64) {
+        self.push_card(id, from_user, text, None, now);
+    }
+
+    /// Replace the card snapshot of the message that carries job `job` (its renders moved on).
+    pub fn set_card(&mut self, id: u64, job: i64, card: Value) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
+        let found = s.messages.iter_mut().rev().find(|m| m.card.as_ref().is_some_and(|c| c["job"] == job));
+        if let Some(m) = found {
+            m.card = Some(card);
+            self.save();
+        }
+    }
+
+    /// Append a message with an optional card snapshot.
+    pub fn push_card(&mut self, id: u64, from_user: bool, text: &str, card: Option<Value>, now: u64) {
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
             if from_user && !s.custom_title && s.title == NEW_TITLE {
                 s.title = derive_title(text);
             }
-            s.messages.push(StoredMsg { from_user, text: text.to_string() });
+            s.messages.push(StoredMsg { from_user, text: text.to_string(), card });
             s.updated = now;
             self.save();
         }
@@ -171,6 +191,7 @@ fn parse_session(v: &Value) -> Option<ChatSession> {
                 Some(StoredMsg {
                     from_user: m.get("from_user")?.as_bool()?,
                     text: m.get("text")?.as_str()?.to_string(),
+                    card: m.get("card").filter(|c| c.is_object()).cloned(),
                 })
             })
             .collect(),
@@ -223,6 +244,26 @@ mod tests {
         assert!(ra.messages[1].from_user && !ra.messages[2].from_user);
         assert_eq!(r.get(b).unwrap().title, NEW_TITLE);
         assert_eq!(r.ordered_ids(), vec![a, b]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn card_snapshots_persist_and_old_files_without_them_still_load() {
+        let path = tmp("card");
+        std::fs::write(&path, r#"{"sessions":[{"id":1,"title":"Old","updated":5,"messages":[{"from_user":true,"text":"hi"},{"from_user":false,"text":"yo"}]}]}"#).unwrap();
+        let mut s = Store::load(path.clone());
+        let old = s.get(1).unwrap();
+        assert_eq!(old.messages.len(), 2);
+        assert!(old.messages.iter().all(|m| m.card.is_none()));
+        s.push_card(1, false, "done", Some(json!({"job": 9, "steps": []})), 6);
+        s.set_card(1, 9, json!({"job": 9, "steps": [1]}));
+        s.set_card(1, 404, json!({"job": 404}));
+        let r = Store::load(path.clone());
+        let m = r.get(1).unwrap().messages.last().unwrap();
+        assert_eq!(m.text, "done");
+        assert_eq!(m.card, Some(json!({"job": 9, "steps": [1]})));
+        assert_eq!(r.get(1).unwrap().messages.len(), 3, "an unknown job changes nothing");
+        assert!(r.get(1).unwrap().messages[0].card.is_none());
         let _ = std::fs::remove_file(&path);
     }
 
