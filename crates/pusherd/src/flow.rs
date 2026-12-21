@@ -82,11 +82,12 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 30] = [
+const SCOPED: [&str; 36] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
     "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
     "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
+    "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 ];
 const SCOPED_PLANS: [&str; 3] = ["plan.get", "plan.accept", "agent.get"];
 
@@ -331,7 +332,8 @@ pub fn run_analysis(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id:
     }
 }
 
-pub fn run_variants(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id: i64, count: u64, job: i64, now: impl Fn() -> i64) {
+/// `winners` is an optional reference block (from `experiment.promote`) added to what the writer is told.
+pub fn run_variants(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id: i64, count: u64, winners: Option<&str>, job: i64, now: impl Fn() -> i64) {
     let outcome = (|| -> Result<usize, String> {
         let t = lock(store).get_template(template_id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
         let analysis = t.analysis.clone().ok_or("Analyse the template first.")?;
@@ -339,6 +341,10 @@ pub fn run_variants(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id:
         let learned = {
             let s = lock(store);
             s.template_workspace(template_id).ok().flatten().and_then(|ws| crate::metrics::what_worked(&s, ws))
+        };
+        let learned = match (learned, winners) {
+            (Some(l), Some(w)) => Some(format!("{l}\n\n{w}")),
+            (l, w) => l.or_else(|| w.map(str::to_owned)),
         };
         let value = run_recorded(store, runner, &a, a.role.as_str(), &variants_prompt(&t, &analysis, count, learned.as_deref()), &variants_schema(), "template", Some(template_id), now())
             .map_err(|e| e.to_string())?;
@@ -511,6 +517,11 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
 /// Start the job that writes `count` variants of a template; returns the job id. Refused, with the
 /// reason and nothing created, when there is no Variant writer or the template has no analysis.
 pub(crate) fn start_variants(store: &Shared, runner: &Runner, ws: i64, id: i64, count: u64, now: i64) -> Result<i64, String> {
+    start_variants_with(store, runner, ws, id, count, None, now)
+}
+
+/// `start_variants` with a reference block of winners the writer is shown (see `experiment.promote`).
+pub(crate) fn start_variants_with(store: &Shared, runner: &Runner, ws: i64, id: i64, count: u64, winners: Option<String>, now: i64) -> Result<i64, String> {
     let a = assignment_for(store, Role::VariantWriter)?;
     let job = {
         let s = lock(store);
@@ -524,7 +535,7 @@ pub(crate) fn start_variants(store: &Shared, runner: &Runner, ws: i64, id: i64, 
         job
     };
     let (store, runner) = (store.clone(), runner.clone());
-    spawn(move || run_variants(&store, runner.as_ref(), id, count, job, crate::scheduler::unix_now));
+    spawn(move || run_variants(&store, runner.as_ref(), id, count, winners.as_deref(), job, crate::scheduler::unix_now));
     Ok(job)
 }
 
@@ -543,7 +554,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 55] = [
+    const OURS: [&str; 61] = [
         "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
@@ -552,6 +563,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
         "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
         "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
         "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
+        "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
     ];
     if let Some(done) = crate::net::command(store, name, body) {
         return Some(done); // account.link_finish, network.list
@@ -1075,6 +1087,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({"now": clock(), "columns": columns}))
             }
             n if n.starts_with("campaign.") => crate::campaigns::command(store, ws, n, o, clock()),
+            n if n.starts_with("experiment.") => crate::experiments::command(store, runner, ws, n, o, clock()),
             _ => Err("unknown command".into()),
         }
     })())

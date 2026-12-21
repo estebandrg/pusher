@@ -1,5 +1,6 @@
 mod agent;
 mod campaigns;
+mod experiments;
 mod compose;
 mod control;
 mod flow;

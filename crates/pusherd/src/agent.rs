@@ -373,7 +373,7 @@ fn generate_variants(ctx: &Ctx, a: &Value) -> Out {
     }
     let before = lock(&ctx.store).list_variants(ctx.ws, Some(id)).map_err(|e| e.to_string())?.iter().map(|v| v.id).max().unwrap_or(0);
     let job = sync_job(ctx, "generate_variants", id, Role::VariantWriter, &format!("Writing {count} variant(s) of “{}”", t.name))?;
-    flow::run_variants(&ctx.store, ctx.runner.as_ref(), id, count, job, ctx.now);
+    flow::run_variants(&ctx.store, ctx.runner.as_ref(), id, count, None, job, ctx.now);
     let j = lock(&ctx.store).get_ai_job(job).map_err(|e| e.to_string())?.ok_or("The job is gone.")?;
     if j.state != "done" {
         return Err(format!("Writing the variants failed: {}", j.error.unwrap_or_default()).into());

@@ -256,6 +256,32 @@ impl Store {
         stmt.query_map([workspace], |r| Ok(DayPost { account: r.get(0)?, local_hour: r.get(1)?, variant: r.get::<_, Option<i64>>(2)?.zip(r.get::<_, Option<String>>(3)?), views: r.get(4)? }))?.collect()
     }
 
+    /// The numbers of a slot's public post(s) at 24 h, by the rule of `day_posts` (the snapshot nearest to and
+    /// at or after 24 h past the publish completing), added up when one publish has several posts. `None`
+    /// when the post is not public or any of its posts has no such snapshot yet.
+    pub fn slot_day_numbers(&self, slot_id: i64) -> rusqlite::Result<Option<Snapshot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.post_id, m.at, m.views, m.likes, m.comments, m.shares
+             FROM post_ids i
+             JOIN publishes p ON p.id = i.publish_id
+             JOIN post_tracking pt ON pt.publish_id = p.id AND pt.visibility = 'public'
+             LEFT JOIN video_snapshots m ON m.id = (SELECT id FROM video_snapshots WHERE post_id = i.post_id AND at >= pt.started_at + 86400 ORDER BY at, id LIMIT 1)
+             WHERE p.slot_id = ?1 AND p.id = (SELECT MAX(id) FROM publishes WHERE slot_id = ?1 AND id IN (SELECT publish_id FROM post_tracking))
+             ORDER BY i.post_id",
+        )?;
+        let rows: Vec<Option<Snapshot>> = stmt
+            .query_map([slot_id], |r| {
+                Ok(r.get::<_, Option<i64>>(1)?.map(|at| Snapshot { post_id: r.get(0).unwrap_or(0), at, views: r.get(2).unwrap_or(0), likes: r.get(3).unwrap_or(0), comments: r.get(4).unwrap_or(0), shares: r.get(5).unwrap_or(0) }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() || rows.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let mut all = rows.into_iter().flatten();
+        let first = all.next().expect("not empty");
+        Ok(Some(all.fold(first, |a, s| Snapshot { post_id: a.post_id, at: a.at.max(s.at), views: a.views + s.views, likes: a.likes + s.likes, comments: a.comments + s.comments, shares: a.shares + s.shares })))
+    }
+
     /// Append the account's numbers. A profile with none of them (no stats permission) adds nothing.
     pub fn add_account_snapshot(&self, account_id: i64, at: i64, p: &pusher_core::tiktok::Profile) -> rusqlite::Result<bool> {
         if p.followers.is_none() && p.likes.is_none() && p.videos.is_none() {

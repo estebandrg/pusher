@@ -246,3 +246,34 @@ A campaign is a standing instruction in a workspace ("post a new variant of this
 **Posting rule.** The existing rule (never the same hour twice in a row on one account) also applies to campaign slots, and still skips an occurrence that clashes with another slot. Campaigns that could only ever clash with themselves are refused at creation (see `time_mode`). A daily `rotate` campaign at 18:00 and 21:00 alternates the hours and is never skipped by its own rule.
 
 **Storage.** Tables `campaigns` (with `time_mode`) and `campaign_occurrences` (outcome `scheduled` / `skipped`, plus `claimed` while an occurrence is being worked on). An older `pusher.db` gains them, the `time_mode` column (older campaigns read as `each`) and `variants.job_id` when opened; opening again changes nothing.
+
+## Experiments
+
+A controlled comparison: 2-4 **arms**, each a group of approved variants (one post per variant), posted under balanced conditions, measured with the stored metrics (24 h snapshot, the same rule as the learning block), with an honest verdict. All `experiment.*` commands are scoped by `workspace` (default workspace when omitted). An experiment of another workspace answers `There is no such experiment.`, like an unknown one. Replies are `ok <json>` or `error: <reason>`; unknown fields are errors; a refused request changes nothing.
+
+| Command | Fields | Reply |
+|---------|--------|-------|
+| `experiment.preview` | the fields of `experiment.create` | `{posts, total, ok, arms}`; stores nothing |
+| `experiment.create` | `name`, `arms`, `accounts`, `times`, `time_zone`, optional `starts_on`, `metric`, `auto_publish` | `{"id", "posts"}` |
+| `experiment.list` | none | `{"experiments":[summary]}` (id, name, metric, status, arms, posts, measured, verdict `{leader, lift, confidence}`) |
+| `experiment.get` | `id` | the experiment with `status`, per-arm results and `verdict` |
+| `experiment.cancel` | `id` | `{"cancelled": n}` |
+| `experiment.promote` | `id`, `count` (1-10) | `{"job"}` |
+
+**Fields.** `name`: 1-120 chars on one line. `arms`: 2-4 objects `{label, variant_ids}`; labels 1-60 chars, distinct (case-insensitive); 1-6 variant ids each, all of the workspace, `approved` and unscheduled, none in two arms. `accounts`: 1-6 distinct accounts linked to the workspace. `times`: 2-6 distinct local `HH:MM` in different hours (one hour would break "never the same hour twice in a row"). `time_zone`: IANA name. `starts_on`: local date `YYYY-MM-DD`, not in the past, default tomorrow. `metric`: `views` (default) or `engagement` = (likes+comments+shares)/views. `auto_publish`: same shape and consent as `variant.schedule`. Errors are explicit, for example `arms must list 2-4 arms.`, `arm labels must not repeat.`, `Variant 7 is listed twice; a variant can be in only one arm, once.`, `Variant "X" is draft; only an approved variant that is not scheduled can be in an experiment.`, `@x is not linked to this workspace.`, `metric must be "views" or "engagement".`.
+
+**Plan.** Deterministic: posts fill consecutive dates, each date offering every account every time; arms are assigned to cells so each arm gets, as evenly as the numbers allow (within one post), the same accounts and the same hours. Never two posts on one account at the same date and time; the posting rule is checked against the calendar and the plan itself. `experiment.preview` rows: `arm`, `label`, `variant_id`, `variant_title`, `account_id`, `account`, `local_date`, `local_time`, `at`, `local_hour`, `verdict` (`ok`/`refused`), `reason`; `arms` shows posts per account and per time for each arm.
+
+**Create** schedules every post through the same code as `variant.schedule` (atomic reservation, compose, rules). If any post fails, all slots made are cancelled, the variants return to `approved`, no experiment is stored, and the error is `<account> on <date> <time>: <reason>`.
+
+**Results** (`experiment.get`). Per arm: `posts` (not cancelled), `measured` (posts with a 24 h snapshot), `mean_views`, `mean_engagement`, and `results` (each post: slot, variant, account, date/time, `state`, `visibility`, `measured`, `views`, `likes`, `comments`, `shares`, `engagement`). `status`: `running` until every non-cancelled post has a 24 h snapshot or is private, untracked, failed or missed; then `finished`. A cancelled experiment reports `cancelled` and is left out of the learning block.
+
+**Verdict** on the chosen metric: `{metric, leader, lift, confidence, reason}`. `leader` (arm label) and `lift` (leader mean / runner-up mean − 1) only when every arm has at least 2 measured posts (and the top two are not tied and the runner-up mean is above 0). `confidence`: `inconclusive` (lift < 20% or no leader), `likely` (lift ≥ 20%, every arm ≥ 2), `clear` (lift ≥ 50%, every arm ≥ 3). No p-values; `reason` says why there is no leader.
+
+**Cancel** cancels the planned, not yet rendered slots and returns their variants to `approved`; rendering or published posts and their numbers stay. Repeating it cancels 0.
+
+**Promote** needs a `finished` experiment with a leader (`The experiment was cancelled; there is nothing to promote.`, `The experiment is still running: ...`, `There is no leader to promote: ...`). It starts a `variants.generate` job on the template of the leader's first variant, giving the Variant writer a bounded block (at most 6 briefs, 300 characters per line, 1500 in all) "write new variants in the spirit of these winners". The job id is returned and kept in `promote_jobs`; usage is recorded as usual.
+
+**Learning block.** "What worked so far" adds up to 3 finished experiments with `likely`/`clear` verdicts: `- "name": arm "A" led by +100% in views (clear)`.
+
+**Storage.** Tables `experiments` and `experiment_posts`, created in place when an older `pusher.db` is opened; opening again changes nothing.
