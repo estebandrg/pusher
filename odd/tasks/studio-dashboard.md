@@ -14,8 +14,8 @@ S6 "Y implementa lo ultimo de metricas en UI." Follow docs/ui-handoff.md, sectio
 T1 S1 S4 S5 inline · 26312f5 · sidebar and chat titles. Risk 1/4: stored title, async previews.
 T2 S2 inline · ddb22e5 · appearance and motion. Risk 1: backward-compatible preference.
 T3 S3 S6 inline · 489917e · account cards and reported post numbers. Risk 2: consent scopes.
-T4 S6 inline · tested · metrics overview and post history. Risk 4: stale results.
-T5 S1–S6 verify · active · focused tests, build and suite.
+T4 S6 inline · 802138d · metrics overview and post history. Risk 4: stale results.
+T5 S1–S6 verify · passed (802138d) · focused tests, build and suite.
 
 ## Log
 L1 Los nombres dechats n oson modificables. mejorame la parte esa, haceme cambios drasticos. Me gustaria que hagas una screen para settings, neceisto activar o desactivar animaciones. tambien me gustaria. en account aplica filtros y marca las cuentas de donde son, tiktok, youtube o instagram. Por otra parte haceme un split, en la sidebar del chat. mitad destinado a chat y otra mtiad destinado a Videos recientes. donde aparece una imagen preview del video, duracion y nombre. quita el texto de arriba que dice que pantalla tengo abierta en elmomento, nome gusta.Y implementa lo ultimo de metricas en UI.
@@ -24,3 +24,4 @@ L3 T1 missing rename and timing helpers RED; both tests passed. 7 socket tests s
 L4 T2 missing preference RED; all 3 appearance tests passed after adding v2 and v1 compatibility.
 L5 T3 RED missing platform and row metrics, 18 flow model tests passed. Linked accounts cannot start OAuth until explicitly disconnected; relink opens guidance, never auto-disconnects.
 L6 T4 missing summary, visibility and sorting RED; focused metrics test green. Limited background thumbnail work to recent clips outside library.
+L7 Local build passed; cargo test --offline --workspace: 298 passed, 4 ignored, no failures including socket tests. Independent verifier found no blockers on S1–S6. git diff --check clean. Isolated GUI: Metrics, Accounts with preview and 0:03 duration, Settings with motion off (first two Settings captures too early). No live platform connection or publication. RDD disabled/unmanaged for all four commits. No push.
