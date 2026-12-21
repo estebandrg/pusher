@@ -98,12 +98,12 @@ fn inline(src: &str) -> AnyElement {
 }
 
 /// Paragraphs, bullets, headings, `code` chips and **bold**.
-fn markdown(text: &str) -> Div {
+fn markdown(blocks: &[Block]) -> Div {
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full().min_w_0().text_size(px(14.5)).line_height(relative(1.55)).text_color(rgb(tokens::TEXT));
-    for block in am::parse_blocks(text) {
+    for block in blocks {
         col = col.child(match block {
-            Block::Para(p) => div().w_full().min_w_0().child(inline(&p)),
-            Block::Heading(h) => div().w_full().min_w_0().font_weight(FontWeight::SEMIBOLD).text_size(px(15.5)).child(inline(&h)),
+            Block::Para(p) => div().w_full().min_w_0().child(inline(p)),
+            Block::Heading(h) => div().w_full().min_w_0().font_weight(FontWeight::SEMIBOLD).text_size(px(15.5)).child(inline(h)),
             Block::Bullet(b) => div()
                 .flex()
                 .items_start()
@@ -112,7 +112,7 @@ fn markdown(text: &str) -> Div {
                 .min_w_0()
                 .pl(px(4.0))
                 .child(div().mt(px(9.0)).size(px(5.0)).flex_none().rounded_full().bg(rgb(tokens::ACCENT)))
-                .child(div().flex_1().min_w_0().child(inline(&b))),
+                .child(div().flex_1().min_w_0().child(inline(b))),
         });
     }
     col
@@ -237,17 +237,22 @@ impl PusherApp {
                 .into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(10.0)).w_full().min_w_0();
-        if let Some(card) = m.card.as_ref().and_then(am::parse_card) {
+        let parsed = m.parsed();
+        if let Some(card) = parsed.card.as_ref() {
             let sid = self.current;
             let live = self.chat_agent.runs.get(&sid).filter(|r| r.job == Some(card.job));
             // The live run knows how the renders went since the snapshot was taken.
-            let steps: Vec<Step> = match live {
-                Some(r) => r.run.steps.iter().filter(|s| s.tool != "think").cloned().collect(),
-                None => card.steps,
+            let live_steps: Vec<Step>;
+            let steps: &[Step] = match live {
+                Some(r) => {
+                    live_steps = r.run.steps.iter().filter(|s| s.tool != "think").cloned().collect();
+                    &live_steps
+                }
+                None => &card.steps,
             };
-            col = col.child(self.run_block(sid, card.job, &steps, false, Duration::from_secs_f32(card.elapsed), live.map(|r| &r.clocks), cx));
+            col = col.child(self.run_block(sid, card.job, steps, false, Duration::from_secs_f32(card.elapsed), live.map(|r| &r.clocks), cx));
         }
-        col.child(markdown(m.text.as_ref())).into_any_element()
+        col.child(markdown(&parsed.blocks)).into_any_element()
     }
 
     /// The run in progress under the last user message.

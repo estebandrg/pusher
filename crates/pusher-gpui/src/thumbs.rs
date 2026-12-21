@@ -1,5 +1,6 @@
-//! Video thumbnails: one frame pulled out with ffmpeg and cached on disk.
-//! Images need none, GPUI draws them from their path.
+//! Thumbnails: one frame pulled out with ffmpeg, at most 480 px wide, cached on
+//! disk. Videos need one to have a picture at all; library images get one so
+//! the grid never decodes full-resolution originals on every frame.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -21,7 +22,7 @@ fn run_ffmpeg(source: &Path, out: &Path, seek: &str) -> bool {
     let child = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-ss", seek, "-i"])
         .arg(source)
-        .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+        .args(["-frames:v", "1", "-vf", "scale='min(480,iw)':-2", "-q:v", "4"])
         .arg(out)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -54,7 +55,9 @@ pub fn ensure(dir: &Path, source: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create the preview cache: {e}"))?;
     let tmp = target.with_extension("part.jpg");
     // A frame at 1 s avoids a black first frame; a clip shorter than that falls back to the start.
-    let made = run_ffmpeg(source, &tmp, "1") || run_ffmpeg(source, &tmp, "0");
+    // A still image has no second 1 to seek to.
+    let still = crate::drawer::kind_of(source).0 == "image";
+    let made = (!still && run_ffmpeg(source, &tmp, "1")) || run_ffmpeg(source, &tmp, "0");
     if !made {
         let _ = std::fs::remove_file(&tmp);
         return Err("ffmpeg could not read a frame from this video".into());
@@ -115,6 +118,19 @@ mod tests {
         assert!(ensure(&cache, &bad).unwrap_err().contains("could not read"));
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1, "a failure leaves nothing behind");
         assert!(ensure(&cache, &dir.join("missing.mp4")).is_err());
+        // A big photo gets a small cached picture; a second call reuses it.
+        let photo = dir.join("photo.png");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=0x3355aa:s=1600x900", "-frames:v", "1"]).arg(&photo).status().unwrap().success());
+        let small = ensure(&cache, &photo).expect("a still image gets a thumbnail");
+        let dims = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(&small).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&dims.stdout).trim(), "480,270");
+        assert_eq!(small, ensure(&cache, &photo).unwrap());
+        // A picture already smaller than the cap is not blown up.
+        let tiny = dir.join("tiny.png");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "color=c=0x3355aa:s=100x60", "-frames:v", "1"]).arg(&tiny).status().unwrap().success());
+        let kept = ensure(&cache, &tiny).unwrap();
+        let dims = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(&kept).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&dims.stdout).trim(), "100,60");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

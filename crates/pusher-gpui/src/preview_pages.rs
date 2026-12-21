@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 const TILE_W: f32 = 150.0;
 const TILE_H: f32 = 100.0;
+/// Tiles drawn at first; the rest wait behind "Show more" so a big library stays light.
+pub(crate) const MEDIA_PAGE: usize = 60;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Thumb {
@@ -37,7 +39,7 @@ impl PusherApp {
             self.recent.iter().map(|(path, _)| path).collect()
         };
         let todo: Vec<PathBuf> = candidates.into_iter()
-            .filter(|p| crate::drawer::kind_of(p).0 == "video" && !self.studio.thumbs.contains_key(*p))
+            .filter(|p| matches!(crate::drawer::kind_of(p).0, "video" | "image") && !self.studio.thumbs.contains_key(*p))
             .cloned().collect();
         if todo.is_empty() {
             return;
@@ -91,9 +93,21 @@ impl PusherApp {
                 .into_any_element()
         };
         match icon {
-            "image" => img(p.to_path_buf()).w_full().h_full().object_fit(fit)
-                .with_fallback(move || div().flex().size_full().items_center().justify_center().text_size(px(11.0)).text_color(muted(0.55)).child("Preview unavailable").into_any_element())
-                .into_any_element(),
+            "image" => {
+                // Small pictures come from a cached 480 px copy; only the large
+                // preview (one image at a time) decodes the original.
+                let source = match (big, self.studio.thumbs.get(p)) {
+                    (true, _) | (false, Some(Thumb::Failed(_))) => Some(p.to_path_buf()),
+                    (false, Some(Thumb::Ready(t))) => Some(t.clone()),
+                    (false, None) => None,
+                };
+                match source {
+                    Some(source) => img(source).w_full().h_full().object_fit(fit)
+                        .with_fallback(move || div().flex().size_full().items_center().justify_center().text_size(px(11.0)).text_color(muted(0.55)).child("Preview unavailable").into_any_element())
+                        .into_any_element(),
+                    None => placeholder("Preparing preview…"),
+                }
+            }
             "video" => match self.studio.thumbs.get(p) {
                 Some(Thumb::Ready(t)) => div().relative().size_full()
                     .child(img(t.clone()).w_full().h_full().object_fit(fit))
@@ -109,7 +123,9 @@ impl PusherApp {
 
     pub(crate) fn studio_media(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
-        let tiles: Vec<_> = self.media.entries().iter().map(|p| {
+        let total = self.media.entries().len();
+        let shown = s.media_shown.max(MEDIA_PAGE).min(total);
+        let tiles: Vec<_> = self.media.entries().iter().take(shown).map(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let on = s.media_selected.as_ref() == Some(p);
             let pick = p.clone();
@@ -154,6 +170,11 @@ impl PusherApp {
                 .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Your media collection"))
                 .child(div().text_size(px(12.5)).text_color(muted(0.7)).child("Import videos, images and audio from the library."))))
             .child(div().flex().flex_wrap().gap(px(10.0)).children(tiles))
+            .children((shown < total).then(|| button("flow-media-more", "Show more", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                app.studio.media_shown = app.studio.media_shown.max(MEDIA_PAGE) + MEDIA_PAGE;
+                cx.notify();
+            }))))
+            .child(div().text_size(px(11.5)).text_color(muted(0.55)).children((total > MEDIA_PAGE).then(|| format!("Showing {shown} of {total}"))))
             .into_any_element()
     }
 }

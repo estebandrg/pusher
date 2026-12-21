@@ -1,8 +1,9 @@
 //! Chat sessions persisted on disk (one JSON file in the Pusher data dir).
 
+use crate::persist::Saver;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -29,8 +30,11 @@ pub struct ChatSession {
 }
 
 pub struct Store {
-    path: PathBuf,
     pub sessions: Vec<ChatSession>,
+    /// History is still being read from disk; nothing may be written until it is.
+    loading: bool,
+    /// Writes happen here, off the UI thread, a moment after the last change.
+    saver: Saver<Vec<ChatSession>>,
 }
 
 pub const NEW_TITLE: &str = "New chat";
@@ -61,19 +65,60 @@ pub fn relative(now: u64, then: u64) -> String {
 }
 
 impl Store {
-    /// Load from `path`; a missing or unreadable file gives an empty store.
-    pub fn load(path: PathBuf) -> Self {
-        let sessions = std::fs::read_to_string(&path)
+    /// Read the history at `path`; a missing or unreadable file gives no sessions.
+    /// Blocking: run it off the UI thread.
+    pub fn read(path: &std::path::Path) -> Vec<ChatSession> {
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v.get("sessions").and_then(|s| s.as_array().cloned()))
             .map(|arr| arr.iter().filter_map(parse_session).collect())
-            .unwrap_or_default();
-        Self { path, sessions }
+            .unwrap_or_default()
     }
 
+    fn with_sessions(path: PathBuf, sessions: Vec<ChatSession>, loading: bool) -> Self {
+        let saver = Saver::new(SAVE_DELAY, SAVE_MAX_WAIT, move |sessions: Vec<ChatSession>| {
+            if let Err(e) = write_sessions(&path, &sessions) {
+                eprintln!("[pusher] could not save the chat history to {}: {e}", path.display());
+            }
+        });
+        Self { sessions, loading, saver }
+    }
+
+    /// Load from `path`; a missing or unreadable file gives an empty store.
+    /// Blocking; the app uses [`Store::loading`] and [`Store::finish_load`] instead.
+    pub fn load(path: PathBuf) -> Self {
+        let sessions = Self::read(&path);
+        Self::with_sessions(path, sessions, false)
+    }
+
+    /// An empty store whose history is being read elsewhere. It never writes
+    /// until [`Store::finish_load`], so the file cannot be overwritten half-read.
+    pub fn loading(path: PathBuf) -> Self {
+        Self::with_sessions(path, Vec::new(), true)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Adopt the history read in the background.
+    pub fn finish_load(&mut self, sessions: Vec<ChatSession>) {
+        self.sessions = sessions;
+        self.loading = false;
+    }
+
+    /// Queue the whole history for writing; returns at once.
     pub fn save(&self) {
-        let _ = self.try_save();
+        if !self.loading {
+            self.saver.submit(self.sessions.clone());
+        }
+    }
+
+    /// Wait until every queued write is on disk (tests, exit).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn flush(&self) {
+        self.saver.flush();
     }
 
     pub fn rename(&mut self, id: u64, title: &str) -> Result<(), &'static str> {
@@ -81,42 +126,11 @@ impl Store {
         if title.is_empty() || title.chars().count() > 128 || title.chars().any(char::is_control) {
             return Err("Enter a single-line title");
         }
-        let i = self.sessions.iter().position(|s| s.id == id).ok_or("Chat not found")?;
-        let s = &mut self.sessions[i];
-        let previous = (std::mem::replace(&mut s.title, title.to_owned()), s.custom_title);
+        let s = self.sessions.iter_mut().find(|s| s.id == id).ok_or("Chat not found")?;
+        s.title = title.to_owned();
         s.custom_title = true;
-        if self.try_save().is_err() {
-            (self.sessions[i].title, self.sessions[i].custom_title) = previous;
-            return Err("Could not save title");
-        }
+        self.save();
         Ok(())
-    }
-
-    fn try_save(&self) -> std::io::Result<()> {
-        let sessions: Vec<Value> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": s.id,
-                    "title": s.title,
-                    "custom_title": s.custom_title,
-                    "updated": s.updated,
-                    "messages": s.messages.iter()
-                        .map(|m| match &m.card {
-                            Some(card) => json!({"from_user": m.from_user, "text": m.text, "card": card}),
-                            None => json!({"from_user": m.from_user, "text": m.text}),
-                        })
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json!({ "sessions": sessions }).to_string())?;
-        std::fs::rename(&tmp, &self.path)
     }
 
     pub fn get(&self, id: u64) -> Option<&ChatSession> {
@@ -177,6 +191,35 @@ impl Store {
     }
 }
 
+const SAVE_DELAY: Duration = Duration::from_millis(250);
+const SAVE_MAX_WAIT: Duration = Duration::from_millis(1500);
+
+fn write_sessions(path: &std::path::Path, sessions: &[ChatSession]) -> std::io::Result<()> {
+    let sessions: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "title": s.title,
+                "custom_title": s.custom_title,
+                "updated": s.updated,
+                "messages": s.messages.iter()
+                    .map(|m| match &m.card {
+                        Some(card) => json!({"from_user": m.from_user, "text": m.text, "card": card}),
+                        None => json!({"from_user": m.from_user, "text": m.text}),
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json!({ "sessions": sessions }).to_string())?;
+    std::fs::rename(&tmp, path)
+}
+
 fn parse_session(v: &Value) -> Option<ChatSession> {
     Some(ChatSession {
         id: v.get("id")?.as_u64()?,
@@ -235,6 +278,7 @@ mod tests {
         let b = s.create("hello", 20);
         s.push(a, true, "Plan 3 variations for tomorrow", 30);
         s.push(a, false, "ok", 31);
+        s.flush();
 
         let r = Store::load(path.clone());
         assert_eq!(r.sessions.len(), 2);
@@ -258,6 +302,7 @@ mod tests {
         s.push_card(1, false, "done", Some(json!({"job": 9, "steps": []})), 6);
         s.set_card(1, 9, json!({"job": 9, "steps": [1]}));
         s.set_card(1, 404, json!({"job": 404}));
+        s.flush();
         let r = Store::load(path.clone());
         let m = r.get(1).unwrap().messages.last().unwrap();
         assert_eq!(m.text, "done");
@@ -274,6 +319,7 @@ mod tests {
         let a = s.create("hi", 1);
         let b = s.create("hi", 2);
         s.delete(a);
+        s.flush();
         assert_eq!(Store::load(path.clone()).sessions.iter().map(|x| x.id).collect::<Vec<_>>(), vec![b]);
         std::fs::write(&path, "not json").unwrap();
         assert!(Store::load(path.clone()).sessions.is_empty());
@@ -293,10 +339,63 @@ mod rename_tests {
         assert!(store.rename(id, "  Launch 🌸  ").is_ok());
         assert!(store.rename(id, "   ").is_err());
         store.push(id, true, "First message", 11);
+        store.flush();
         assert_eq!(Store::load(path.clone()).get(id).unwrap().title, "Launch 🌸");
         assert!(store.rename(id, NEW_TITLE).is_ok());
         store.push(id, true, "Second message", 12);
+        store.flush();
         assert_eq!(Store::load(path.clone()).get(id).unwrap().title, NEW_TITLE);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_rename_is_queued_not_written_inline_and_lands_on_flush() {
+        let path = std::env::temp_dir().join(crate::engram::new_operation_id());
+        let mut store = Store::load(path.clone());
+        let id = store.create("Hello", 10);
+        store.flush();
+        assert!(store.rename(id, "Plan").is_ok());
+        assert_eq!(store.get(id).unwrap().title, "Plan", "visible at once");
+        assert_eq!(Store::read(&path)[0].title, NEW_TITLE, "the file is written later, off this thread");
+        store.flush();
+        assert_eq!(Store::read(&path)[0].title, "Plan");
+        assert_eq!(store.rename(id, "  ").unwrap_err(), "Enter a single-line title");
+        assert_eq!(store.rename(99, "x").unwrap_err(), "Chat not found");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_store_still_loading_never_overwrites_the_history_on_disk() {
+        let path = std::env::temp_dir().join(crate::engram::new_operation_id());
+        let mut seeded = Store::load(path.clone());
+        seeded.create("Old chat", 1);
+        seeded.flush();
+        let mut store = Store::loading(path.clone());
+        assert!(store.is_loading() && store.sessions.is_empty());
+        store.save();
+        store.flush();
+        assert_eq!(Store::read(&path).len(), 1, "the saved chat is still there");
+        store.finish_load(Store::read(&path));
+        assert!(!store.is_loading());
+        assert_eq!(store.ordered_ids(), vec![1]);
+        let id = store.create("New chat", 2);
+        store.flush();
+        assert_eq!(Store::read(&path).iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, id]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn many_messages_in_a_row_do_not_wait_for_the_disk() {
+        let path = std::env::temp_dir().join(crate::engram::new_operation_id());
+        let mut store = Store::load(path.clone());
+        let id = store.create("Hello", 1);
+        let started = std::time::Instant::now();
+        for n in 0..200 {
+            store.push(id, n % 2 == 0, &format!("message {n}"), 2 + n);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(250), "pushes only queue the write");
+        store.flush();
+        assert_eq!(Store::read(&path)[0].messages.len(), 201);
         std::fs::remove_file(path).unwrap();
     }
 }

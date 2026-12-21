@@ -20,7 +20,13 @@ pub const SPRITE_FPS: f32 = 30.0;
 
 thread_local! {
     static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// While the window is in the background the backdrop holds still: nobody sees
+/// it, and the sprites would keep the GPU presenting 30 frames a second.
+pub fn set_backdrop_paused(value: bool) { PAUSED.set(value); }
+fn backdrop_paused() -> bool { PAUSED.get() }
 
 pub fn set_reduced_motion(value: bool) { REDUCED.set(value); }
 pub fn reduced_motion() -> bool { REDUCED.get() }
@@ -40,6 +46,20 @@ fn fx(name: &str, w: f32, h: f32, color: impl Into<Hsla>) -> Svg {
         .h(px(h))
         .flex_none()
         .text_color(color)
+}
+
+/// Every glow is rasterized once at this size and scaled on the GPU. GPUI
+/// rasterizes an SVG on the UI thread for each distinct pixel size, and a
+/// 1000 px glow costs seconds in a debug build.
+const GLOW_BASE: f32 = 256.0;
+/// Petals are rasterized once, at this size, then scaled.
+const PETAL_BASE: (f32, f32) = (40.0, 66.0);
+
+fn glow_sprite(name: &str, centre: (f32, f32), base: (f32, f32), color: impl Into<Hsla>) -> Svg {
+    fx(name, base.0, base.1, color)
+        .absolute()
+        .left(px(centre.0 - base.0 / 2.0))
+        .top(px(centre.1 - base.1 / 2.0))
 }
 
 pub fn shadow(alpha: f32, blur: f32, dy: f32, spread: f32) -> BoxShadow {
@@ -295,7 +315,7 @@ impl Rng {
 pub fn backdrop(w: f32, h: f32) -> Div {
     let mut layer = div().absolute().inset_0().overflow_hidden();
 
-    if reduced_motion() { return chat_atmosphere(w, h); }
+    if reduced_motion() || backdrop_paused() { return chat_atmosphere(w, h); }
     // Breathing, drifting radial glows behind everything.
     let glows: [(f32, f32, f32, u32, u8, u64, f32); 3] = [
         (0.12, 0.18, 760.0, tokens::ACCENT, 0x40, 13_000, 46.0),
@@ -303,15 +323,14 @@ pub fn backdrop(w: f32, h: f32) -> Div {
         (0.58, 0.02, 560.0, tokens::ACCENT_STRONG, 0x30, 11_000, 38.0),
     ];
     for (fx_, fy, d, hue, a, period, drift) in glows {
+        let grow = size(d / GLOW_BASE, d / GLOW_BASE);
         layer = layer.child(
-            fx("glow", d, d, hex_a(hue, a))
-                .absolute()
-                .left(px(w * fx_ - d / 2.0))
-                .top(px(h * fy - d / 2.0))
+            glow_sprite("glow", (w * fx_, h * fy), (GLOW_BASE, GLOW_BASE), hex_a(hue, a))
                 .with_timed_transformation(
                     TimedTransformation::new(Duration::from_millis(period))
-                        .from(Transformation::alpha(0.45))
+                        .from(Transformation::alpha(0.45).with_scaling(grow))
                         .to(Transformation::translate(point(px(drift), px(drift * 0.6)))
+                            .with_scaling(grow)
                             .with_alpha(1.0))
                         .with_easing(Easing::EaseInOut)
                         .alternate()
@@ -338,9 +357,11 @@ pub fn backdrop(w: f32, h: f32) -> Div {
         let alpha = (0.34 + rng.next() * 0.28) * (0.65 + l as f32 * 0.2);
         let (body, shine) = tokens::PETAL_SHADES[l];
 
+        let grow = size(width / PETAL_BASE.0, len / PETAL_BASE.1);
         let motion = TimedTransformation::new(Duration::from_millis(period))
-            .from(Transformation::rotate(gpui::radians(rot0)).with_alpha(0.0))
+            .from(Transformation::rotate(gpui::radians(rot0)).with_scaling(grow).with_alpha(0.0))
             .to(Transformation::translate(point(px(drift), px(travel)))
+                .with_scaling(grow)
                 .with_rotation(gpui::radians(rot0 + spin))
                 .with_alpha(1.0))
             .with_alpha_easing(Easing::EaseOutQuint)
@@ -348,17 +369,11 @@ pub fn backdrop(w: f32, h: f32) -> Div {
 
         layer = layer
             .child(
-                fx("petal", width, len, hex_a(body, (alpha * 255.0) as u8))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y0))
+                glow_sprite("petal", (x + width / 2.0, y0 + len / 2.0), PETAL_BASE, hex_a(body, (alpha * 255.0) as u8))
                     .with_timed_transformation(motion),
             )
             .child(
-                fx("petal-shine", width, len, hex_a(shine, (alpha * 0.8 * 255.0) as u8))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y0))
+                glow_sprite("petal-shine", (x + width / 2.0, y0 + len / 2.0), PETAL_BASE, hex_a(shine, (alpha * 0.8 * 255.0) as u8))
                     .with_timed_transformation(motion),
             );
     }
@@ -370,7 +385,7 @@ pub fn backdrop(w: f32, h: f32) -> Div {
 pub fn chat_atmosphere(w: f32, h: f32) -> Div {
     let scale = (w * 0.8).max(h);
     let mut layer = div().absolute().inset_0().overflow_hidden();
-    let reduced_motion = reduced_motion() ||
+    let reduced_motion = reduced_motion() || backdrop_paused() ||
         std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|value| value == "1");
     let clouds = [
         // x, y, diameter, color, alpha, drift
@@ -383,16 +398,15 @@ pub fn chat_atmosphere(w: f32, h: f32) -> Div {
     ];
     for (i, (x, y, diameter, hue, alpha, drift)) in clouds.into_iter().enumerate() {
         let d = scale * diameter;
-        let cloud = fx("glow", d, d, hex_a(hue, alpha))
-            .absolute()
-            .left(px(w * x - d / 2.0))
-            .top(px(h * y - d / 2.0));
+        let grow = size(d / GLOW_BASE, d / GLOW_BASE);
+        let cloud = glow_sprite("glow", (w * x, h * y), (GLOW_BASE, GLOW_BASE), hex_a(hue, alpha));
         layer = if reduced_motion {
-            layer.child(cloud)
+            layer.child(cloud.with_transformation(Transformation::scale(grow)))
         } else {
             layer.child(cloud.with_timed_transformation(
                 TimedTransformation::new(Duration::from_millis(13_000 + i as u64 * 1_400))
-                    .to(Transformation::translate(point(px(drift), px(-drift * 0.45))))
+                    .from(Transformation::scale(grow))
+                    .to(Transformation::translate(point(px(drift), px(-drift * 0.45))).with_scaling(grow))
                     .with_easing(Easing::EaseInOut)
                     .alternate()
                     .with_max_fps(SPRITE_FPS),

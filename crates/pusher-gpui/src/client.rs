@@ -7,6 +7,24 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_millis(800);
+/// Connecting to a daemon that is not accepting (a full backlog) blocks for ever.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// `UnixStream::connect` with a limit. The attempt runs on its own thread; one
+/// that never gets through is abandoned and ends with the daemon or the kernel.
+pub fn connect_within(path: &std::path::Path, limit: Duration) -> std::io::Result<UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = path.to_owned();
+    std::thread::Builder::new()
+        .name("pusher-connect".into())
+        .spawn(move || {
+            let _ = tx.send(UnixStream::connect(target));
+        })?;
+    match rx.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the local service did not accept the connection")),
+    }
+}
 
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -63,7 +81,7 @@ impl DaemonClient {
     /// A model CLI listing can take seconds; the default timeout is for pings.
     pub fn request_timeout(&self, line: &str, timeout: Duration) -> Result<String, String> {
         let mut stream =
-            UnixStream::connect(&self.socket_path).map_err(|e| format!("connect: {e}"))?;
+            connect_within(&self.socket_path, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         stream
@@ -130,6 +148,54 @@ pub fn parse_reply(reply: &str) -> Result<serde_json::Value, String> {
     match reply.strip_prefix("error: ") {
         Some(reason) => Err(reason.to_owned()),
         None => Err(format!("unexpected reply: {}", reply.chars().take(120).collect::<String>())),
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_socket_nobody_listens_on_fails_at_once_with_a_connect_error() {
+        let dir = std::env::temp_dir().join(crate::engram::new_operation_id());
+        std::fs::create_dir(&dir).unwrap();
+        let client = DaemonClient::for_data_dir(dir.clone());
+        let started = Instant::now();
+        let err = client.request("ping").unwrap_err();
+        assert!(err.starts_with("connect:"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!client.ping());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_never_accepts_cannot_hold_a_caller_past_the_limit() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(crate::engram::new_operation_id());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pusherd.sock");
+        let _listener = UnixListener::bind(&path).unwrap(); // never accepts
+        // Fill the accept queue; the next connect would block for ever.
+        let mut held = Vec::new();
+        let filled = Instant::now();
+        loop {
+            match connect_within(&path, Duration::from_millis(150)) {
+                Ok(stream) => held.push(stream),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+                    break;
+                }
+            }
+            assert!(held.len() < 5_000 && filled.elapsed() < Duration::from_secs(30), "the queue never filled");
+        }
+        let started = Instant::now();
+        let client = DaemonClient::for_data_dir(dir.clone());
+        let err = client.request("ping").unwrap_err();
+        assert!(err.contains("did not accept"), "{err}");
+        assert!(started.elapsed() < CONNECT_TIMEOUT + Duration::from_millis(700), "returned in {:?}", started.elapsed());
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

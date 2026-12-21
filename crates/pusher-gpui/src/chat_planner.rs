@@ -32,7 +32,7 @@ impl PusherApp {
     fn say(&mut self, sid: u64, text: String) {
         self.store.push(sid, false, &text, now_secs());
         if self.current == sid {
-            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now(), card: None });
+            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now(), card: None, parsed: Default::default() });
         }
     }
 

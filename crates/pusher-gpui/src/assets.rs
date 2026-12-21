@@ -93,6 +93,7 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        crate::frame_log::asset_loaded(path);
         Ok(FILES
             .iter()
             .find(|(name, _)| *name == path)

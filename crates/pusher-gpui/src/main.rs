@@ -12,7 +12,9 @@ mod daemon_launch;
 mod decisions;
 mod engram;
 mod flow_model;
+mod frame_log;
 mod outbox;
+mod persist;
 mod studio;
 mod thumbs;
 mod chat_search;
@@ -125,6 +127,25 @@ pub struct Message {
     born: Instant,
     /// The agent's activity cards that came with this reply.
     card: Option<serde_json::Value>,
+    /// What rendering needs from `text` and `card`, worked out once.
+    parsed: std::cell::OnceCell<Parsed>,
+}
+
+/// A message read once: the transcript is drawn every frame, the text and card
+/// only change when a new message is made.
+#[derive(Default)]
+pub struct Parsed {
+    pub card: Option<agent_model::Card>,
+    pub blocks: Vec<agent_model::Block>,
+}
+
+impl Message {
+    pub fn parsed(&self) -> &Parsed {
+        self.parsed.get_or_init(|| Parsed {
+            card: self.card.as_ref().and_then(agent_model::parse_card),
+            blocks: if self.from_user { Vec::new() } else { agent_model::parse_blocks(self.text.as_ref()) },
+        })
+    }
 }
 
 /// The one real job this UI can queue on pusherd.
@@ -189,6 +210,7 @@ pub struct PusherApp {
     page: Page,
     page_since: Instant,
     first_frame: bool,
+    activation_watched: bool,
     nav: Tween,
     tweens: HashMap<SharedString, Tween>,
     messages: Vec<Message>,
@@ -211,7 +233,9 @@ pub struct PusherApp {
     settings_open: bool,
     settings_gear_focus: FocusHandle,
     settings_close_focus: FocusHandle,
-    appearance_save_failed: bool,
+    /// Preferences are written in the background; this says the last write failed.
+    appearance_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    appearance_saver: persist::Saver<appearance::Appearance>,
     channel_schedule: channel_schedule::ChannelSchedule,
     decisions: decisions::Decisions,
     studio: studio::Studio,
@@ -251,14 +275,26 @@ impl PusherApp {
         let client = DaemonClient::from_env().for_workspace(active.id, active.root.clone());
         let library = client.root.join("media");
         let now = Instant::now();
-        let mut store = Store::load(client.local_dir().join("ui-sessions.json"));
-        let current = store
-            .ordered_ids()
-            .first()
-            .copied()
-            .unwrap_or_else(|| store.create(GREETING, now_secs()));
-        let messages = Self::load_messages(&store, current, now);
+        // The history is read in the background (it grows without bound); until it
+        // arrives the chat shows the greeting and `submit` waits.
+        let history_path = client.local_dir().join("ui-sessions.json");
+        let store = Store::loading(history_path.clone());
+        let current = 0;
+        let messages = vec![Message {
+            from_user: false,
+            text: GREETING.into(),
+            born: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            card: None,
+            parsed: Default::default(),
+        }];
         let appearance_path = client.data_dir().join("appearance.conf");
+        let appearance_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let appearance_saver = {
+            let (path, failed) = (appearance_path.clone(), appearance_failed.clone());
+            persist::Saver::new(Duration::from_millis(200), Duration::from_secs(1), move |settings: appearance::Appearance| {
+                failed.store(settings.save(&path).is_err(), std::sync::atomic::Ordering::Relaxed);
+            })
+        };
         let channel_schedule = channel_schedule::ChannelSchedule::new(cx);
         let decisions = decisions::Decisions::new(cx, &client);
         let studio = studio::Studio::new(cx);
@@ -268,6 +304,7 @@ impl PusherApp {
             page: Page::Chat,
             page_since: now,
             first_frame: true,
+            activation_watched: false,
             nav: Tween::new(0.0, now, Duration::from_millis(340)),
             tweens: HashMap::new(),
             messages,
@@ -290,7 +327,8 @@ impl PusherApp {
             settings_open: std::env::var("PUSHER_START_PAGE").as_deref() == Ok("settings"),
             settings_gear_focus: cx.focus_handle().tab_stop(true),
             settings_close_focus: cx.focus_handle().tab_stop(true),
-            appearance_save_failed: false,
+            appearance_save_failed: appearance_failed,
+            appearance_saver,
             channel_schedule,
             decisions,
             studio,
@@ -375,7 +413,21 @@ impl PusherApp {
         })
         .detach();
 
+        app.decisions_count_queue(cx);
         Self::start_decisions_tick(cx);
+        if let Some(every) = frame_log::tour_interval() {
+            cx.spawn(async move |this, cx| {
+                for page in RAIL.into_iter().chain([Page::Chat]) {
+                    cx.background_executor().timer(every).await;
+                    eprintln!("[tour] opening {}", page.label());
+                    if this.update(cx, |app, cx| app.go(page, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        frame_log::watch(cx, |app: &PusherApp| app.page.label().to_owned());
         // For checking a page without clicking: PUSHER_START_PAGE=flow|models|decisions|calendar|posts|accounts|workspace.
         let start = match std::env::var("PUSHER_START_PAGE").ok().as_deref() {
             Some("flow") => Some(Page::Studio),
@@ -396,7 +448,11 @@ impl PusherApp {
         Self::studio_demo_open(cx);
         Self::start_thumb_tick(cx);
         Self::start_overview_tick(cx);
-        app.agent_resume(cx);
+        cx.spawn(async move |this, cx| {
+            let sessions = cx.background_executor().spawn(async move { Store::read(&history_path) }).await;
+            let _ = this.update(cx, |app, cx| app.history_loaded(sessions, cx));
+        })
+        .detach();
         if std::env::var_os("PUSHER_OPEN_MEDIA").is_some() {
             app.toggle_media(cx);
         }
@@ -418,10 +474,27 @@ impl PusherApp {
                         text: m.text.clone().into(),
                         born,
                         card: m.card.clone(),
+                        parsed: Default::default(),
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The saved chats arrived: open the newest one, or start the first.
+    fn history_loaded(&mut self, sessions: Vec<store::ChatSession>, cx: &mut Context<Self>) {
+        self.store.finish_load(sessions);
+        let id = self
+            .store
+            .ordered_ids()
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.store.create(GREETING, now_secs()));
+        self.current = id;
+        self.messages = Self::load_messages(&self.store, id, Instant::now());
+        self.chat_scroll.scroll_to_bottom();
+        self.agent_resume(cx);
+        cx.notify();
     }
 
     fn push_notice(&mut self, icon: &'static str, hue: u32, title: &str, body: String) {
@@ -456,6 +529,9 @@ impl PusherApp {
     }
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_loading() {
+            return;
+        }
         self.rename = None;
         self.search.clear();
         let id = self.store.create(GREETING, now_secs());
@@ -559,7 +635,7 @@ impl PusherApp {
 
     fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.input.trim().to_string();
-        if self.typing || (text.is_empty() && self.media.selected.is_empty()) {
+        if self.store.is_loading() || self.typing || (text.is_empty() && self.media.selected.is_empty()) {
             return;
         }
         // The files go to the agent as attachments; the transcript only names them.
@@ -578,6 +654,7 @@ impl PusherApp {
             text: shown.into(),
             born: Instant::now(),
             card: None,
+            parsed: Default::default(),
         });
         self.input.clear();
         self.typing = true;
@@ -1194,7 +1271,7 @@ impl PusherApp {
 
     fn apply_appearance(&mut self, settings: appearance::Appearance, cx: &mut Context<Self>) {
         self.appearance = settings;
-        self.appearance_save_failed = settings.save(&self.appearance_path).is_err();
+        self.appearance_saver.submit(settings);
         cx.notify();
     }
 
@@ -1263,7 +1340,7 @@ impl PusherApp {
             ))
             .child(Self::control("reset-appearance", "Restore defaults")
                 .on_click(cx.listener(|a, _, _, c| a.apply_appearance(Default::default(), c)))))
-            .children(self.appearance_save_failed.then(|| {
+            .children(self.appearance_save_failed.load(std::sync::atomic::Ordering::Relaxed).then(|| {
                 div().text_size(px(12.0)).text_color(rgb(tokens::PEACH))
                     .child("Applied for this run, but could not save appearance.")
             }))
@@ -1363,6 +1440,7 @@ impl PusherApp {
 impl Render for PusherApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
+        let _timer = frame_log::RenderTimer::start(self.page.label());
         // Loading fonts and opening the native window must not consume the reveal.
         if std::mem::take(&mut self.first_frame) {
             self.page_since = now;
@@ -1380,6 +1458,11 @@ impl Render for PusherApp {
         let canvas_alpha = (255_u16 * u16::from(100 - transparency) / 100) as u8;
         ui::set_reduced_motion(!self.appearance.animations || cx.reduce_motion()
             || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1"));
+        if !std::mem::replace(&mut self.activation_watched, true) {
+            // Repaint when the window comes to the front or goes behind.
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+        }
+        ui::set_backdrop_paused(!window.is_window_active());
         let focused = self.input_focus.is_focused(window);
         self.set_tween("chat-focus", if focused { 1.0 } else { 0.0 }, now);
         self.set_tween("notif-open", if self.notif_open { 1.0 } else { 0.0 }, now);
@@ -1515,5 +1598,37 @@ mod navigation_tests {
     fn decisions_have_their_own_workspace_scoped_destination() {
         assert!(RAIL.contains(&Page::Decisions));
         assert_ne!(Page::Decisions.rail_index(), Page::Workspace.rail_index());
+    }
+}
+
+#[cfg(test)]
+mod message_cache_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn message(from_user: bool, text: &str, card: Option<serde_json::Value>) -> Message {
+        Message { from_user, text: text.to_owned().into(), born: Instant::now(), card, parsed: Default::default() }
+    }
+
+    #[test]
+    fn an_agent_message_is_read_once_and_matches_a_direct_read() {
+        let card = json!({"job": 7, "elapsed": 2.5, "steps": []});
+        let m = message(false, "# Title\n\nSome text\n- one\n- two", Some(card.clone()));
+        let first = m.parsed();
+        assert!(std::ptr::eq(first, m.parsed()), "the second call returns the same read");
+        assert_eq!(first.blocks, agent_model::parse_blocks("# Title\n\nSome text\n- one\n- two"));
+        let parsed = first.card.as_ref().expect("the card is read");
+        assert_eq!((parsed.job, parsed.elapsed), (7, 2.5));
+    }
+
+    #[test]
+    fn user_messages_and_plain_replies_carry_no_card_and_user_text_is_not_split() {
+        let user = message(true, "- not a list, just what I typed", None);
+        assert!(user.parsed().blocks.is_empty() && user.parsed().card.is_none());
+        let plain = message(false, "ok", None);
+        assert!(plain.parsed().card.is_none());
+        assert_eq!(plain.parsed().blocks.len(), 1);
+        let broken = message(false, "x", Some(json!({"steps": "nope"})));
+        assert!(broken.parsed().card.is_none(), "a card without a job is ignored, not a crash");
     }
 }

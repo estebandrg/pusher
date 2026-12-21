@@ -41,7 +41,8 @@ impl PusherApp {
             [first, rest @ ..] if !first.from_user && crate::is_greeting(first.text.as_ref()) => rest,
             messages => messages,
         };
-        let fresh = messages.is_empty() && !self.typing;
+        // While the saved chats are still being read the transcript is blank, not "new".
+        let fresh = messages.is_empty() && !self.typing && !self.store.is_loading();
         let mut rows: Vec<AnyElement> = Vec::new();
         for m in messages {
             rows.push(self.message_row(m, cx));

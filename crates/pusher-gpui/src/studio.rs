@@ -71,6 +71,8 @@ pub(crate) struct Studio {
     thumbs: HashMap<std::path::PathBuf, preview_pages::Thumb>,
     thumbing: bool,
     media_selected: Option<std::path::PathBuf>,
+    /// How many library tiles the Media tab draws.
+    media_shown: usize,
     board: Vec<BoardColumn>,
     accounts: Vec<AccountView>,
     available_accounts: Vec<AccountView>,
@@ -146,6 +148,7 @@ impl Studio {
             usage: vec![],
             thumbs: HashMap::new(),
             thumbing: false,
+            media_shown: crate::studio::preview_pages::MEDIA_PAGE,
             media_selected: dev_var("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
             board: vec![],
             accounts: vec![],
@@ -211,6 +214,24 @@ impl Studio {
     fn selected_template(&self) -> Option<&TemplateView> {
         self.selected.and_then(|id| self.templates.iter().find(|t| t.id == id)).or_else(|| self.templates.first())
     }
+}
+
+/// How a reload that asked `total` questions ended.
+#[derive(Debug, PartialEq)]
+enum Gathered {
+    Offline,
+    Failed(String),
+    /// Something arrived; `missing` says what did not.
+    Ready { missing: Option<String> },
+}
+
+fn gathered(failed: &[(&'static str, String)], total: usize) -> Gathered {
+    let Some((_, first)) = failed.first() else { return Gathered::Ready { missing: None } };
+    if failed.len() >= total {
+        return if failed.iter().any(|(_, e)| e.starts_with("connect")) { Gathered::Offline } else { Gathered::Failed(first.clone()) };
+    }
+    let names: Vec<&str> = failed.iter().map(|(n, _)| *n).collect();
+    Gathered::Ready { missing: Some(format!("Could not load {}: {first}. Open the page again to retry.", names.join(", "))) }
 }
 
 fn tone_hue(t: Tone) -> u32 {
@@ -280,49 +301,75 @@ impl PusherApp {
         let client = self.client.clone();
         let days = self.studio.usage_days;
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let since = crate::studio::now_secs() - days * 86_400;
-                    let models = client.call("models.get", &json!({}), SHORT)?;
-                    let templates = client.call("template.list", &json!({}), SHORT)?;
-                    let variants = client.call("variants.list", &json!({}), SHORT)?;
-                    let usage = client.call("usage.summary", &json!({ "since": since }), SHORT)?;
-                    let offset = i64::from(jiff::Zoned::now().offset().seconds());
-                    let daily = client.call("usage.daily", &json!({ "since": crate::studio::now_secs() - 14 * 86_400, "offset": offset }), SHORT)?;
-                    let accounts = client.call("account.list", &json!({}), SHORT)?;
-                    let global = client.global_accounts()?;
-                    let board = client.call("board.get", &json!({}), SHORT)?;
-                    Ok::<_, String>((models, templates, variants, usage, daily, accounts, global, board))
-                })
-                .await;
+            // Every read goes out at once, so the page waits for the slowest
+            // one instead of the sum of all of them, and what arrives is kept
+            // even when another read fails.
+            let since = crate::studio::now_secs() - days * 86_400;
+            let offset = i64::from(jiff::Zoned::now().offset().seconds());
+            let ask = |name: &'static str, body: Value| {
+                let client = client.clone();
+                cx.background_executor().spawn(async move { client.call(name, &body, SHORT) })
+            };
+            let models = ask("models.get", json!({}));
+            let templates = ask("template.list", json!({}));
+            let variants = ask("variants.list", json!({}));
+            let usage = ask("usage.summary", json!({ "since": since }));
+            let daily = ask("usage.daily", json!({ "since": crate::studio::now_secs() - 14 * 86_400, "offset": offset }));
+            let accounts = ask("account.list", json!({}));
+            let global = cx.background_executor().spawn({
+                let client = client.clone();
+                async move { client.global_accounts() }
+            });
+            let board = ask("board.get", json!({}));
+            let (models, templates, variants, usage, daily, accounts, global, board) =
+                (models.await, templates.await, variants.await, usage.await, daily.await, accounts.await, global.await, board.await);
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.studio;
-                match result {
-                    Ok((models, templates, variants, usage, daily, accounts, global, board)) => {
-                        s.roles = parse_roles(&models);
-                        s.providers = parse_providers(&models);
-                        s.assignments = parse_assignments(&models);
-                        s.templates = parse_templates(&templates);
-                        s.variants = parse_variants(&variants);
-                        s.usage = parse_usage(&usage);
-                        s.daily = parse_daily(&daily);
-                        s.accounts = parse_accounts(&accounts);
-                        s.available_accounts = parse_accounts(&global).into_iter()
-                            .filter(|a| !s.accounts.iter().any(|linked| linked.id == a.id))
-                            .collect();
-                        s.board = parse_board(&board);
-                        for (i, (role, _)) in s.roles.iter().enumerate().take(3) {
-                            if let (Some(a), false) = (s.assignments.iter().find(|a| &a.role == role), s.model_dirty[i]) {
-                                s.model_text[i] = a.model.clone();
-                                s.model_provider[i] = a.provider.clone();
-                            }
+                let mut failed: Vec<(&'static str, String)> = Vec::new();
+                fn keep<T>(failed: &mut Vec<(&'static str, String)>, name: &'static str, reply: Result<Value, String>, parse: impl FnOnce(&Value) -> T) -> Option<T> {
+                    match reply {
+                        Ok(v) => Some(parse(&v)),
+                        Err(e) => {
+                            failed.push((name, e));
+                            None
                         }
-                        s.load = Load::Ready;
-                        s.loaded_at = Some(Instant::now());
                     }
-                    Err(e) if e.starts_with("connect") => s.load = Load::Offline,
-                    Err(e) => s.load = Load::Failed(e),
+                }
+                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v))) {
+                    (s.roles, s.providers, s.assignments) = m;
+                }
+                if let Some(t) = keep(&mut failed, "templates", templates, parse_templates) { s.templates = t; }
+                if let Some(v) = keep(&mut failed, "variants", variants, parse_variants) { s.variants = v; }
+                if let Some(u) = keep(&mut failed, "usage", usage, parse_usage) { s.usage = u; }
+                if let Some(d) = keep(&mut failed, "daily usage", daily, parse_daily) { s.daily = d; }
+                let linked = keep(&mut failed, "accounts", accounts, parse_accounts);
+                let all = keep(&mut failed, "all accounts", global, parse_accounts);
+                if let Some(linked) = linked {
+                    s.accounts = linked;
+                }
+                if let Some(all) = all {
+                    s.available_accounts = all.into_iter().filter(|a| !s.accounts.iter().any(|linked| linked.id == a.id)).collect();
+                }
+                if let Some(b) = keep(&mut failed, "board", board, parse_board) { s.board = b; }
+                for (i, (role, _)) in s.roles.iter().enumerate().take(3) {
+                    if let (Some(a), false) = (s.assignments.iter().find(|a| &a.role == role), s.model_dirty[i]) {
+                        s.model_text[i] = a.model.clone();
+                        s.model_provider[i] = a.provider.clone();
+                    }
+                }
+                match gathered(&failed, 8) {
+                    Gathered::Offline => s.load = Load::Offline,
+                    Gathered::Failed(e) => s.load = Load::Failed(e),
+                    Gathered::Ready { missing } => {
+                        s.load = Load::Ready;
+                        // A partial page is shown, and the next visit asks again.
+                        s.loaded_at = missing.is_none().then(Instant::now);
+                        match missing {
+                            Some(text) => s.message = Some((Tone::Bad, text)),
+                            None if s.message.as_ref().is_some_and(|(_, t)| t.starts_with("Could not load ")) => s.message = None,
+                            None => {}
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -926,5 +973,32 @@ impl PusherApp {
         self.studio.media_selected = Some(path);
         self.go(Page::Studio, cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::*;
+
+    fn fail(name: &'static str, e: &str) -> (&'static str, String) {
+        (name, e.to_owned())
+    }
+
+    #[test]
+    fn nothing_failing_is_a_clean_load() {
+        assert_eq!(gathered(&[], 8), Gathered::Ready { missing: None });
+    }
+
+    #[test]
+    fn some_failures_keep_the_page_and_name_what_is_missing() {
+        let got = gathered(&[fail("usage", "timed out"), fail("board", "read: timed out")], 8);
+        assert_eq!(got, Gathered::Ready { missing: Some("Could not load usage, board: timed out. Open the page again to retry.".into()) });
+    }
+
+    #[test]
+    fn every_read_failing_is_offline_or_failed() {
+        let all = |e: &str| (0..8).map(|_| fail("x", e)).collect::<Vec<_>>();
+        assert_eq!(gathered(&all("connect: No such file"), 8), Gathered::Offline);
+        assert_eq!(gathered(&all("boom"), 8), Gathered::Failed("boom".into()));
     }
 }

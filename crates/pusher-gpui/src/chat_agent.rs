@@ -82,7 +82,7 @@ impl PusherApp {
     fn say_card(&mut self, sid: u64, text: String, card: Option<serde_json::Value>) {
         self.store.push_card(sid, false, &text, card.clone(), now_secs());
         if self.current == sid {
-            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now(), card });
+            self.messages.push(Message { from_user: false, text: text.into(), born: Instant::now(), card, parsed: Default::default() });
         }
     }
 
@@ -260,7 +260,7 @@ impl PusherApp {
             collect(&r.run.steps);
         }
         for m in &self.messages {
-            if let Some(card) = m.card.as_ref().and_then(am::parse_card) {
+            if let Some(card) = m.parsed().card.as_ref() {
                 collect(&card.steps);
             }
         }
@@ -294,12 +294,12 @@ impl PusherApp {
     /// and make the preview frames of its finished videos.
     pub(crate) fn agent_resume(&mut self, cx: &mut Context<Self>) {
         let sid = self.current;
-        let card = self.messages.iter().rev().find_map(|m| m.card.as_ref().and_then(am::parse_card));
+        let card = self.messages.iter().rev().find_map(|m| m.parsed().card.as_ref());
         if let Some(card) = card.filter(|c| am::steps_pending(&c.steps)) {
             if self.chat_agent.runs.get(&sid).is_none_or(|r| r.job != Some(card.job)) {
                 let mut r = AgentRun::new();
                 r.job = Some(card.job);
-                r.run = Run { state: RunState::Done, reply: None, error: None, steps: card.steps };
+                r.run = Run { state: RunState::Done, reply: None, error: None, steps: card.steps.clone() };
                 r.finished_after = Some(Duration::from_secs_f32(card.elapsed.max(0.0)));
                 r.observe();
                 self.chat_agent.runs.insert(sid, r);

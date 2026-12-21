@@ -363,6 +363,7 @@ mod tests {
         let mut first = history(&client);
         first.create("App A", 10);
         first.save();
+        first.flush();
         second.remember(&client).unwrap();
         assert_eq!(Space::restore(&client), second);
         let other = client.for_workspace(second.id, second.root.clone());

@@ -56,9 +56,10 @@ pub fn start(data_dir: &Path) -> Result<(), String> {
     // A slow daemon can miss a ping while initializing. Never start a
     // competing process if its socket is accepting connections.
     use std::io::ErrorKind;
-    match std::os::unix::net::UnixStream::connect(data_dir.join("pusherd.sock")) {
+    match crate::client::connect_within(&data_dir.join("pusherd.sock"), crate::client::CONNECT_TIMEOUT) {
         Ok(_) => return Ok(()),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+        Err(e) if e.kind() == ErrorKind::TimedOut => return Err("The local service is running but not answering. Wait a moment or restart pusherd.".into()),
         Err(e) => return Err(format!("Cannot reach the local daemon: {e}")),
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this app: {e}"))?;

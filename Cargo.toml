@@ -7,3 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "UNLICENSED"
 publish = false
+
+# Dependencies (GPUI, resvg, wgpu, cosmic-text) are unusably slow at opt-level 0:
+# SVG rasterization and font loading froze the window for seconds in debug builds.
+# Our own crates stay at opt-level 0 so debugging is unchanged.
+[profile.dev.package."*"]
+opt-level = 3

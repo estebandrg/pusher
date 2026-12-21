@@ -1,8 +1,12 @@
 //! Local media drawer and composer references.
 
 use crate::{PusherApp, media, tokens, ui};
-use gpui::{ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{uniform_list, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, Stateful, Window, div, prelude::*, px, rgb};
 use std::path::{Path, PathBuf};
+
+/// Height and spacing of a library row, in pixels.
+const ROW_H: f32 = 72.0;
+const ROW_GAP: f32 = 8.0;
 
 pub(crate) struct MediaDrawer {
     pub open: bool,
@@ -180,50 +184,59 @@ impl PusherApp {
         cx.notify();
     }
 
+    /// One library row. Rows are all this tall, which is what lets the list
+    /// draw only the ones on screen.
+    fn media_row(&self, path: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
+        let name = label(path);
+        let position = self.media.selected.iter().position(|item| item == path);
+        let (icon, hue) = kind_of(path);
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("file").to_uppercase();
+        let id: gpui::SharedString = path.to_string_lossy().into_owned().into();
+        let path = path.to_path_buf();
+        let preview = if matches!(icon, "image" | "video") {
+            self.media_picture(&path, gpui::ObjectFit::Cover, false)
+        } else {
+            ui::icon_tile(icon, 48.0, hue).into_any_element()
+        };
+        div().id(id).flex_none().h(px(ROW_H)).flex().items_center().gap_2().p_2()
+            .rounded(px(12.0)).border_1().cursor_pointer()
+            .border_color(tokens::hex_a(tokens::ACCENT, if position.is_some() { 0xb0 } else { 0x22 }))
+            .bg(if position.is_some() { ui::wash(0x41192e, 0x211520) } else { ui::wash(0x221a25, 0x141017) })
+            .hover(|s| s.border_color(rgb(tokens::ACCENT)))
+            .child(div().flex_none().w(px(72.)).h(px(54.)).rounded(px(9.)).overflow_hidden()
+                .flex().items_center().justify_center().child(preview))
+            .child(div().flex().flex_col().min_w_0().flex_1().gap_1()
+                .child(div().truncate().text_size(px(12.5)).child(name))
+                .child(div().flex().items_center().gap_1()
+                    .child(ui::icon(icon, 12., rgb(hue)))
+                    .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext))))
+            .child(div().flex().flex_none().items_center().justify_center()
+                .size(px(20.0)).rounded_full().border_1()
+                .border_color(tokens::hex_a(tokens::TEXT, 0x42))
+                .bg(tokens::hex_a(tokens::ACCENT, if position.is_some() { 255 } else { 0 }))
+                .text_color(rgb(tokens::BG)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD)
+                .children(position.map(|index| (index + 1).to_string())))
+            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                if let Some(index) = app.media.selected.iter().position(|p| p == &path) {
+                    app.media.selected.remove(index);
+                } else {
+                    app.media.selected.push(path.clone());
+                }
+                cx.notify();
+            }))
+    }
+
     pub(crate) fn media_drawer(&self, cx: &mut Context<Self>) -> Div {
         let filter = self.media.query.trim();
-        let rows = self.media.entries.iter().filter_map(|path| {
-            let name = label(path);
-            if !media::matches_query(path, filter) {
-                return None;
-            }
-            let position = self.media.selected.iter().position(|item| item == path);
-            let (icon, hue) = kind_of(path);
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("file").to_uppercase();
-            let id: gpui::SharedString = path.to_string_lossy().into_owned().into();
-            let path = path.clone();
-            let preview = if matches!(icon, "image" | "video") {
-                self.media_picture(&path, gpui::ObjectFit::Cover, false)
-            } else {
-                ui::icon_tile(icon, 48.0, hue).into_any_element()
-            };
-            Some(div().id(id).flex_none().flex().items_center().gap_2().p_2()
-                .rounded(px(12.0)).border_1().cursor_pointer()
-                .border_color(tokens::hex_a(tokens::ACCENT, if position.is_some() { 0xb0 } else { 0x22 }))
-                .bg(if position.is_some() { ui::wash(0x41192e, 0x211520) } else { ui::wash(0x221a25, 0x141017) })
-                .hover(|s| s.border_color(rgb(tokens::ACCENT)))
-                .child(div().flex_none().w(px(72.)).h(px(54.)).rounded(px(9.)).overflow_hidden()
-                    .flex().items_center().justify_center().child(preview))
-                .child(div().flex().flex_col().min_w_0().flex_1().gap_1()
-                    .child(div().truncate().text_size(px(12.5)).child(name))
-                                    .child(div().flex().items_center().gap_1()
-                        .child(ui::icon(icon, 12., rgb(hue)))
-                        .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext))))
-                .child(div().flex().flex_none().items_center().justify_center()
-                    .size(px(20.0)).rounded_full().border_1()
-                    .border_color(tokens::hex_a(tokens::TEXT, 0x42))
-                    .bg(tokens::hex_a(tokens::ACCENT, if position.is_some() { 255 } else { 0 }))
-                    .text_color(rgb(tokens::BG)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD)
-                    .children(position.map(|index| (index + 1).to_string())))
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    if let Some(index) = app.media.selected.iter().position(|p| p == &path) {
-                        app.media.selected.remove(index);
-                    } else {
-                        app.media.selected.push(path.clone());
-                    }
-                    cx.notify();
-                })))
-        }).collect::<Vec<_>>();
+        let shown = self.media.entries.iter().filter(|path| media::matches_query(path, filter)).count();
+        // Only the rows in view are built, however long the library is.
+        let rows = uniform_list("media-list", shown, cx.processor(|app: &mut PusherApp, range: std::ops::Range<usize>, _window, cx| {
+            let filter = app.media.query.trim().to_owned();
+            let visible: Vec<PathBuf> = app.media.entries.iter()
+                .filter(|path| media::matches_query(path, &filter))
+                .skip(range.start).take(range.len()).cloned().collect();
+            visible.iter().map(|path| div().pb(px(ROW_GAP)).child(app.media_row(path, cx))).collect()
+        })).flex_1().min_h_0();
         let empty = if self.media.busy { "Loading local media…" }
             else if !filter.is_empty() { "No matching media." }
             else { "Import videos, photos or audio to start your library." };
@@ -247,11 +260,10 @@ impl PusherApp {
                 .on_key_down(cx.listener(Self::on_media_search))
                 .child(ui::icon("search", 15.0, tokens::muted(0.6)))
                 .child(div().min_w_0().flex_1().truncate().child(query)))
-            .child(div().id("media-list").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
-                .children(rows.is_empty().then(|| ui::glass_card().p_3().flex().flex_col()
-                    .items_center().gap_2().child(crate::postcards::film())
-                    .child(div().text_color(tokens::muted(0.78)).child(empty))))
-                .children(rows))
+            .children((shown == 0).then(|| ui::glass_card().p_3().flex().flex_col()
+                .items_center().gap_2().child(crate::postcards::film())
+                .child(div().text_color(tokens::muted(0.78)).child(empty))))
+            .children((shown > 0).then_some(rows))
             .children((!self.media.status.is_empty()).then(|| div().id("media-status").max_h(px(72.0))
                 .overflow_y_scroll().text_color(tokens::muted(0.7)).child(self.media.status.clone())))
             .child(div().flex_none().flex().items_center().flex_wrap().gap_2()

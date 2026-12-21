@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::SystemTime;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -117,15 +117,44 @@ fn duration_label(seconds: f64) -> String {
     else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// A hung or very slow probe must not hold a worker thread for ever.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Run `command` with no stdin and collect its output, killing it when it has
+/// not finished within `limit` (the error kind is `TimedOut`).
+pub(crate) fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Read both pipes while waiting so a chatty child cannot fill them and stall.
+    let mut out = child.stdout.take().map(|mut p| std::thread::spawn(move || { let mut b = Vec::new(); let _ = p.read_to_end(&mut b); b }));
+    let mut err = child.stderr.take().map(|mut p| std::thread::spawn(move || { let mut b = Vec::new(); let _ = p.read_to_end(&mut b); b }));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{:?} did not finish within {} s", command.get_program(), limit.as_secs_f32())));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let collect = |handle: &mut Option<std::thread::JoinHandle<Vec<u8>>>| handle.take().and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(Output { status, stdout: collect(&mut out), stderr: collect(&mut err) })
+}
+
 fn clip_timing(path: &Path, kind: Kind) -> io::Result<(f64, bool)> {
     if matches!(kind, Kind::Image) {
         return Ok((2.0, false));
     }
     // Absolute local paths cannot be interpreted as ffprobe options or URLs.
-    let output = Command::new("ffprobe")
+    let mut probe = Command::new("ffprobe");
+    probe
         .args(["-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "default=nw=1"])
-        .arg(fs::canonicalize(path)?)
-        .output()?;
+        .arg(fs::canonicalize(path)?);
+    let output = output_within(probe, PROBE_TIMEOUT)?;
     let info = String::from_utf8_lossy(&output.stdout);
     let has_video = info.lines().any(|line| line == "codec_type=video");
     let has_audio = info.lines().any(|line| line == "codec_type=audio");
@@ -392,5 +421,40 @@ mod recent_tests {
         assert_eq!(recent_paths(&paths), [paths[1].clone(),paths[3].clone()]);
         assert_eq!(duration_label(75.2), "1:15");
         assert_eq!(duration_label(3605.), "1:00:05");
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_finishes_returns_its_output_and_status() {
+        let mut ok = Command::new("echo");
+        ok.arg("hello");
+        let out = output_within(ok, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+        let failed = output_within(Command::new("false"), Duration::from_secs(5)).unwrap();
+        assert!(!failed.status.success());
+        assert!(output_within(Command::new("pusher-no-such-program"), Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_killed_at_the_limit() {
+        let mut hang = Command::new("sleep");
+        hang.arg("30");
+        let started = Instant::now();
+        let err = output_within(hang, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3), "it did not wait for the 30 s sleep");
+    }
+
+    #[test]
+    fn a_chatty_command_cannot_fill_its_pipe_and_stall() {
+        let mut chatty = Command::new("sh");
+        chatty.args(["-c", "head -c 400000 /dev/zero | tr '\\0' x"]);
+        let out = output_within(chatty, Duration::from_secs(10)).unwrap();
+        assert_eq!(out.stdout.len(), 400_000);
     }
 }

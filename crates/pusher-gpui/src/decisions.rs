@@ -76,7 +76,8 @@ pub(crate) struct Decisions {
 impl Decisions {
     pub(crate) fn new(cx: &mut Context<PusherApp>, client: &crate::client::DaemonClient) -> Self {
         let outbox = Outbox::new(client.local_dir().join("marketing-outbox.jsonl"));
-        let (queued, corrupt) = outbox.snapshot().map(|s| (s.pending.len(), s.corrupt)).unwrap_or((0, 0));
+        // The outbox is counted in the background (`decisions_count_queue`).
+        let (queued, corrupt) = (0, 0);
         Self {
             engram: Engram::for_workspace(&client.data_dir(), client.workspace).map_err(|e| e.to_string()),
             outbox,
@@ -449,10 +450,12 @@ impl PusherApp {
         d.form.status = Some((Tone::Info, "Saving…".into()));
         let outbox = Outbox::new(d.outbox.path().to_path_buf());
         let title = decision.title.clone();
+        let counter = outbox.clone();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let (outcome, queued) = cx
                 .background_executor()
                 .spawn(async move {
+                    let outcome = (|| {
                     // Durable first: a crash or a stopped Engram never loses it.
                     if let Err(e) = outbox.push(&decision) {
                         return Outcome::Local(e.to_string());
@@ -472,18 +475,38 @@ impl PusherApp {
                             Outcome::Rejected(e.to_string())
                         }
                     }
+                    })();
+                    // Counted here, not on the UI thread, which must not wait on the outbox lock.
+                    let queued = counter.snapshot().ok().map(|s| s.pending.len());
+                    (outcome, queued)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| app.decisions_saved(&title, outcome, cx));
+            let _ = this.update(cx, |app, cx| app.decisions_saved(&title, outcome, queued, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn decisions_saved(&mut self, title: &str, outcome: Outcome, cx: &mut Context<Self>) {
+    /// Count what waits in the outbox, off the UI thread.
+    pub(crate) fn decisions_count_queue(&mut self, cx: &mut Context<Self>) {
+        let outbox = self.decisions.outbox.clone();
+        cx.spawn(async move |this, cx| {
+            let counted = cx.background_executor().spawn(async move { outbox.snapshot().map(|s| (s.pending.len(), s.corrupt)) }).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Ok((queued, corrupt)) = counted {
+                    app.decisions.queued = queued;
+                    app.decisions.corrupt = corrupt;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn decisions_saved(&mut self, title: &str, outcome: Outcome, queued: Option<usize>, cx: &mut Context<Self>) {
         let d = &mut self.decisions;
         d.form.saving = false;
-        d.queued = d.outbox.snapshot().map(|s| s.pending.len()).unwrap_or(d.queued);
+        d.queued = queued.unwrap_or(d.queued);
         match outcome {
             Outcome::Saved | Outcome::Queued(_) => {
                 let saved = matches!(outcome, Outcome::Saved);
