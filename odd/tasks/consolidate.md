@@ -11,13 +11,14 @@ S5 "cuando lanzas la app, suele haber crash de espera apenas lo abris o cuando c
 S6 "Agarra todo y hace que funcione realmente." Daemon features without a GUI (campaigns, experiments) reachable from the app (agent tools and/or pages), no preview-only paths.
 
 ## Tasks
-T1 S1 — finish experiments: tests, docs, verify; commit on feat/experiments. route: parent/worker — commit: -
-T2 S3 — merge feat/experiments into feat/consolidate, resolve conflicts, full workspace tests. route: parent — commit: -
+T1 S1 — finish experiments: tests, docs, verify; commit on feat/experiments. route: worker + gentle-ai-verify (S1-S6 pass, 800 race rounds clean) + parent fix for cancelled status — commit: e489543, 609546b, 0f35b41, 47213de
+T2 S3 — merge feat/experiments into feat/consolidate, resolve conflicts, full workspace tests. route: parent — done: 53 core + 154 GUI + 230 daemon tests — commit: 9655580, 00e3583
 T3 S5 — move blocking work off the UI thread, loading states, RPC timeouts. route: worker — done: 6.7 s→<0.4 s measured (L9), 154 GUI tests — commit: f7555ad
-T4 S4 — daemon + core: network on accounts, per-network linking, publishing, profile and metrics for YouTube and Instagram behind one interface (design L7); fake-server tests. route: worker — commit: -
+T4 S4 — daemon + core: network on accounts, per-network linking, publishing, profile and metrics for YouTube and Instagram behind one interface (design L7, L8); fake-server tests. route: worker + gentle-ai-verify (every S4 sub-requirement met, TikTok differential clean, tokens 0600 and never logged) — commit: 27f9576
 T8 S4 — GUI: network picker in the add form, per-network key/link/publish flows, readiness messages; after T3. route: worker — commit: -
 T5 S2 — chat agent leftovers. route: inline — pages.rs copy already shipped in 34fbb33 (placeholder "Ask for a video, a template, variants or a schedule…", agent status line); GTK media picker on screen folded into T7 — commit: 34fbb33
 T6 S6 — campaigns and experiments reachable in the app. route: worker — commit: -
+T9 S4 — verifier advisories for T4: workspace unlink counts open slots by handle across networks (store/workspaces.rs:170) and metrics.overview merges same-handle accounts; trusted_url must parse the host, not match a string; regression tests the verifier listed (forged Instagram state does not burn the pending link, oauth files 0600/dir 0700, no secret in daemon stderr, media_server `//` and `%2f` paths 404, migration with slots whose account_id is NULL). route: worker — commit: -
 T7 S3 — end-to-end launch against the real daemon, on screen; docs. route: parent — commit: -
 
 ## Log
