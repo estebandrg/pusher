@@ -301,7 +301,7 @@ impl Store {
 
     /// Every handled occurrence of a campaign, by time.
     pub fn campaign_occurrences(&self, campaign: i64) -> rusqlite::Result<Vec<Occurrence>> {
-        let mut stmt = self.conn.prepare(&format!("SELECT {OCC_COLUMNS} FROM campaign_occurrences WHERE campaign_id = ?1 ORDER BY at, id"))?;
+        let mut stmt = self.conn.prepare(&format!("SELECT {OCC_COLUMNS} FROM campaign_occurrences WHERE campaign_id = ?1 ORDER BY local_date, local_time, id"))?;
         stmt.query_map([campaign], occurrence_from)?.collect()
     }
 }

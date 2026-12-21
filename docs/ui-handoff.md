@@ -64,6 +64,8 @@ Full contract: "Metrics" section of `docs/daemon-protocol.md`. The daemon collec
 
 ## 3. Campaigns
 
+> **Variant status `scheduling`** (all variant lists): a transient state while a variant is being composed into a slot (manual schedule, plan accept or a campaign). Show it as "Scheduling…", disable its actions, and refresh; it becomes `scheduled` or goes back to `approved` within seconds. `variant.set_status` refuses it ("This variant is being scheduled; try again in a moment.").
+
 Full contract: "Campaigns" section of `docs/daemon-protocol.md`. A campaign is a standing instruction ("every 2 days at 18:00 post a new variant of this template on these accounts"); the daemon turns it into slots by itself and the calendar shows them like any other slot. All commands are scoped: pass `workspace`.
 
 ### Commands

@@ -79,7 +79,8 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
-pub const VARIANT_STATUSES: [&str; 7] = ["draft", "approved", "discarded", "rendering", "ready", "scheduled", "published"];
+/// `scheduling` is transient: a caller of `schedule_variant` holds the variant while it composes the video.
+pub const VARIANT_STATUSES: [&str; 8] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "published"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -342,6 +343,27 @@ impl Store {
         if n == 1 { Ok(()) } else { Err("There is no such variant.".into()) }
     }
 
+    /// Take an approved, unscheduled variant for scheduling, atomically: only one caller can hold it.
+    /// Refused with the reason when it is not free.
+    pub fn reserve_variant(&self, id: i64) -> Result<(), String> {
+        let n = self.conn.execute("UPDATE variants SET status = 'scheduling' WHERE id = ?1 AND status = 'approved' AND slot_id IS NULL", [id]).map_err(|e| e.to_string())?;
+        if n == 1 {
+            return Ok(());
+        }
+        Err(match self.get_variant(id).map_err(|e| e.to_string())?.map(|v| v.status) {
+            None => "There is no such variant.".to_owned(),
+            Some(s) if s == "draft" => "Approve the variant first.".to_owned(),
+            Some(s) if s == "scheduling" => "This variant is already being scheduled.".to_owned(),
+            Some(s) => format!("This variant is {s}; only an approved one can be scheduled."),
+        })
+    }
+
+    /// Give back a reservation that did not end in a slot.
+    pub fn release_variant(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("UPDATE variants SET status = 'approved' WHERE id = ?1 AND status = 'scheduling' AND slot_id IS NULL", [id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// A variant follows its slot: planned -> scheduled, creating -> rendering,
     /// ready, published. A slot that will not happen (missed, failed, cancelled)
     /// frees the variant: it goes back to approved and can be scheduled again.
@@ -414,6 +436,8 @@ impl Store {
     /// A job still marked running or queued when the daemon starts was cut
     /// off; it fails with that reason and its template can be retried.
     pub fn recover_ai(&self, now: i64) -> rusqlite::Result<usize> {
+        // A variant held by a scheduling that died with the daemon is free again.
+        self.conn.execute("UPDATE variants SET status = 'approved' WHERE status = 'scheduling' AND slot_id IS NULL", [])?;
         self.conn.execute("UPDATE templates SET status = 'failed', error = 'Interrupted: pusherd stopped during the analysis.', updated_at = ?1 WHERE status = 'analyzing'", [now])?;
         self.conn.execute(
             "UPDATE ai_jobs SET state = 'failed', error = 'Interrupted: pusherd stopped before it finished.', updated_at = ?1 WHERE state IN ('queued', 'running')",

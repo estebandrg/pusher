@@ -392,20 +392,27 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
     let (variant, template, account, root) = {
         let st = lock(store);
         let v = st.get_variant(id).map_err(|e| e.to_string())?.filter(|_| st.owns(ws, Owned::Variant, id).unwrap_or(false)).ok_or("There is no such variant.")?;
-        if v.status != "approved" {
-            return Err(match v.status.as_str() {
-                "draft" => "Approve the variant first.".to_owned(),
-                other => format!("This variant is {other}; only an approved one can be scheduled."),
-            });
-        }
         let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
         let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
         if !st.is_linked(ws, a.id).map_err(|e| e.to_string())? {
             return Err(format!("{} is not linked to this workspace.", a.handle));
         }
         let w = st.get_workspace(ws).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
-        (v, t, a, workspace_root(&w)?)
+        let root = workspace_root(&w)?;
+        // The one caller that takes the variant composes it; anyone else is refused here.
+        st.reserve_variant(id)?;
+        (v, t, a, root)
     };
+    // Whatever happens next, the reservation is given back unless a slot took the variant.
+    struct Reservation<'a>(&'a Shared, i64, bool);
+    impl Drop for Reservation<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                let _ = lock(self.0).release_variant(self.1);
+            }
+        }
+    }
+    let mut reservation = Reservation(store, id, false);
     let pick = |key: &str| variant.brief[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut media: Vec<std::path::PathBuf> = pick("media").into_iter().map(Into::into).collect();
     if media.is_empty() {
@@ -413,7 +420,10 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
     }
     let dir = root;
     let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
-    std::fs::create_dir_all(dir.join("renders")).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::create_dir_all(dir.join("renders")) {
+        let _ = std::fs::remove_dir_all(&project);
+        return Err(e.to_string());
+    }
     let new = pusher_core::slots::NewSlot { account: account.handle.clone(), at, local_hour, title: variant.title.clone(), project_dir: project.clone(), output: dir.join("renders").join(format!("variant-{id}-{at}.mp4")) };
     let outcome = (|| -> Result<i64, String> {
         new.validate()?;
@@ -421,14 +431,23 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         let existing = st.list_slots().map_err(|e| e.to_string())?;
         pusher_core::slots::check_rules(&RULES, &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
         let slot = st.add_slot(ws, &new).map_err(|e| e.to_string())?;
-        if let Some(a) = &auto {
-            st.set_slot_auto_publish(slot, Some(a))?;
+        let linked = (|| {
+            if let Some(a) = &auto {
+                st.set_slot_auto_publish(slot, Some(a))?;
+            }
+            st.link_variant_slot(id, slot)
+        })();
+        if let Err(e) = linked {
+            let _ = st.transition_slot(slot, pusher_core::slots::SlotState::Cancelled, Some("The variant could not be linked."));
+            return Err(e);
         }
-        st.link_variant_slot(id, slot)?;
         Ok(slot)
     })();
     match outcome {
-        Ok(slot) => Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle})),
+        Ok(slot) => {
+            reservation.2 = true;
+            Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle}))
+        }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&project);
             Err(e)
@@ -678,6 +697,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     return Err("The owner can set draft, approved or discarded.".into());
                 }
                 mine(store, ws, Owned::Variant, int(o, "id")?, "There is no such variant.")?;
+                if lock(store).get_variant(int(o, "id")?).map_err(|e| e.to_string())?.is_some_and(|v| v.status == "scheduling") {
+                    return Err("This variant is being scheduled; try again in a moment.".into());
+                }
                 lock(store).set_variant_status(int(o, "id")?, status).map(|()| json!({}))
             }
             "usage.summary" => {

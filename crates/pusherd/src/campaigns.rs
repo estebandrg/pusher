@@ -193,9 +193,15 @@ fn recover_claims(store: &Shared, c: &Campaign) {
     }
 }
 
+/// The wall-clock date and time read as UTC: where an unresolvable local time sits on the calendar.
+fn nominal(date: &str, time: &str) -> i64 {
+    format!("{date}T{time}:00Z").parse::<jiff::Timestamp>().map(|t| t.as_second()).unwrap_or(0)
+}
+
 /// Handle one occurrence once: claim its row, then schedule or skip with a reason.
 fn handle(store: &Shared, c: &Campaign, occ: &Occ, now: i64) {
-    let (at, hour) = occ.at.clone().unwrap_or((0, 0));
+    // A local time that does not exist keeps its nominal instant (the wall clock read as UTC), not 0.
+    let (at, hour) = occ.at.clone().unwrap_or_else(|_| (nominal(&occ.date, &occ.time), 0));
     let row: Occurrence = {
         let st = lock(store);
         // Handled before (also by an earlier run of the daemon): nothing to do, and nothing written.
@@ -1466,5 +1472,129 @@ mod tests {
         // A workspace without campaigns says so.
         let other = lock(&e.s).create_workspace("Other", Some(&e.dir.join("o").to_string_lossy()), 1).unwrap();
         assert!(prompt_block(&lock(&e.s), other) == "(none)");
+    }
+
+    // Blocker B1: a variant is never scheduled twice, whoever races for it.
+    const ROUNDS: usize = 150;
+
+    /// Run `a` and `b` at the same moment on a fresh environment with one approved variant and
+    /// check that exactly one slot exists, linked to it, with its project on disk.
+    fn race(tag: &str, a: impl Fn(&Env, i64) + Sync, b: impl Fn(&Env, i64) + Sync) {
+        for round in 0..ROUNDS {
+            let e = env(tag, 1);
+            let v = variants(&e, "V", 1)[0];
+            let go = std::sync::Barrier::new(2);
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    go.wait();
+                    a(&e, v)
+                });
+                sc.spawn(|| {
+                    go.wait();
+                    b(&e, v)
+                });
+            });
+            let st = lock(&e.s);
+            let slots = st.list_slots().unwrap();
+            assert_eq!(slots.len(), 1, "round {round}: one variant, one slot");
+            assert!(slots[0].project_dir.is_dir(), "round {round}: the slot's project exists");
+            let var = st.get_variant(v).unwrap().unwrap();
+            assert_eq!((var.status.as_str(), var.slot_id), ("scheduled", Some(slots[0].id)), "round {round}");
+        }
+    }
+
+    fn schedule(e: &Env, v: i64, days: i64, hour: u8) -> Result<Value, String> {
+        schedule_variant(&e.s, WS, v, e.accounts[0], T0 + days * 86_400 + i64::from(hour) * 3600, hour, None, T0)
+    }
+
+    #[test]
+    fn b1_the_campaign_and_variant_schedule_never_give_one_variant_two_slots() {
+        race("race-camp", |e, _| {
+            let id = create(e, json!({}));
+            run(e, T0);
+            let _ = id;
+        }, |e, v| {
+            let _ = schedule(e, v, 3, 10);
+        });
+    }
+
+    #[test]
+    fn b1_two_variant_schedule_calls_never_give_one_variant_two_slots() {
+        race("race-two", |e, v| drop(schedule(e, v, 3, 10)), |e, v| drop(schedule(e, v, 4, 11)));
+    }
+
+    #[test]
+    fn b1_plan_accept_and_variant_schedule_never_give_one_variant_two_slots() {
+        race("race-plan", |e, v| {
+            let job = lock(&e.s).create_ai_job(WS, "plan", None, 1).unwrap();
+            let p = json!([{"ok": true, "variant_id": v, "account_id": e.accounts[0], "date": "2026-03-05", "time": "12:00"}]);
+            lock(&e.s).save_plan(job, "r", &p, "UTC", 1).unwrap();
+            let _ = crate::planner::accept(&e.s, WS, job, &[0], T0);
+        }, |e, v| drop(schedule(e, v, 3, 10)));
+    }
+
+    #[test]
+    fn b1_a_reserved_variant_is_refused_and_released_when_the_scheduling_fails() {
+        let e = env("reserve", 1);
+        let v = variants(&e, "V", 1)[0];
+        lock(&e.s).reserve_variant(v).unwrap();
+        assert_eq!(schedule(&e, v, 3, 10).unwrap_err(), "This variant is already being scheduled.");
+        assert_eq!(lock(&e.s).get_variant(v).unwrap().unwrap().status, "scheduling", "a refused caller leaves the reserver's state alone");
+        assert_eq!(lock(&e.s).list_slots().unwrap().len(), 0);
+        lock(&e.s).release_variant(v).unwrap();
+        // A failure after the reservation (here: a rule clash) frees the variant and keeps only what it built.
+        schedule(&e, v, 3, 10).unwrap();
+        let w = variants(&e, "W", 1)[0];
+        let err = schedule(&e, w, 4, 10).unwrap_err();
+        assert!(err.starts_with("rule never_same_hour_twice_in_row"), "{err}");
+        let after = lock(&e.s).get_variant(w).unwrap().unwrap();
+        assert_eq!((after.status.as_str(), after.slot_id), ("approved", None));
+        assert!(!e.dir.join("projects").join(format!("variant-{w}")).exists());
+        assert!(e.dir.join("projects").join(format!("variant-{v}")).exists(), "the winner's project is untouched");
+    }
+
+    #[test]
+    fn b1_a_variant_reserved_when_the_daemon_died_is_approved_again_after_recovery() {
+        let e = env("recover", 1);
+        let vs = variants(&e, "V", 2);
+        lock(&e.s).reserve_variant(vs[0]).unwrap();
+        lock(&e.s).recover_ai(10).unwrap();
+        for v in vs {
+            let v = lock(&e.s).get_variant(v).unwrap().unwrap();
+            assert_eq!((v.status.as_str(), v.slot_id), ("approved", None));
+        }
+    }
+
+    #[test]
+    fn b1_the_owner_cannot_set_or_change_the_transient_state() {
+        let e = env("owner", 1);
+        let v = variants(&e, "V", 1)[0];
+        let set = |status: &str| crate::flow::command(&e.s, &e.runner, "variant.set_status", &json!({"id": v, "status": status}).to_string()).unwrap();
+        assert_eq!(set("scheduling").unwrap_err(), "The owner can set draft, approved or discarded.");
+        assert_eq!(lock(&e.s).get_variant(v).unwrap().unwrap().status, "approved");
+        lock(&e.s).reserve_variant(v).unwrap();
+        assert_eq!(set("discarded").unwrap_err(), "This variant is being scheduled; try again in a moment.");
+        let listed = crate::flow::command(&e.s, &e.runner, "variants.list", &json!({}).to_string()).unwrap().unwrap();
+        assert_eq!(listed["variants"][0]["status"], "scheduling", "variants.list shows it");
+        lock(&e.s).sync_variants_from_slots().unwrap();
+        assert_eq!(lock(&e.s).get_variant(v).unwrap().unwrap().status, "scheduling", "syncing does not break it");
+    }
+
+    // Advisory: a DST-gap occurrence sorts by its local time, not first.
+    #[test]
+    fn dst_gap_occurrences_sort_by_their_local_time_in_campaign_get() {
+        let e = env("gap", 1);
+        variants(&e, "V", 6);
+        // Madrid, 2026-03-29: 02:30 does not exist. now = 2026-03-28 00:00 UTC.
+        let now = 1_774_656_000;
+        let id = cmd(&e, "campaign.create", body(&e, json!({"time_zone": "Europe/Madrid", "times": ["02:30", "18:00"], "starts_on": "2026-03-28", "horizon_days": 2})), now).unwrap()["id"].as_i64().unwrap();
+        run(&e, now);
+        let got = cmd(&e, "campaign.get", json!({"id": id}), now).unwrap();
+        let occ = got["occurrences"].as_array().unwrap();
+        let order: Vec<(&str, &str)> = occ.iter().map(|o| (o["local_date"].as_str().unwrap(), o["local_time"].as_str().unwrap())).collect();
+        assert_eq!(order, [("2026-03-28", "02:30"), ("2026-03-28", "18:00"), ("2026-03-29", "02:30"), ("2026-03-29", "18:00")]);
+        let gap = &occ[2];
+        assert_eq!(gap["outcome"], "skipped");
+        assert_ne!(gap["at"], 0, "the nominal instant, not 0");
     }
 }
