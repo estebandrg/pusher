@@ -6,6 +6,7 @@ For the agent working on `crates/pusher-gpui`. The daemon side is done in the br
 |---|---|---|
 | Workspaces | `feat/workspaces` (571d5ce) | done, verified |
 | Metrics | `feat/metrics` (on top of `feat/workspaces`; protocol in 808c97e) | protocol final; daemon-side learning (planner prompt) in progress, no GUI impact |
+| Campaigns | `feat/campaigns` (on top of `feat/metrics`) | daemon done; GUI is section 3 |
 
 Get the daemon with `git merge feat/workspaces` (later `feat/metrics`) into the GUI branch. Branch `feat/workspaces` started at `c83cc78`; it only touches `crates/pusherd`, docs, `scripts/check-daemon-slots.sh` and `odd/tasks/`, so it should merge cleanly with GUI work.
 
@@ -22,7 +23,7 @@ Model it on Gentle Shell: a workspace switcher (sidebar or top of the rail), one
 - `workspace.link_account {workspace, account}` / `workspace.unlink_account {workspace, account}`. Unlink is refused while that workspace has planned slots for the account; show the message.
 
 ### What the GUI must change
-1. **Pass `workspace: <active id>` on every scoped command**: `template.*`, `variants.*`, `variant.*`, `ai.job`, `board.get`, `chat.plan`, `plan.get`, `plan.accept`, `slots.overview`, `slot.*`, `rules.check`, `publish.status`, `models.test`, `account.add`, `account.list`.
+1. **Pass `workspace: <active id>` on every scoped command**: `template.*`, `variants.*`, `variant.*`, `ai.job`, `board.get`, `chat.plan`, `chat.agent`, `plan.get`, `plan.accept`, `slots.overview`, `slot.*`, `rules.check`, `publish.status`, `models.test`, `account.add`, `account.list`.
 2. **Do not send `workspace` to global commands**: `models.get/set/suggest`, `usage.*`, `account.update/remove/set_oauth/clear_oauth/link_*/unlink/refresh_profile/creator_info`. The daemon refuses it there as `unknown field "workspace"`.
 3. **Media library per workspace.** Today `media::library_dir()` is `<data_dir>/media` (`crates/pusher-gpui/src/media.rs:10`). Use the active workspace's `media_dir` from `workspace.get`/`list` instead, for listing, import and thumbnails. The default workspace's `media_dir` is still `<data_dir>/media`, so nothing moves.
 4. **Accounts page**:
@@ -60,3 +61,37 @@ Full contract: "Metrics" section of `docs/daemon-protocol.md`. The daemon collec
 
 ### No GUI work needed
 - The planner and variant writer get a "what worked so far" block from these numbers inside the daemon (after 3+ measured posts). Nothing to send.
+
+## 3. Campaigns
+
+> **Variant status `scheduling`** (all variant lists): a transient state while a variant is being composed into a slot (manual schedule, plan accept or a campaign). Show it as "Scheduling…", disable its actions, and refresh; it becomes `scheduled` or goes back to `approved` within seconds. `variant.set_status` refuses it ("This variant is being scheduled; try again in a moment.").
+
+Full contract: "Campaigns" section of `docs/daemon-protocol.md`. A campaign is a standing instruction ("every 2 days at 18:00 post a new variant of this template on these accounts"); the daemon turns it into slots by itself and the calendar shows them like any other slot. All commands are scoped: pass `workspace`.
+
+### Commands
+- `campaign.create {name, template_id, accounts, times, time_zone, time_mode?, every_days | weekdays, starts_on?, ends_on?, horizon_days?, auto_publish?, auto_generate?, auto_approve?}` → `{id}`
+- `campaign.list {}` → `{campaigns:[campaign]}`; `campaign.get {id, limit?}` → the campaign plus `occurrences`
+- `campaign.update {id, ...}`, `campaign.pause {id}`, `campaign.resume {id}`, `campaign.remove {id, cancel_future?}` → `{cancelled}`
+- `campaign.preview {…create fields…}` or `{id}` → `{occurrences, total}`; stores nothing
+- Campaign fields: `id, name, template_id, accounts, times, time_mode, every_days, weekdays, time_zone, starts_on, ends_on, horizon_days, auto_publish, auto_generate, auto_approve, state, created_at, needed, available, generation:{job, last_started_at, note}`.
+- Occurrence fields (`get.occurrences`, oldest first): `local_date, local_time, account_id, account, at, local_hour, outcome (scheduled|skipped|pending), reason, slot_id, variant_id, variant_title, handled_at`.
+
+### What the GUI must show and send
+1. **Create form** (a "New campaign" action on the template or in a Campaigns page):
+   - name (1-120 characters), template (picker of the workspace's templates), accounts (multi-select of `account.list {workspace}`, 1-10);
+   - times: 1-6 local `HH:MM` entries; time zone (default the system's, as for `chat.plan`);
+   - time mode, a choice: "Post at every time each day" (`each`, default) or "Rotate: one time per day, taking turns" (`rotate`; each day uses the next time, one post per account per day);
+   - cadence, one of: "every N days" (1-30) or weekday chips Mon-Sun (send `weekdays` as `mon..sun`, lowercase); never both;
+   - start date (default today), optional end date, horizon in days (1-30, default 14);
+   - "Post automatically" toggle reusing the consent form of scheduling (`auto_publish`: privacy level, caption, flags, AI label); off = manual;
+   - "Write new variants when they run out" (`auto_generate`) and, only when that is on, "Approve them automatically" (`auto_approve`).
+   - Show the daemon's message as is for any refusal (`times must not repeat.`, `auto_approve needs auto_generate.`, `@x is not linked to this workspace.`, ...). Offer **Preview** before saving: send the same body to `campaign.preview`.
+   - The daemon refuses a campaign whose times all fall in one hour (a single time, or 18:00 and 18:30), in both modes: `With one posting hour, every occurrence after the first breaks the rule "never post at the same hour twice in a row on the same account". Add a second time at another hour, or use time_mode "rotate" with two or more hours.` Show it as is next to the times field; validating on the form (fewer than two distinct hours) avoids the round trip. The same refusal applies to edit and preview.
+2. **List**: `campaign.list`: name, cadence ("every 2 days" / "Mon, Wed"), times, accounts, state (active/paused) and a counter `available / needed`. When `needed > available` show "Needs N more variants"; if `auto_generate` is off offer to generate (`variants.generate`) or approve drafts; if `generation.note` is set show it (for example "No model is assigned to Variant writer…" with a link to Models); if `generation.job` is set show "Writing variants…".
+3. **Detail** (`campaign.get`): the settings, `needed`/`available`, and the occurrences with their outcome: `scheduled` links to the slot (`slot_id`, in the calendar) and shows `variant_title`; `skipped` shows `reason` in plain words (rule clash, no variant available, account no longer linked, time already past, ...); `pending` is momentary. Use `limit` to show more. Refresh on demand or every minute; the daemon extends campaigns about once a minute.
+4. **Edit** (`campaign.update`): name, accounts, times, time mode, cadence, end date, horizon, `auto_*`. Template, time zone and start date cannot change (the daemon refuses them). Tell the owner that changes apply to occurrences not handled yet: slots already made stay.
+5. **Pause / resume**: toggle; resuming does not make up what passed (those occurrences show as skipped `time already past`).
+6. **Remove**: confirm with a choice: "Keep the planned slots" (`cancel_future: false`) or "Also cancel its planned slots" (`cancel_future: true`, only slots not yet rendering are cancelled; show `cancelled`).
+7. **Preview**: list `occurrences` with date/time, account, variant title and verdict; show `reason` for `skipped` rows. `total` can exceed the 100 rows returned.
+8. **Calendar** needs nothing new: campaign slots appear in `slots.overview` with their variant and, if the campaign has consent, `auto_publish`.
+9. **Chat**: no change; the Planner knows the active campaigns. Campaigns are not created from chat yet.

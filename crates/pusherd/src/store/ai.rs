@@ -70,11 +70,17 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             conn.execute(&format!("ALTER TABLE ai_jobs ADD COLUMN {name} {ty}"), [])?;
         }
     }
+    // The AI job that wrote a variant (NULL: written by hand or before this was recorded).
+    let variant_cols: Vec<String> = conn.prepare("PRAGMA table_info(variants)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !variant_cols.iter().any(|c| c == "job_id") {
+        conn.execute("ALTER TABLE variants ADD COLUMN job_id INTEGER", [])?;
+    }
     Ok(())
 }
 
 pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
-pub const VARIANT_STATUSES: [&str; 7] = ["draft", "approved", "discarded", "rendering", "ready", "scheduled", "published"];
+/// `scheduling` is transient: a caller of `schedule_variant` holds the variant while it composes the video.
+pub const VARIANT_STATUSES: [&str; 8] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "published"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -281,13 +287,19 @@ impl Store {
 
     /// Add several variants in one transaction, so a template never ends up
     /// with half of a generated batch.
+    #[cfg(test)]
     pub fn add_variants(&mut self, template_id: i64, items: &[(String, Value)], now: i64) -> rusqlite::Result<Vec<i64>> {
+        self.add_variants_from_job(template_id, items, now, None)
+    }
+
+    /// Like `add_variants`, recording the AI job that wrote them.
+    pub fn add_variants_from_job(&mut self, template_id: i64, items: &[(String, Value)], now: i64, job: Option<i64>) -> rusqlite::Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
         let mut ids = Vec::new();
         for (title, brief) in items {
             tx.execute(
-                "INSERT INTO variants (template_id, title, brief, status, created_at) VALUES (?1, ?2, ?3, 'draft', ?4)",
-                params![template_id, title, brief.to_string(), now],
+                "INSERT INTO variants (template_id, title, brief, status, created_at, job_id) VALUES (?1, ?2, ?3, 'draft', ?4, ?5)",
+                params![template_id, title, brief.to_string(), now, job],
             )?;
             ids.push(tx.last_insert_rowid());
         }
@@ -329,6 +341,27 @@ impl Store {
     pub fn link_variant_slot(&self, id: i64, slot_id: i64) -> Result<(), String> {
         let n = self.conn.execute("UPDATE variants SET slot_id = ?2, status = 'scheduled' WHERE id = ?1", params![id, slot_id]).map_err(|e| e.to_string())?;
         if n == 1 { Ok(()) } else { Err("There is no such variant.".into()) }
+    }
+
+    /// Take an approved, unscheduled variant for scheduling, atomically: only one caller can hold it.
+    /// Refused with the reason when it is not free.
+    pub fn reserve_variant(&self, id: i64) -> Result<(), String> {
+        let n = self.conn.execute("UPDATE variants SET status = 'scheduling' WHERE id = ?1 AND status = 'approved' AND slot_id IS NULL", [id]).map_err(|e| e.to_string())?;
+        if n == 1 {
+            return Ok(());
+        }
+        Err(match self.get_variant(id).map_err(|e| e.to_string())?.map(|v| v.status) {
+            None => "There is no such variant.".to_owned(),
+            Some(s) if s == "draft" => "Approve the variant first.".to_owned(),
+            Some(s) if s == "scheduling" => "This variant is already being scheduled.".to_owned(),
+            Some(s) => format!("This variant is {s}; only an approved one can be scheduled."),
+        })
+    }
+
+    /// Give back a reservation that did not end in a slot.
+    pub fn release_variant(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("UPDATE variants SET status = 'approved' WHERE id = ?1 AND status = 'scheduling' AND slot_id IS NULL", [id]).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// A variant follows its slot: planned -> scheduled, creating -> rendering,
@@ -403,6 +436,8 @@ impl Store {
     /// A job still marked running or queued when the daemon starts was cut
     /// off; it fails with that reason and its template can be retried.
     pub fn recover_ai(&self, now: i64) -> rusqlite::Result<usize> {
+        // A variant held by a scheduling that died with the daemon is free again.
+        self.conn.execute("UPDATE variants SET status = 'approved' WHERE status = 'scheduling' AND slot_id IS NULL", [])?;
         self.conn.execute("UPDATE templates SET status = 'failed', error = 'Interrupted: pusherd stopped during the analysis.', updated_at = ?1 WHERE status = 'analyzing'", [now])?;
         self.conn.execute(
             "UPDATE ai_jobs SET state = 'failed', error = 'Interrupted: pusherd stopped before it finished.', updated_at = ?1 WHERE state IN ('queued', 'running')",

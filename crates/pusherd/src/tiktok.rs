@@ -522,8 +522,26 @@ pub fn refresh_profile(store: &Shared, id: i64, now: i64) -> Result<(), String> 
     }
 }
 
+/// Run one maintenance step so that a panic in it cannot end the maintenance thread: the panic is
+/// reported and the pass goes on. Returns whether the step finished.
+pub(crate) fn guarded(what: &str, step: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+        Ok(()) => true,
+        Err(p) => {
+            let why = p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            eprintln!("pusherd: {what} panicked: {why}");
+            false
+        }
+    }
+}
+
 /// One pass: renew tokens that are about to expire, refresh stale numbers.
 pub fn maintain(store: &Shared, now: i64) {
+    // Campaigns first: local work that should not wait behind network calls.
+    let runner: crate::flow::Runner = std::sync::Arc::new(crate::runner::CliRunner);
+    guarded("campaign extension", || {
+        crate::campaigns::extend(store, &runner, now);
+    });
     let accounts = lock(store).list_accounts().unwrap_or_default();
     for a in accounts.iter().filter(|a| a.auth_state == "linked") {
         let stale = a.stats_at.is_none_or(|t| now - t >= STATS_EVERY_SECS);
@@ -974,5 +992,13 @@ mod tests {
         let real = Endpoints::tiktok();
         assert!(!real.allow_http && real.token == "https://open.tiktokapis.com/v2/oauth/token/" && real.auth == "https://www.tiktok.com/v2/auth/authorize/");
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
+    }
+
+    #[test]
+    fn a_panic_in_the_campaign_step_does_not_stop_maintenance() {
+        let mut after = false;
+        let ran = guarded("campaign extension", || panic!("boom"));
+        assert!(!ran, "the panic was caught and reported");
+        assert!(guarded("fine", || after = true) && after, "the next step still runs");
     }
 }

@@ -73,6 +73,7 @@ pub enum Owned {
     Variant,
     AiJob,
     Slot,
+    Campaign,
 }
 
 fn clean_name(raw: &str) -> Result<String, String> {
@@ -215,6 +216,7 @@ impl Store {
             Owned::Variant => "SELECT t.workspace_id FROM variants v JOIN templates t ON t.id = v.template_id WHERE v.id = ?1",
             Owned::AiJob => "SELECT workspace_id FROM ai_jobs WHERE id = ?1",
             Owned::Slot => "SELECT workspace_id FROM slots WHERE id = ?1",
+            Owned::Campaign => "SELECT workspace_id FROM campaigns WHERE id = ?1",
         };
         self.conn.query_row(sql, [id], |r| r.get(0)).optional()
     }

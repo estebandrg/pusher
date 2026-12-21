@@ -82,10 +82,11 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 22] = [
+const SCOPED: [&str; 30] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
     "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
+    "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
 ];
 const SCOPED_PLANS: [&str; 3] = ["plan.get", "plan.accept", "agent.get"];
 
@@ -135,7 +136,7 @@ fn short_secret(o: &serde_json::Map<String, Value>, k: &str) -> Result<String, S
     }
     Ok(v.to_owned())
 }
-type Runner = Arc<dyn ModelRunner>;
+pub(crate) type Runner = Arc<dyn ModelRunner>;
 
 pub(crate) fn lock(s: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     s.lock().unwrap_or_else(|e| e.into_inner())
@@ -317,7 +318,7 @@ pub fn run_variants(store: &Mutex<Store>, runner: &dyn ModelRunner, template_id:
             })
             .collect();
         let n = items.len();
-        lock(store).add_variants(template_id, &items, now()).map_err(|e| e.to_string())?;
+        lock(store).add_variants_from_job(template_id, &items, now(), Some(job)).map_err(|e| e.to_string())?;
         Ok(n)
     })();
     let s = lock(store);
@@ -350,7 +351,7 @@ fn text<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str, S
 fn int(o: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
     o.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
 }
-fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
+pub(crate) fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
     match o.keys().find(|k| !allowed.contains(&k.as_str())) {
         Some(k) => Err(format!("unknown field {k:?}")),
         None => Ok(o),
@@ -402,20 +403,27 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
     let (variant, template, account, root) = {
         let st = lock(store);
         let v = st.get_variant(id).map_err(|e| e.to_string())?.filter(|_| st.owns(ws, Owned::Variant, id).unwrap_or(false)).ok_or("There is no such variant.")?;
-        if v.status != "approved" {
-            return Err(match v.status.as_str() {
-                "draft" => "Approve the variant first.".to_owned(),
-                other => format!("This variant is {other}; only an approved one can be scheduled."),
-            });
-        }
         let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
         let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
         if !st.is_linked(ws, a.id).map_err(|e| e.to_string())? {
             return Err(format!("{} is not linked to this workspace.", a.handle));
         }
         let w = st.get_workspace(ws).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
-        (v, t, a, workspace_root(&w)?)
+        let root = workspace_root(&w)?;
+        // The one caller that takes the variant composes it; anyone else is refused here.
+        st.reserve_variant(id)?;
+        (v, t, a, root)
     };
+    // Whatever happens next, the reservation is given back unless a slot took the variant.
+    struct Reservation<'a>(&'a Shared, i64, bool);
+    impl Drop for Reservation<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                let _ = lock(self.0).release_variant(self.1);
+            }
+        }
+    }
+    let mut reservation = Reservation(store, id, false);
     let pick = |key: &str| variant.brief[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut media: Vec<std::path::PathBuf> = pick("media").into_iter().map(Into::into).collect();
     if media.is_empty() {
@@ -423,7 +431,10 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
     }
     let dir = root;
     let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
-    std::fs::create_dir_all(dir.join("renders")).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::create_dir_all(dir.join("renders")) {
+        let _ = std::fs::remove_dir_all(&project);
+        return Err(e.to_string());
+    }
     let new = pusher_core::slots::NewSlot { account: account.handle.clone(), at, local_hour, title: variant.title.clone(), project_dir: project.clone(), output: dir.join("renders").join(format!("variant-{id}-{at}.mp4")) };
     let outcome = (|| -> Result<i64, String> {
         new.validate()?;
@@ -431,19 +442,48 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         let existing = st.list_slots().map_err(|e| e.to_string())?;
         pusher_core::slots::check_rules(&RULES, &existing, &new).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
         let slot = st.add_slot(ws, &new).map_err(|e| e.to_string())?;
-        if let Some(a) = &auto {
-            st.set_slot_auto_publish(slot, Some(a))?;
+        let linked = (|| {
+            if let Some(a) = &auto {
+                st.set_slot_auto_publish(slot, Some(a))?;
+            }
+            st.link_variant_slot(id, slot)
+        })();
+        if let Err(e) = linked {
+            let _ = st.transition_slot(slot, pusher_core::slots::SlotState::Cancelled, Some("The variant could not be linked."));
+            return Err(e);
         }
-        st.link_variant_slot(id, slot)?;
         Ok(slot)
     })();
     match outcome {
-        Ok(slot) => Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle})),
+        Ok(slot) => {
+            reservation.2 = true;
+            Ok(json!({"slot_id": slot, "seconds": plan.total, "account": account.handle}))
+        }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&project);
             Err(e)
         }
     }
+}
+
+/// Start the job that writes `count` variants of a template; returns the job id. Refused, with the
+/// reason and nothing created, when there is no Variant writer or the template has no analysis.
+pub(crate) fn start_variants(store: &Shared, runner: &Runner, ws: i64, id: i64, count: u64, now: i64) -> Result<i64, String> {
+    let a = assignment_for(store, Role::VariantWriter)?;
+    let job = {
+        let s = lock(store);
+        let t = s.get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
+        if t.analysis.is_none() {
+            return Err("Analyse the template first.".into());
+        }
+        let job = s.create_ai_job(ws, "generate_variants", Some(id), now).map_err(|e| e.to_string())?;
+        let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Writing {count} variant(s) of “{}”", t.name));
+        s.set_ai_job(job, "running", None, now).map_err(|e| e.to_string())?;
+        job
+    };
+    let (store, runner) = (store.clone(), runner.clone());
+    spawn(move || run_variants(&store, runner.as_ref(), id, count, job, crate::scheduler::unix_now));
+    Ok(job)
 }
 
 fn on_path(program: &str) -> bool {
@@ -461,7 +501,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 47] = [
+    const OURS: [&str; 55] = [
         "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
@@ -469,6 +509,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
         "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
         "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
         "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
+        "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -642,21 +683,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     return Err(format!("count must be 1-{MAX_VARIANTS}."));
                 }
                 mine(store, ws, Owned::Template, id, "There is no such template.")?;
-                let a = assignment_for(store, Role::VariantWriter)?;
-                let job = {
-                    let s = lock(store);
-                    let t = s.get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
-                    if t.analysis.is_none() {
-                        return Err("Analyse the template first.".into());
-                    }
-                    let job = s.create_ai_job(ws, "generate_variants", Some(id), clock()).map_err(|e| e.to_string())?;
-                    let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, &format!("Writing {count} variant(s) of “{}”", t.name));
-                    s.set_ai_job(job, "running", None, clock()).map_err(|e| e.to_string())?;
-                    job
-                };
-                let (store, runner) = (store.clone(), runner.clone());
-                spawn(move || run_variants(&store, runner.as_ref(), id, count, job, crate::scheduler::unix_now));
-                Ok(json!({"job": job}))
+                Ok(json!({"job": start_variants(store, runner, ws, id, count, clock())?}))
             }
             "variants.list" => {
                 only(o, &["template_id"])?;
@@ -681,6 +708,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     return Err("The owner can set draft, approved or discarded.".into());
                 }
                 mine(store, ws, Owned::Variant, int(o, "id")?, "There is no such variant.")?;
+                if lock(store).get_variant(int(o, "id")?).map_err(|e| e.to_string())?.is_some_and(|v| v.status == "scheduling") {
+                    return Err("This variant is being scheduled; try again in a moment.".into());
+                }
                 lock(store).set_variant_status(int(o, "id")?, status).map(|()| json!({}))
             }
             "usage.summary" => {
@@ -956,6 +986,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 columns.retain(|c| c["role"] != "connection_test" || !c["active"].as_array().unwrap().is_empty() || !c["recent"].as_array().unwrap().is_empty());
                 Ok(json!({"now": clock(), "columns": columns}))
             }
+            n if n.starts_with("campaign.") => crate::campaigns::command(store, ws, n, o, clock()),
             _ => Err("unknown command".into()),
         }
     })())
