@@ -154,7 +154,7 @@ fn prompt(
 
 /// Check every proposal in order. Each accepted one counts as an existing slot
 /// for the ones after it, so a plan cannot break the owner's rules with itself.
-fn validate(
+pub(crate) fn validate(
     store: &Mutex<Store>,
     ws: i64,
     tz: &jiff::tz::TimeZone,

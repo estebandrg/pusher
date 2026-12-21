@@ -28,6 +28,17 @@ pub fn set_data_dir(dir: std::path::PathBuf) {
     *DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
 }
 
+static HF_CLI: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// The pinned HyperFrames CLI the agent checks compositions with. Set once by the daemon at start.
+pub fn set_hyperframes_cli(cli: std::path::PathBuf) {
+    *HF_CLI.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::path::absolute(&cli).unwrap_or(cli));
+}
+
+pub(crate) fn hyperframes_cli() -> Result<std::path::PathBuf, String> {
+    HF_CLI.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| "The HyperFrames CLI path is not set.".into())
+}
+
 pub(crate) fn oauth_file(id: i64) -> Result<std::path::PathBuf, String> {
     let dir = DATA_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("The data directory is not set.")?;
     Ok(dir.join("oauth").join(format!("{id}.json")))
@@ -71,12 +82,12 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 21] = [
+const SCOPED: [&str; 22] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
-    "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "metrics.post", "metrics.overview",
+    "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
 ];
-const SCOPED_PLANS: [&str; 2] = ["plan.get", "plan.accept"];
+const SCOPED_PLANS: [&str; 3] = ["plan.get", "plan.accept", "agent.get"];
 
 /// Take `workspace` out of a request, checking it exists.
 pub(crate) fn take_workspace(store: &Mutex<Store>, o: &mut serde_json::Map<String, Value>) -> Result<Option<i64>, String> {
@@ -450,14 +461,14 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 45] = [
+    const OURS: [&str; 47] = [
         "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
         "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
         "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
         "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
-        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "metrics.post", "metrics.overview",
+        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
     ];
     if !OURS.contains(&name) {
         return None;
@@ -869,6 +880,16 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let (store, runner) = (store.clone(), runner.clone());
                 spawn(move || crate::planner::run_plan(&store, runner.as_ref(), ws, job, &message, &zone, crate::scheduler::unix_now));
                 Ok(json!({"job": job}))
+            }
+            "chat.agent" => {
+                only(o, &["message", "time_zone", "history", "renders_dir"])?;
+                let input = crate::agent::parse_input(o)?;
+                crate::agent::start(store, runner, ws, input)
+            }
+            "agent.get" => {
+                only(o, &["job"])?;
+                mine(store, ws, Owned::AiJob, int(o, "job")?, "There is no such agent run.")?;
+                crate::agent::get(store, int(o, "job")?)
             }
             "plan.get" => {
                 only(o, &["job"])?;

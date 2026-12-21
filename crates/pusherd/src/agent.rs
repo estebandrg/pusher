@@ -1,0 +1,1006 @@
+//! The chat agent: a bounded loop in which the model answers with `{reply,
+//! actions}`, the daemon runs the actions (tools) in order and feeds the
+//! results back, until a round has no actions. Every action is a step the GUI
+//! polls through `agent.get`.
+
+use crate::flow::{self, RULES, Shared, assignment_for, lock, mine, run_recorded};
+use crate::store::Owned;
+use pusher_core::models::{ModelRunner, Role, check_shape};
+use pusher_core::render::{Quality, RenderJob};
+use pusher_core::slots::SlotState;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const MAX_ROUNDS: usize = 6;
+pub const MAX_HISTORY: usize = 20;
+const MAX_ACTIONS: usize = 8;
+const MAX_RESULT: usize = 1_500;
+const MAX_NAME: usize = 120;
+const MAX_NOTES: usize = 4_000;
+const MAX_MEDIA: usize = 50;
+const MAX_CODE: usize = 60_000;
+
+const GSAP_CDN: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
+const TOOLS: [&str; 9] = [
+    "create_video", "create_template", "analyze_template", "generate_variants", "set_variant_status", "schedule", "unschedule",
+    "add_account", "think",
+];
+
+/// What the model must answer with each round. Only the schema subset `check_shape` understands.
+pub fn agent_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["reply", "actions"],
+        "properties": {
+            "reply": {"type": "string"},
+            "actions": {"type": "array", "maxItems": MAX_ACTIONS, "items": {
+                "type": "object", "required": ["tool", "args"],
+                "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}
+            }}
+        }
+    })
+}
+
+// --------------------------------------------------------------- registry --
+
+#[derive(Clone)]
+struct Run {
+    state: &'static str,
+    reply: Option<String>,
+    error: Option<String>,
+    steps: Vec<Value>,
+}
+
+/// Runs of this daemon, by (store, job): tests use several stores at once.
+static RUNS: Mutex<Option<HashMap<(usize, i64), Run>>> = Mutex::new(None);
+
+fn with_run<R>(key: (usize, i64), f: impl FnOnce(&mut Run) -> R) -> Option<R> {
+    let mut g = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).get_mut(&key).map(f)
+}
+
+fn register(key: (usize, i64)) {
+    let mut g = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.len() >= 64 {
+        if let Some(old) = map.keys().filter(|k| k.0 == key.0).min_by_key(|k| k.1).copied() {
+            map.remove(&old);
+        }
+    }
+    map.insert(key, Run { state: "running", reply: None, error: None, steps: Vec::new() });
+}
+
+// ---------------------------------------------------------------- context --
+
+pub(crate) struct Ctx {
+    pub store: Shared,
+    pub runner: Arc<dyn ModelRunner>,
+    pub ws: i64,
+    pub job: i64,
+    pub message: String,
+    pub history: Vec<(String, String)>,
+    pub tz: jiff::tz::TimeZone,
+    pub tz_name: String,
+    pub renders_dir: PathBuf,
+    /// Compositions go to `<videos_base>/agent-videos/job-<job>-<n>/`.
+    pub videos_base: PathBuf,
+    /// `hyperframes check --json` on a project directory: the error messages when it fails.
+    pub check: Box<dyn Fn(&Path) -> Result<(), Vec<String>> + Send + Sync>,
+    pub now: fn() -> i64,
+}
+
+impl Ctx {
+    fn key(&self) -> (usize, i64) {
+        (Arc::as_ptr(&self.store) as *const () as usize, self.job)
+    }
+
+    fn begin(&self, tool: &str, title: &str, detail: Option<&str>, data: Value) -> i64 {
+        with_run(self.key(), |r| {
+            let id = r.steps.len() as i64 + 1;
+            r.steps.push(json!({"id": id, "tool": tool, "title": title, "status": "running", "detail": detail, "data": data}));
+            id
+        })
+        .unwrap_or(0)
+    }
+
+    fn update(&self, step: i64, status: &str, detail: Option<&str>, data: Option<Value>) {
+        with_run(self.key(), |r| {
+            if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
+                s["status"] = json!(status);
+                s["detail"] = json!(detail);
+                if let Some(d) = data {
+                    s["data"] = d;
+                }
+            }
+        });
+    }
+
+    fn set_data(&self, step: i64, data: Value) {
+        self.update_data(step, data);
+    }
+
+    fn update_data(&self, step: i64, data: Value) {
+        with_run(self.key(), |r| {
+            if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
+                s["data"] = data;
+            }
+        });
+    }
+
+    fn end(&self, reply: Option<String>, error: Option<String>) {
+        with_run(self.key(), |r| {
+            r.state = if error.is_some() { "failed" } else { "done" };
+            r.reply = reply;
+            r.error = error.clone();
+        });
+        let s = lock(&self.store);
+        let _ = match &error {
+            Some(e) => s.set_ai_job(self.job, "failed", Some(e), (self.now)()),
+            None => s.set_ai_job(self.job, "done", None, (self.now)()),
+        };
+    }
+}
+
+// ------------------------------------------------------------------ tools --
+
+struct Fail {
+    msg: String,
+    data: Option<Value>,
+}
+impl From<String> for Fail {
+    fn from(msg: String) -> Self {
+        Fail { msg, data: None }
+    }
+}
+impl From<&str> for Fail {
+    fn from(msg: &str) -> Self {
+        Fail { msg: msg.into(), data: None }
+    }
+}
+type Out = Result<(Option<String>, Value), Fail>;
+
+fn arg_str<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
+    a.get(k).and_then(Value::as_str).ok_or_else(|| format!("{k} must be a string"))
+}
+fn arg_int(a: &Value, k: &str) -> Result<i64, String> {
+    a.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
+}
+fn opt_str<'a>(a: &'a Value, k: &str) -> &'a str {
+    a.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn step_title(tool: &str, a: &Value) -> String {
+    let name = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").chars().take(60).collect::<String>();
+    match tool {
+        "create_video" => format!("Creating video “{}”", name("title")),
+        "create_template" => format!("Creating template “{}”", name("name")),
+        "analyze_template" => "Analysing the template".into(),
+        "generate_variants" => "Writing variants".into(),
+        "set_variant_status" => "Updating a variant".into(),
+        "schedule" => "Scheduling a post".into(),
+        "unschedule" => "Unscheduling a post".into(),
+        "add_account" => format!("Adding account {}", name("handle")),
+        other => format!("Running {}", other.chars().take(40).collect::<String>()),
+    }
+}
+
+fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> Out {
+    if !a.is_object() {
+        return Err("args must be an object".into());
+    }
+    match tool {
+        "create_video" => {
+            *videos += 1;
+            create_video(ctx, step, a, *videos)
+        }
+        "create_template" => create_template(ctx, a),
+        "analyze_template" => analyze_template(ctx, a),
+        "generate_variants" => generate_variants(ctx, a),
+        "set_variant_status" => set_variant_status(ctx, a),
+        "schedule" => schedule(ctx, a),
+        "unschedule" => unschedule(ctx, a),
+        "add_account" => add_account(ctx, a),
+        other => Err(format!(
+            "Unknown tool {other:?}. The tools are: {}.",
+            TOOLS.iter().filter(|t| **t != "think").copied().collect::<Vec<_>>().join(", ")
+        )
+        .into()),
+    }
+}
+
+/// Wrap the model's markup, CSS and GSAP script into a HyperFrames composition.
+pub(crate) fn composition(duration: f64, html: &str, css: &str, script: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1920" />
+    <script src="{GSAP_CDN}"></script>
+    <style>
+      * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+      html, body {{ margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #0b0610; }}
+      #root {{ position: relative; width: 100%; height: 100%; overflow: hidden; font-family: sans-serif; background: #0b0610; }}
+{css}
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="{duration}" data-width="1080" data-height="1920">
+{html}
+    </div>
+    <script>
+      window.__timelines = window.__timelines || {{}};
+      const tl = gsap.timeline({{ paused: true }});
+      {{
+{script}
+      }}
+      tl.set({{}}, {{}}, {duration});
+      window.__timelines["main"] = tl;
+      tl.seek(0);
+    </script>
+  </body>
+</html>
+"##
+    )
+}
+
+fn project_files(dir: &Path, n: usize, job: i64, title: &str, index: &str, now: i64) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let hf = json!({
+        "$schema": "https://hyperframes.heygen.com/schema/hyperframes.json",
+        "registry": "https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry",
+        "paths": {"blocks": "compositions", "components": "compositions/components", "assets": "assets"},
+        "media": {"autoProxy": true},
+        "authoringSkill": "hyperframes"
+    });
+    let id = format!("agent-{job}-{n}");
+    let created = jiff::Timestamp::from_second(now).map(|t| t.to_string()).unwrap_or_default();
+    let meta = json!({"id": id, "name": title, "createdAt": created});
+    let w = |name: &str, body: String| std::fs::write(dir.join(name), body).map_err(|e| format!("Could not write {name}: {e}"));
+    w("index.html", index.to_owned())?;
+    w("hyperframes.json", serde_json::to_string_pretty(&hf).unwrap_or_default())?;
+    w("meta.json", serde_json::to_string_pretty(&meta).unwrap_or_default())
+}
+
+fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
+    let title = arg_str(a, "title")?.trim().to_owned();
+    if title.is_empty() || title.chars().count() > MAX_NAME || title.chars().any(char::is_control) {
+        return Err(format!("title must be 1-{MAX_NAME} characters on one line.").into());
+    }
+    let duration = a.get("duration").and_then(Value::as_f64).ok_or("duration must be a number of seconds")?;
+    if !(0.5..=60.0).contains(&duration) {
+        return Err("duration must be between 0.5 and 60 seconds.".into());
+    }
+    let html = arg_str(a, "html")?;
+    if html.trim().is_empty() {
+        return Err("html must hold the markup of the video.".into());
+    }
+    let (css, script) = (opt_str(a, "css"), opt_str(a, "script"));
+    if html.len() > MAX_CODE || css.len() > MAX_CODE || script.len() > MAX_CODE {
+        return Err("html, css and script are limited to 60000 characters each.".into());
+    }
+    let dir = ctx.videos_base.join("agent-videos").join(format!("job-{}-{n}", ctx.job));
+    let output = ctx.renders_dir.join(format!("agent-{}-{n}.mp4", ctx.job));
+    let mut data = json!({"title": title, "duration": duration, "project_dir": dir, "output": output, "render_job": null,
+                          "render_state": "checking", "render_error": null});
+    ctx.set_data(step, data.clone());
+    project_files(&dir, n, ctx.job, &title, &composition(duration, html, css, script), (ctx.now)())?;
+    if let Err(msgs) = (ctx.check)(&dir) {
+        let why = format!("The composition failed `hyperframes check`; fix it and call create_video again:\n- {}", msgs.join("\n- "));
+        data["render_state"] = json!("failed");
+        data["render_error"] = json!(why);
+        return Err(Fail { msg: why, data: Some(data) });
+    }
+    let fail = |data: &mut Value, e: String| {
+        data["render_state"] = json!("failed");
+        data["render_error"] = json!(e.clone());
+        Fail { msg: e, data: Some(data.clone()) }
+    };
+    if let Err(e) = std::fs::create_dir_all(&ctx.renders_dir) {
+        return Err(fail(&mut data, format!("Could not create {}: {e}", ctx.renders_dir.display())));
+    }
+    let job = RenderJob { project_dir: dir, output, quality: Quality::Looks, width: 1080, height: 1920 };
+    match lock(&ctx.store).enqueue(&job) {
+        Ok(id) => {
+            data["render_job"] = json!(id);
+            data["render_state"] = json!("queued");
+            Ok((Some(format!("Render queued ({duration} s, 1080x1920)")), data))
+        }
+        Err(e) => Err(fail(&mut data, e.to_string())),
+    }
+}
+
+fn create_template(ctx: &Ctx, a: &Value) -> Out {
+    let name = arg_str(a, "name")?.trim().to_owned();
+    let notes = opt_str(a, "notes").trim().to_owned();
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!("name must be 1-{MAX_NAME} characters on one line.").into());
+    }
+    if notes.chars().count() > MAX_NOTES {
+        return Err(format!("notes must be at most {MAX_NOTES} characters.").into());
+    }
+    let media: Vec<String> = a.get("media").and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+    if media.len() > MAX_MEDIA || media.iter().any(|m| !m.starts_with('/') || m.len() > 1024 || m.chars().any(char::is_control)) {
+        return Err(format!("media must be at most {MAX_MEDIA} absolute paths.").into());
+    }
+    let id = lock(&ctx.store).create_template(ctx.ws, &name, &notes, &media, (ctx.now)()).map_err(|e| e.to_string())?;
+    Ok((Some(format!("Template {id} created")), json!({"template_id": id, "name": name})))
+}
+
+/// An ai_jobs row for work the loop runs itself, marked running.
+fn sync_job(ctx: &Ctx, kind: &str, template: i64, role: Role, label: &str) -> Result<i64, String> {
+    let a = assignment_for(&ctx.store, role)?;
+    let s = lock(&ctx.store);
+    let job = s.create_ai_job(ctx.ws, kind, Some(template), (ctx.now)()).map_err(|e| e.to_string())?;
+    let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, label);
+    s.set_ai_job(job, "running", None, (ctx.now)()).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+fn analyze_template(ctx: &Ctx, a: &Value) -> Out {
+    let id = arg_int(a, "template_id")?;
+    mine(&ctx.store, ctx.ws, Owned::Template, id, "There is no such template.")?;
+    let t = lock(&ctx.store).get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
+    if t.status == "analyzing" {
+        return Err("This template is already being analysed.".into());
+    }
+    let job = sync_job(ctx, "analyze_template", id, Role::TemplateAnalyst, &format!("Analysing “{}”", t.name))?;
+    let _ = lock(&ctx.store).set_template_state(id, "analyzing", None, None, (ctx.now)());
+    flow::run_analysis(&ctx.store, ctx.runner.as_ref(), id, job, ctx.now);
+    let t = lock(&ctx.store).get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
+    if t.status != "analyzed" {
+        return Err(format!("The analysis failed: {}", t.error.unwrap_or_default()).into());
+    }
+    Ok((Some("Template analysed".into()), json!({"template_id": id, "status": t.status})))
+}
+
+fn generate_variants(ctx: &Ctx, a: &Value) -> Out {
+    let id = arg_int(a, "template_id")?;
+    let count = a.get("count").and_then(Value::as_u64).unwrap_or(3);
+    if !(1..=flow::MAX_VARIANTS).contains(&count) {
+        return Err(format!("count must be 1-{}.", flow::MAX_VARIANTS).into());
+    }
+    mine(&ctx.store, ctx.ws, Owned::Template, id, "There is no such template.")?;
+    let t = lock(&ctx.store).get_template(id).map_err(|e| e.to_string())?.ok_or("There is no such template.")?;
+    if t.analysis.is_none() {
+        return Err("Analyse the template first (analyze_template).".into());
+    }
+    let before = lock(&ctx.store).list_variants(ctx.ws, Some(id)).map_err(|e| e.to_string())?.iter().map(|v| v.id).max().unwrap_or(0);
+    let job = sync_job(ctx, "generate_variants", id, Role::VariantWriter, &format!("Writing {count} variant(s) of “{}”", t.name))?;
+    flow::run_variants(&ctx.store, ctx.runner.as_ref(), id, count, job, ctx.now);
+    let j = lock(&ctx.store).get_ai_job(job).map_err(|e| e.to_string())?.ok_or("The job is gone.")?;
+    if j.state != "done" {
+        return Err(format!("Writing the variants failed: {}", j.error.unwrap_or_default()).into());
+    }
+    let made: Vec<Value> = lock(&ctx.store)
+        .list_variants(ctx.ws, Some(id))
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|v| v.id > before)
+        .map(|v| json!({"id": v.id, "title": v.title, "status": v.status}))
+        .collect();
+    Ok((Some(format!("{} variant(s) written", made.len())), json!({"template_id": id, "variants": made})))
+}
+
+fn set_variant_status(ctx: &Ctx, a: &Value) -> Out {
+    let id = arg_int(a, "variant_id")?;
+    let status = arg_str(a, "status")?;
+    if !["draft", "approved", "discarded"].contains(&status) {
+        return Err("status can be draft, approved or discarded.".into());
+    }
+    mine(&ctx.store, ctx.ws, Owned::Variant, id, "There is no such variant.")?;
+    lock(&ctx.store).set_variant_status(id, status)?;
+    Ok((Some(format!("Variant {id} is now {status}")), json!({"variant_id": id, "status": status})))
+}
+
+fn schedule(ctx: &Ctx, a: &Value) -> Out {
+    let (variant, account) = (arg_int(a, "variant_id")?, arg_int(a, "account_id")?);
+    let (date, time) = (arg_str(a, "date")?.trim().to_owned(), arg_str(a, "time")?.trim().to_owned());
+    let auto = match a.get("auto_publish") {
+        Some(Value::Bool(true)) => Some(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY"}))?),
+        _ => None,
+    };
+    let now = (ctx.now)();
+    // The planner's own checks: ownership, linked account, approved, future, the owner's rules.
+    let proposal = json!({"variant_id": variant, "account_id": account, "date": date, "time": time});
+    let checked = crate::planner::validate(&ctx.store, ctx.ws, &ctx.tz, now, &[proposal])?;
+    let item = &checked[0];
+    if item["ok"] != json!(true) {
+        return Err(item["reason"].as_str().unwrap_or("The system rejected this slot.").to_owned().into());
+    }
+    let done = flow::schedule_variant(
+        &ctx.store, ctx.ws, variant, account,
+        item["at"].as_i64().unwrap_or(0), item["local_hour"].as_u64().unwrap_or(0) as u8, auto, now,
+    )?;
+    let data = json!({"variant_id": variant, "variant_title": item["variant_title"], "account": item["account"],
+                      "local": format!("{date} {time}"), "slot_id": done["slot_id"]});
+    Ok((Some(format!("{} at {date} {time}", item["account"].as_str().unwrap_or(""))), data))
+}
+
+fn unschedule(ctx: &Ctx, a: &Value) -> Out {
+    let id = arg_int(a, "variant_id")?;
+    mine(&ctx.store, ctx.ws, Owned::Variant, id, "There is no such variant.")?;
+    let st = lock(&ctx.store);
+    let v = st.get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
+    let slot = v.slot_id.ok_or("This variant is not scheduled.")?;
+    st.transition_slot(slot, SlotState::Cancelled, Some("Unscheduled by the owner."))?;
+    st.sync_variants_from_slots().map_err(|e| e.to_string())?;
+    Ok((Some("Unscheduled".into()), json!({"variant_id": id, "slot_id": slot})))
+}
+
+fn add_account(ctx: &Ctx, a: &Value) -> Out {
+    let st = lock(&ctx.store);
+    let id = st.add_account(arg_str(a, "handle")?, opt_str(a, "note"), 0, (ctx.now)())?;
+    st.link_account(ctx.ws, id)?;
+    let handle = st.get_account(id).ok().flatten().map(|x| x.handle).unwrap_or_default();
+    Ok((Some(format!("Account {handle} added")), json!({"account_id": id, "handle": handle})))
+}
+
+// ----------------------------------------------------------------- prompt --
+
+fn local_text(tz: &jiff::tz::TimeZone, at: i64, pattern: &str) -> String {
+    match jiff::Timestamp::from_second(at) {
+        Ok(ts) => ts.to_zoned(tz.clone()).strftime(pattern).to_string(),
+        Err(_) => at.to_string(),
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_owned() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
+}
+
+fn workspace_context(ctx: &Ctx) -> Result<String, String> {
+    let s = lock(&ctx.store);
+    let list = |v: Vec<String>| if v.is_empty() { "(none)".to_owned() } else { v.join("\n") };
+    let linked = s.linked_accounts(ctx.ws).map_err(|e| e.to_string())?;
+    let accounts = linked.iter().map(|a| format!("- id {}: {} ({})", a.id, a.handle, a.auth_state)).collect();
+    let templates = s
+        .list_templates(ctx.ws)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|t| format!("- id {}: \"{}\" [{}] media: {}", t.id, t.name, t.status, if t.media.is_empty() { "none".to_owned() } else { t.media.join(", ") }))
+        .collect();
+    let variants = s
+        .list_variants(ctx.ws, None)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .take(60)
+        .map(|v| format!("- id {}: \"{}\" [{}] template {}{}", v.id, v.title, v.status, v.template_id, v.slot_id.map(|x| format!(", slot {x}")).unwrap_or_default()))
+        .collect();
+    let slots = s
+        .list_slots_in(ctx.ws)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .filter(|x| matches!(x.state, SlotState::Planned | SlotState::Creating | SlotState::Ready))
+        .take(40)
+        .map(|x| format!("- {} at {} ({})", x.account, local_text(&ctx.tz, x.at, "%Y-%m-%d %H:%M"), x.state.as_str()))
+        .collect();
+    let learned = crate::metrics::what_worked(&s, ctx.ws).map(|b| format!("{b}\n\n")).unwrap_or_default();
+    let rules = RULES.iter().map(|r| format!("- {}", r.description())).collect::<Vec<_>>().join("\n");
+    Ok(format!(
+        "Linked accounts:\n{}\n\nTemplates:\n{}\n\nVariants:\n{}\n\nPlanned slots:\n{}\n\n{learned}Rules the owner stated (the system rejects a schedule that breaks them):\n{rules}",
+        list(accounts), list(templates), list(variants), list(slots)
+    ))
+}
+
+fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, String> {
+    let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
+    let done = if transcript.is_empty() {
+        "(nothing yet: this is your first round)".to_owned()
+    } else {
+        transcript.join("\n")
+    };
+    Ok(format!(
+        "You are Pusher's agent. Pusher is a tool that makes short vertical videos and posts them on TikTok and other networks. \
+You DO things with tools; you never just talk about doing them, and you NEVER refuse, never say you cannot, and never answer that there is \
+nothing to do. If something the owner asks for is missing (no accounts, no templates, no variants, no media), create it or do the closest useful \
+thing with your tools, and say plainly in your reply what you did and what is still missing. Always reply in the owner's language.\n\n\
+Current local date and time in {tz}: {now}. All dates and times you write are local to {tz}.\n\n\
+{context}\n\n\
+Conversation so far:\n{history}\n\n\
+Owner's new message:\n{message}\n\n\
+What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n\
+Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\": object}}]}}. The daemon runs your actions in order, shows each to the owner as a live \
+card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done (ids, \
+titles, where the video will be); a round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\n\
+Tools:\n\
+- create_video {{title, duration (seconds, 0.5-60), html, css?, script?}}: makes a 1080x1920 video and renders it. You write the body markup (it goes inside the root \
+element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
+RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…); \
+give elements ids and position them absolutely inside the 1080x1920 canvas; use only CSS and inline SVG (no external images, fonts or scripts); animate with tl.fromTo/tl.to on \
+those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). The result of the check is returned to you: if it fails, fix the markup and call create_video again.\n\
+- create_template {{name, notes, media?: [absolute paths]}}: a reusable template; to make a rendered video a template, pass its \"output\" path from create_video as media.\n\
+- analyze_template {{template_id}}: analyse a template (needed before variants).\n\
+- generate_variants {{template_id, count (1-10)}}: write variants of an analysed template.\n\
+- set_variant_status {{variant_id, status: draft|approved|discarded}}: only approved variants can be scheduled.\n\
+- schedule {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM), auto_publish?: boolean}}: plan an approved variant on a linked account in the future; auto_publish only if the owner asked for it.\n\
+- unschedule {{variant_id}}\n\
+- add_account {{handle, note?}}: register an account.\n\
+Posting to TikTok right now is a button the owner presses; you cannot do it.",
+        tz = ctx.tz_name,
+        now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),
+        context = workspace_context(ctx)?,
+        history = if history.is_empty() { "(none)".to_owned() } else { history.join("\n") },
+        message = ctx.message,
+    ))
+}
+
+// ------------------------------------------------------------------- loop --
+
+/// The worker behind `chat.agent`: at most `MAX_ROUNDS` model rounds.
+pub(crate) fn run(ctx: &Ctx) {
+    let outcome = (|| -> Result<String, String> {
+        let a = assignment_for(&ctx.store, Role::Planner)?;
+        let schema = agent_schema();
+        let mut transcript: Vec<String> = Vec::new();
+        let mut videos = 0usize;
+        let mut reply = String::new();
+        for round in 1..=MAX_ROUNDS {
+            let think = ctx.begin("think", "Thinking", Some(&format!("{round}/{MAX_ROUNDS}")), json!({}));
+            let answer = prompt(ctx, round, &transcript).and_then(|p| {
+                run_recorded(&ctx.store, ctx.runner.as_ref(), &a, a.role.as_str(), &p, &schema, "agent", Some(ctx.job), (ctx.now)())
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| check_shape(&v, &schema).map(|()| v).map_err(|e| format!("The agent's answer is not valid: {e}")))
+            });
+            let value = match answer {
+                Ok(v) => v,
+                Err(e) => {
+                    ctx.update(think, "failed", Some(&e), None);
+                    return Err(e);
+                }
+            };
+            ctx.update(think, "done", Some(&format!("{round}/{MAX_ROUNDS}")), None);
+            reply = value["reply"].as_str().unwrap_or("").to_owned();
+            let actions = value["actions"].as_array().cloned().unwrap_or_default();
+            if actions.is_empty() {
+                return Ok(reply);
+            }
+            transcript.push(format!("Round {round}, you said: {}", clip(&reply, 400)));
+            for (n, action) in actions.iter().enumerate() {
+                let tool = action["tool"].as_str().unwrap_or("").to_owned();
+                let args = action["args"].clone();
+                let step = ctx.begin(&tool, &step_title(&tool, &args), None, json!({}));
+                match dispatch(ctx, step, &tool, &args, &mut videos) {
+                    Ok((detail, data)) => {
+                        ctx.update(step, "done", detail.as_deref(), Some(data.clone()));
+                        transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&data.to_string(), MAX_RESULT)));
+                    }
+                    Err(f) => {
+                        ctx.update(step, "failed", Some(&f.msg), f.data);
+                        transcript.push(format!("Round {round} action {} {tool}: FAILED: {}", n + 1, clip(&f.msg, MAX_RESULT)));
+                    }
+                }
+            }
+        }
+        // The last round still acted: its reply closes the run.
+        if reply.trim().is_empty() {
+            reply = "Done.".into();
+        }
+        Ok(reply)
+    })();
+    match outcome {
+        Ok(reply) => ctx.end(Some(reply), None),
+        Err(e) => ctx.end(None, Some(e)),
+    }
+}
+
+// --------------------------------------------------------------- commands --
+
+pub struct Input {
+    pub message: String,
+    pub time_zone: String,
+    pub history: Vec<(String, String)>,
+    pub renders_dir: PathBuf,
+}
+
+/// Validate `chat.agent` arguments; nothing is created when this fails.
+pub fn parse_input(o: &serde_json::Map<String, Value>) -> Result<Input, String> {
+    let message = o.get("message").and_then(Value::as_str).ok_or("message must be a string")?.trim().to_owned();
+    if message.is_empty() || message.chars().count() > crate::planner::MAX_MESSAGE {
+        return Err(format!("The message must be 1-{} characters.", crate::planner::MAX_MESSAGE));
+    }
+    let time_zone = o.get("time_zone").and_then(Value::as_str).ok_or("time_zone must be a string")?.trim().to_owned();
+    crate::planner::parse_zone(&time_zone)?;
+    let mut history = Vec::new();
+    match o.get("history") {
+        None | Some(Value::Null) => {}
+        Some(h) => {
+            let items = h.as_array().ok_or("history must be a list")?;
+            if items.len() > MAX_HISTORY {
+                return Err(format!("history has at most {MAX_HISTORY} items."));
+            }
+            for item in items {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                let text = item.get("text").and_then(Value::as_str).ok_or("each history item needs a text")?;
+                if role != "user" && role != "assistant" {
+                    return Err("history roles are user or assistant.".into());
+                }
+                history.push((role.to_owned(), clip(text, crate::planner::MAX_MESSAGE)));
+            }
+        }
+    }
+    let dir = o.get("renders_dir").and_then(Value::as_str).ok_or("renders_dir must be a string")?.trim();
+    if !dir.starts_with('/') || dir.len() > 1024 || dir.chars().any(char::is_control) {
+        return Err("renders_dir must be an absolute path.".into());
+    }
+    Ok(Input { message, time_zone, history, renders_dir: dir.into() })
+}
+
+/// `chat.agent`: create the job, register the run and work on a thread.
+pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Input) -> Result<Value, String> {
+    let tz = crate::planner::parse_zone(&input.time_zone)?;
+    let a = assignment_for(store, Role::Planner)?;
+    let now = crate::scheduler::unix_now;
+    let job = {
+        let s = lock(store);
+        let job = s.create_ai_job(ws, "chat_agent", None, now()).map_err(|e| e.to_string())?;
+        let _ = s.describe_ai_job(job, a.role.as_str(), a.provider.as_str(), &a.model, "Chat agent");
+        s.set_ai_job(job, "running", None, now()).map_err(|e| e.to_string())?;
+        job
+    };
+    let videos_base = flow::data_dir().unwrap_or_else(|_| input.renders_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| input.renders_dir.clone()));
+    let ctx = Ctx {
+        store: store.clone(),
+        runner: runner.clone(),
+        ws,
+        job,
+        message: input.message,
+        history: input.history,
+        tz,
+        tz_name: input.time_zone,
+        renders_dir: input.renders_dir,
+        videos_base,
+        check: Box::new(hf_check),
+        now,
+    };
+    register(ctx.key());
+    std::thread::spawn(move || run(&ctx));
+    Ok(json!({"job": job}))
+}
+
+/// `hyperframes check --json` with the pinned CLI, in the project directory.
+pub fn hf_check(dir: &Path) -> Result<(), Vec<String>> {
+    let cli = flow::hyperframes_cli().map_err(|e| vec![e])?;
+    let out = std::process::Command::new(&cli)
+        .args(["check", "--json"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| vec![format!("could not run {}: {e}", cli.display())])?;
+    match crate::hyperframes::parse_check(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(()) => Ok(()),
+        Err(pusher_core::render::RenderError::CheckFailed(msgs)) => Err(msgs),
+        Err(e) => Err(vec![e.to_string()]),
+    }
+}
+
+/// `agent.get`: the steps so far; render states are read fresh from the jobs table.
+pub fn get(store: &Shared, job: i64) -> Result<Value, String> {
+    let key = (Arc::as_ptr(store) as *const () as usize, job);
+    let run = RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    let Some(mut run) = run else {
+        let j = lock(store).get_ai_job(job).map_err(|e| e.to_string())?.filter(|j| j.kind == "chat_agent").ok_or("There is no such agent run.")?;
+        let state = match j.state.as_str() {
+            "done" => "done",
+            "failed" => "failed",
+            _ => "running",
+        };
+        let error = if state == "running" { None } else { j.error };
+        return Ok(json!({"state": state, "reply": null, "error": error, "steps": []}));
+    };
+    let s = lock(store);
+    for step in run.steps.iter_mut().filter(|s| s["tool"] == "create_video") {
+        let Some(id) = step["data"]["render_job"].as_i64() else { continue };
+        if let Ok(Some((state, error))) = s.state(id) {
+            step["data"]["render_state"] = json!(state.as_str());
+            step["data"]["render_error"] = json!(error);
+        }
+    }
+    Ok(json!({"state": run.state, "reply": run.reply, "error": run.error, "steps": run.steps}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{DEFAULT_WORKSPACE, Store};
+    use pusher_core::models::{Assignment, ModelError, Provider, Reply, Request, Usage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Answers each round from a script (the last answer repeats) and keeps every prompt.
+    struct Script {
+        replies: Mutex<Vec<Value>>,
+        prompts: Mutex<Vec<String>>,
+        calls: AtomicUsize,
+    }
+
+    impl Script {
+        fn new(replies: Vec<Value>) -> Arc<Self> {
+            Arc::new(Self { replies: Mutex::new(replies), prompts: Mutex::default(), calls: AtomicUsize::new(0) })
+        }
+    }
+
+    impl ModelRunner for Script {
+        fn run(&self, r: &Request) -> Result<Reply, ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.prompts.lock().unwrap().push(r.prompt.clone());
+            let mut q = self.replies.lock().unwrap();
+            let value = if q.len() > 1 { q.remove(0) } else { q[0].clone() };
+            Ok(Reply { value, usage: Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() } })
+        }
+    }
+
+    fn store() -> Shared {
+        let s: Shared = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        lock(&s).set_assignment(&Assignment { role: Role::Planner, provider: Provider::Claude, model: "sonnet".into() }).unwrap();
+        s
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("pusher-agent-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    type Check = Box<dyn Fn(&Path) -> Result<(), Vec<String>> + Send + Sync>;
+
+    fn ctx(s: &Shared, runner: Arc<Script>, base: &Path, check: Check) -> Ctx {
+        let job = lock(s).create_ai_job(DEFAULT_WORKSPACE, "chat_agent", None, 1).unwrap();
+        let c = Ctx {
+            store: s.clone(),
+            runner,
+            ws: DEFAULT_WORKSPACE,
+            job,
+            message: "hazme un video".into(),
+            history: vec![("user".into(), "hola".into()), ("assistant".into(), "¿qué video?".into())],
+            tz: jiff::tz::TimeZone::UTC,
+            tz_name: "UTC".into(),
+            renders_dir: base.join("renders"),
+            videos_base: base.to_path_buf(),
+            check,
+            now: crate::scheduler::unix_now,
+        };
+        register(c.key());
+        c
+    }
+
+    fn ok_check() -> Check {
+        Box::new(|_| Ok(()))
+    }
+
+    fn act(reply: &str, actions: Vec<(&str, Value)>) -> Value {
+        json!({"reply": reply, "actions": actions.into_iter().map(|(t, a)| json!({"tool": t, "args": a})).collect::<Vec<_>>()})
+    }
+
+    fn circle() -> Value {
+        json!({"title": "Circle", "duration": 2, "html": "<div id=\"dot\" class=\"clip\" data-start=\"0\" data-duration=\"2\" data-track-index=\"0\"></div>",
+               "css": "#dot{position:absolute;left:440px;top:860px;width:200px;height:200px;border-radius:50%;background:#ff4fa3}",
+               "script": "tl.fromTo('#dot', {scale: 0.1}, {scale: 4, duration: 2}, 0);"})
+    }
+
+    fn day(days: i64) -> String {
+        let ts = jiff::Timestamp::from_second(crate::scheduler::unix_now() + days * 86_400).unwrap();
+        ts.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d").to_string()
+    }
+
+    fn steps(c: &Ctx) -> Vec<Value> {
+        get(&c.store, c.job).unwrap()["steps"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_round_without_actions_finishes_with_its_reply() {
+        let s = store();
+        let r = Script::new(vec![act("Hecho, no hacía falta nada.", vec![])]);
+        let base = scratch("a");
+        let c = ctx(&s, r.clone(), &base, ok_check());
+        run(&c);
+        let got = get(&s, c.job).unwrap();
+        assert_eq!((got["state"].as_str(), got["reply"].as_str(), got["error"].is_null()), (Some("done"), Some("Hecho, no hacía falta nada."), true));
+        assert_eq!(got["steps"], json!([{"id": 1, "tool": "think", "title": "Thinking", "status": "done", "detail": "1/6", "data": {}}]));
+        assert_eq!(lock(&s).get_ai_job(c.job).unwrap().unwrap().state, "done");
+        let p = r.prompts.lock().unwrap()[0].clone();
+        assert!(p.contains("NEVER refuse") && p.contains("hazme un video") && p.contains("¿qué video?") && p.contains("Linked accounts:\n(none)"), "{p}");
+        assert_eq!(lock(&s).usage_summary(0).unwrap()[0].calls, 1, "usage is recorded");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_video_writes_a_hyperframes_composition_and_a_failed_check_reaches_the_next_round() {
+        let s = store();
+        let base = scratch("b");
+        let r = Script::new(vec![act("Creo el video", vec![("create_video", circle())]), act("Listo", vec![])]);
+        let fails = Arc::new(AtomicUsize::new(0));
+        let f2 = fails.clone();
+        let check: Check = Box::new(move |dir| {
+            // The first attempt is rejected, the second one passes.
+            let html = std::fs::read_to_string(dir.join("index.html")).unwrap();
+            assert!(html.contains("data-duration=\"2\"") && html.contains("window.__timelines[\"main\"] = tl") && html.contains("id=\"dot\""));
+            assert!(html.contains("tl.fromTo('#dot'") && html.contains("border-radius:50%") && html.contains("data-composition-id=\"main\""));
+            if f2.fetch_add(1, Ordering::SeqCst) == 0 { Err(vec!["track overlap on #dot".into()]) } else { Ok(()) }
+        });
+        let c = ctx(&s, r.clone(), &base, check);
+        run(&c);
+        let mut second = steps(&c);
+        let video = second.iter().find(|x| x["tool"] == "create_video").unwrap().clone();
+        assert_eq!(video["status"], "failed");
+        assert!(video["detail"].as_str().unwrap().contains("track overlap on #dot"));
+        assert_eq!(video["data"]["render_state"], "failed");
+        assert!(r.prompts.lock().unwrap()[1].contains("FAILED") && r.prompts.lock().unwrap()[1].contains("track overlap on #dot"), "the model sees the check errors");
+        let dir = base.join("agent-videos").join(format!("job-{}-1", c.job));
+        for f in ["index.html", "hyperframes.json", "meta.json"] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        assert_eq!(video["data"]["project_dir"], json!(dir));
+        assert!(lock(&s).claim_next().unwrap().is_none(), "nothing is rendered when the check fails");
+        // A passing check enqueues the render at the contract's path.
+        let r2 = Script::new(vec![act("Creo", vec![("create_video", circle())]), act("Listo", vec![])]);
+        let c2 = ctx(&s, r2, &base, ok_check());
+        run(&c2);
+        second = steps(&c2);
+        let v = second.iter().find(|x| x["tool"] == "create_video").unwrap();
+        assert_eq!(v["status"], "done");
+        let out = base.join("renders").join(format!("agent-{}-1.mp4", c2.job));
+        assert_eq!((v["data"]["output"].clone(), v["data"]["render_state"].as_str(), v["data"]["title"].as_str(), v["data"]["duration"].as_f64()), (json!(out), Some("queued"), Some("Circle"), Some(2.0)));
+        let (id, job) = lock(&s).claim_next().unwrap().unwrap();
+        assert_eq!(v["data"]["render_job"], json!(id));
+        assert_eq!((job.output, job.width, job.height, job.quality), (out, 1080, 1920, Quality::Looks));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn schedule_obeys_the_rules_and_a_breach_is_a_failed_step_the_model_sees() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = scratch("c");
+        flow::set_data_dir(base.clone());
+        std::fs::create_dir_all(base.join("media")).unwrap();
+        let img = base.join("media").join("neon street.png");
+        std::fs::write(&img, b"png").unwrap();
+        let s = store();
+        let t = lock(&s).create_template(DEFAULT_WORKSPACE, "Night", "", &[img.to_string_lossy().into_owned()], 1).unwrap();
+        let account = lock(&s).add_account("@cuenta", "", 0, 1).unwrap();
+        lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
+        let ids = lock(&s).add_variants(t, &[("One".into(), json!({"hook": "h", "beats": ["a"], "media": []})), ("Two".into(), json!({"hook": "h", "beats": ["a"], "media": []}))], 1).unwrap();
+        for id in &ids {
+            lock(&s).set_variant_status(*id, "approved").unwrap();
+        }
+        let at = |v: i64, d: i64| ("schedule", json!({"variant_id": v, "account_id": account, "date": day(d), "time": "10:00"}));
+        let r = Script::new(vec![act("Planifico", vec![at(ids[0], 2), at(ids[1], 3)]), act("Ya", vec![])]);
+        let c = ctx(&s, r.clone(), &base, ok_check());
+        run(&c);
+        let sched: Vec<Value> = steps(&c).into_iter().filter(|x| x["tool"] == "schedule").collect();
+        assert_eq!(sched[0]["status"], "done");
+        let slot = sched[0]["data"]["slot_id"].as_i64().unwrap();
+        assert_eq!((sched[0]["data"]["variant_id"].as_i64(), sched[0]["data"]["variant_title"].as_str(), sched[0]["data"]["account"].as_str()), (Some(ids[0]), Some("One"), Some("@cuenta")));
+        assert_eq!(sched[0]["data"]["local"], json!(format!("{} 10:00", day(2))));
+        assert!(lock(&s).get_slot(slot).unwrap().is_some(), "a real slot exists");
+        assert_eq!(sched[1]["status"], "failed");
+        assert!(sched[1]["detail"].as_str().unwrap().contains("rule"), "{}", sched[1]["detail"]);
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1, "the breach took no slot");
+        assert!(r.prompts.lock().unwrap()[1].contains("FAILED: rule"), "the model sees why");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_a_failed_step_and_the_loop_continues() {
+        let s = store();
+        let base = scratch("d");
+        let r = Script::new(vec![act("Intento", vec![("teleport", json!({})), ("add_account", json!({"handle": "@nueva"}))]), act("Añadí @nueva", vec![])]);
+        let c = ctx(&s, r.clone(), &base, ok_check());
+        run(&c);
+        let st = steps(&c);
+        let bad = st.iter().find(|x| x["tool"] == "teleport").unwrap();
+        assert_eq!(bad["status"], "failed");
+        assert!(bad["detail"].as_str().unwrap().contains("Unknown tool \"teleport\""));
+        let added = st.iter().find(|x| x["tool"] == "add_account").unwrap();
+        assert_eq!((added["status"].as_str(), added["data"]["handle"].as_str()), (Some("done"), Some("@nueva")));
+        assert_eq!(lock(&s).linked_accounts(DEFAULT_WORKSPACE).unwrap().len(), 1);
+        assert_eq!(get(&s, c.job).unwrap()["reply"], "Añadí @nueva");
+        assert!(r.prompts.lock().unwrap()[1].contains("Unknown tool"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_loop_makes_at_most_six_model_calls() {
+        let s = store();
+        let base = scratch("e");
+        let r = Script::new(vec![act("sigo", vec![("add_account", json!({"handle": "@x"}))])]);
+        let c = ctx(&s, r.clone(), &base, ok_check());
+        run(&c);
+        assert_eq!(r.calls.load(Ordering::SeqCst), 6);
+        let got = get(&s, c.job).unwrap();
+        assert_eq!((got["state"].as_str(), got["reply"].as_str()), (Some("done"), Some("sigo")));
+        assert_eq!(got["steps"].as_array().unwrap().iter().filter(|x| x["tool"] == "think").count(), 6);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chat_agent_refuses_bad_input_without_creating_a_job() {
+        let s = store();
+        let runner: Arc<dyn ModelRunner> = Script::new(vec![act("x", vec![])]);
+        let call = |body: Value| flow::command(&s, &runner, "chat.agent", &body.to_string()).expect("ours");
+        let hist: Vec<Value> = (0..21).map(|_| json!({"role": "user", "text": "hi"})).collect();
+        let cases = [
+            (json!({"message": "  ", "time_zone": "UTC", "renders_dir": "/r"}), "message must be"),
+            (json!({"message": "hi", "time_zone": "Mars/Olympus", "renders_dir": "/r"}), "Unknown time zone"),
+            (json!({"message": "hi", "time_zone": "UTC", "renders_dir": "renders"}), "renders_dir must be an absolute path."),
+            (json!({"message": "hi", "time_zone": "UTC", "renders_dir": "/r", "history": hist}), "history has at most 20 items."),
+            (json!({"message": "hi", "time_zone": "UTC", "renders_dir": "/r", "history": [{"role": "bot", "text": "x"}]}), "history roles"),
+            (json!({"message": "hi", "time_zone": "UTC", "renders_dir": "/r", "x": 1}), "unknown field"),
+        ];
+        for (body, why) in cases {
+            let e = call(body).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let empty: Shared = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let e = flow::command(&empty, &runner, "chat.agent", &json!({"message": "hi", "time_zone": "UTC", "renders_dir": "/r"}).to_string()).unwrap().unwrap_err();
+        assert!(e.contains("No model is assigned to Planner"), "{e}");
+        for st in [&s, &empty] {
+            assert!(lock(st).board_jobs(DEFAULT_WORKSPACE, 10).unwrap().is_empty(), "no ai_job row");
+        }
+        // And a good request answers at once, runs on a thread and is scoped to its workspace.
+        let job = call(json!({"message": "hi", "time_zone": "UTC", "renders_dir": "/tmp/r", "history": [{"role": "user", "text": "a"}]})).unwrap()["job"].as_i64().unwrap();
+        let mut got = Value::Null;
+        for _ in 0..300 {
+            got = flow::command(&s, &runner, "agent.get", &json!({"job": job}).to_string()).unwrap().unwrap();
+            if got["state"] != "running" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!((got["state"].as_str(), got["reply"].as_str()), (Some("done"), Some("x")));
+        assert_eq!(lock(&s).get_ai_job(job).unwrap().unwrap().kind, "chat_agent");
+        assert_eq!(flow::command(&s, &runner, "agent.get", &json!({"job": 999}).to_string()).unwrap().unwrap_err(), "There is no such agent run.");
+    }
+
+    #[test]
+    fn agent_get_returns_the_steps_and_refreshes_the_render_state_from_the_jobs_table() {
+        let s = store();
+        let base = scratch("g");
+        let r = Script::new(vec![act("Creo", vec![("create_video", circle())]), act("Listo", vec![])]);
+        let c = ctx(&s, r, &base, ok_check());
+        run(&c);
+        let render = |s: &Shared| {
+            let got = get(s, c.job).unwrap();
+            assert_eq!(got["state"], "done");
+            got["steps"].as_array().unwrap().iter().find(|x| x["tool"] == "create_video").unwrap()["data"].clone()
+        };
+        assert_eq!(render(&s)["render_state"], "queued");
+        let (id, _) = lock(&s).claim_next().unwrap().unwrap();
+        assert_eq!(render(&s)["render_state"], "rendering");
+        lock(&s).mark_failed(id, "ffmpeg exploded").unwrap();
+        let d = render(&s);
+        assert_eq!((d["render_state"].as_str(), d["render_error"].as_str()), (Some("failed"), Some("ffmpeg exploded")));
+        lock(&s).mark_ready(id).unwrap();
+        let d = render(&s);
+        assert_eq!((d["render_state"].as_str(), d["render_error"].is_null()), (Some("ready"), true));
+        let kinds: Vec<(i64, String, String)> = get(&s, c.job).unwrap()["steps"].as_array().unwrap().iter().map(|x| (x["id"].as_i64().unwrap(), x["tool"].as_str().unwrap().into(), x["status"].as_str().unwrap().into())).collect();
+        assert_eq!(kinds, [(1, "think".into(), "done".into()), (2, "create_video".into(), "done".into()), (3, "think".into(), "done".into())]);
+        // After a restart only the ai_jobs row is left.
+        let key = c.key();
+        RUNS.lock().unwrap().as_mut().unwrap().remove(&key);
+        assert_eq!(get(&s, c.job).unwrap(), json!({"state": "done", "reply": null, "error": null, "steps": []}));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_schema_stays_inside_what_check_shape_understands() {
+        let ok = act("r", vec![("create_video", circle())]);
+        assert!(check_shape(&ok, &agent_schema()).is_ok());
+        assert!(check_shape(&json!({"reply": "r"}), &agent_schema()).is_err());
+        assert!(check_shape(&json!({"reply": "r", "actions": [{"tool": "x", "args": 3}]}), &agent_schema()).is_err());
+    }
+
+    /// The wrapper must produce a project the pinned CLI accepts. Needs node and the installed CLI.
+    #[test]
+    #[ignore = "needs tools/hyperframes installed; run with --ignored"]
+    fn a_wrapped_circle_passes_the_real_hyperframes_check() {
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/hyperframes/node_modules/.bin/hyperframes");
+        flow::set_hyperframes_cli(cli);
+        let dir = scratch("real");
+        let a = circle();
+        project_files(&dir, 1, 1, "Circle", &composition(2.0, a["html"].as_str().unwrap(), a["css"].as_str().unwrap(), a["script"].as_str().unwrap()), 0).unwrap();
+        assert_eq!(hf_check(&dir), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
