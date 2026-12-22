@@ -40,6 +40,10 @@ A workspace: `id, name, root, media_dir, default, accounts (ids linked to it), c
 - The posting rule is per account, not per workspace: it checks the account's slots in every workspace.
 - `account.remove` also removes the account's links.
 
+**`chat.agent` attachments.** Besides `message`, `time_zone`, `history` and `renders_dir`, the request takes two optional lists, each at most 20 entries (a repeated entry counts once):
+- `media`: absolute paths of existing files; they are listed in the agent prompt as attached media. Otherwise `media must be absolute paths of existing files: <path>.` or `media has at most 20 files.`.
+- `accounts`: the accounts the owner mentioned with `@`, `[{"id", "handle", "network"}]`. Only `id` is trusted; the daemon reads handle and network from its own store and lists them in the prompt (`Accounts the owner mentioned with @ ...`) so the agent uses those accounts. Each id must exist (`There is no such account: <id>.`) and be linked to the workspace (`<handle> is not linked to this workspace.`); a malformed list answers `accounts must be a list of {id, handle, network}.` and more than 20 `accounts has at most 20 entries.`. A refused request creates no job.
+
 **Folders.** A workspace keeps `media/`, `projects/` and `renders/` under its `root`. `variant.schedule` builds the variant's project and render in the workspace's own `projects/` and `renders/`.
 
 **Migration.** A `pusher.db` from before workspaces opens with all templates, AI jobs and slots in a default workspace named `Default` whose root is the data directory (so `media/`, `projects/` and `renders/` keep their paths), and every existing account linked to it. Opening it again changes nothing.

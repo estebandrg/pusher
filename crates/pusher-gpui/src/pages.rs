@@ -58,7 +58,28 @@ impl PusherApp {
 
 
         let can_send = !self.typing && (!self.input.trim().is_empty() || !self.media.selected.is_empty());
-        let input_line = div().id("chat-draft")
+        let popup = self.mention_popup().map(|(token, list)| {
+            let at = self.mention.selected.min(list.len() - 1);
+            div().absolute().bottom(px(36.0)).left_0().w(px(320.0)).max_w_full().occlude()
+                .flex().flex_col().p_1().rounded(px(12.0)).bg(hex_a(0x0b060a, 0xfa))
+                .border_1().border_color(rgb(tokens::PANEL_BORDER))
+                .shadow(vec![ui::shadow(0.6, 30.0, 12.0, -6.0)])
+                .children(list.into_iter().enumerate().map(|(i, s)| {
+                    let (token, pick) = (token.clone(), s.pick.clone());
+                    div().id(("mention", i)).flex().items_center().justify_between().gap_2().px_2().py_1().rounded(px(8.0))
+                        .cursor_pointer().text_size(px(13.0))
+                        .aria_label(format!("Mention {}", s.label))
+                        .bg(if i == at { hex_a(tokens::ACCENT, 0x30) } else { hex_a(tokens::TEXT, 0) })
+                        .hover(|st| st.bg(hex_a(tokens::TEXT, 0x14)))
+                        .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                            app.mention_pick(&token, pick.clone(), cx);
+                            window.focus(&app.input_focus, cx);
+                        }))
+                        .child(div().min_w_0().overflow_hidden().child(s.label))
+                        .child(div().flex_none().text_size(px(11.0)).text_color(muted(0.65)).child(s.detail))
+                }))
+        });
+        let input_line = div().id("chat-draft").relative()
             .aria_label("Chat draft. Enter sends; Shift+Enter inserts a new line.")
             .flex().items_start().gap_1().w_full().min_w_0().min_h(px(32.0))
             .py_1().text_size(px(14.0)).cursor(CursorStyle::IBeam)
@@ -68,6 +89,7 @@ impl PusherApp {
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::on_input_key))
+            .children(popup)
             .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(112.0))
                 .overflow_y_scroll().track_scroll(&self.draft_scroll)
                 .whitespace_normal()

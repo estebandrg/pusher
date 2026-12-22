@@ -85,6 +85,9 @@ pub(crate) struct Ctx {
     pub history: Vec<(String, String)>,
     /// Files the owner attached to this message (validated absolute paths).
     pub media: Vec<String>,
+    /// Accounts the owner mentioned with @ (validated: they exist and are linked to the workspace),
+    /// one prompt line each: `id <id>: <handle> (<network>)`.
+    pub accounts: Vec<String>,
     pub tz: jiff::tz::TimeZone,
     pub tz_name: String,
     pub renders_dir: PathBuf,
@@ -646,6 +649,14 @@ and say so.\n\n",
             ctx.media.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")
         )
     };
+    let mentioned = if ctx.accounts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Accounts the owner mentioned with @ in this message (they are linked to this workspace; use exactly these accounts for what they ask, by id):\n{}\n\n",
+            ctx.accounts.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n")
+        )
+    };
     let done = if transcript.is_empty() {
         "(nothing yet: this is your first round)".to_owned()
     } else {
@@ -660,7 +671,7 @@ Current local date and time in {tz}: {now}. All dates and times you write are lo
 {context}\n\n\
 Conversation so far:\n{history}\n\n\
 Owner's new message:\n{message}\n\n\
-{attached}\
+{attached}{mentioned}\
 What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n\
 Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\": object}}]}}. The daemon runs your actions in order, shows each to the owner as a live \
 card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done and what is still missing, by name. The owner already sees every video, template and schedule as a card with live progress, so never \
@@ -689,6 +700,7 @@ Posting to TikTok right now is a button the owner presses; you cannot do it.",
         history = if history.is_empty() { "(none)".to_owned() } else { history.join("\n") },
         message = ctx.message,
         attached = attached,
+        mentioned = mentioned,
     ))
 }
 
@@ -758,6 +770,8 @@ pub struct Input {
     pub time_zone: String,
     pub history: Vec<(String, String)>,
     pub media: Vec<String>,
+    /// Ids of the accounts mentioned with @; checked against the store by `start`.
+    pub accounts: Vec<i64>,
     pub renders_dir: PathBuf,
 }
 
@@ -788,11 +802,12 @@ pub fn parse_input(o: &serde_json::Map<String, Value>) -> Result<Input, String> 
         }
     }
     let media = parse_media(o.get("media"))?;
+    let accounts = parse_accounts(o.get("accounts"))?;
     let dir = o.get("renders_dir").and_then(Value::as_str).ok_or("renders_dir must be a string")?.trim();
     if !dir.starts_with('/') || dir.len() > 1024 || dir.chars().any(char::is_control) {
         return Err("renders_dir must be an absolute path.".into());
     }
-    Ok(Input { message, time_zone, history, media, renders_dir: dir.into() })
+    Ok(Input { message, time_zone, history, media, accounts, renders_dir: dir.into() })
 }
 
 /// `media`: at most 20 absolute paths of existing files, a repeated path counted once.
@@ -817,9 +832,44 @@ fn parse_media(v: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// `accounts`: at most 20 `{id, handle, network}` entries; only the ids are trusted (the store
+/// is asked for the rest). A repeated id counts once.
+fn parse_accounts(v: Option<&Value>) -> Result<Vec<i64>, String> {
+    let items = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_array().ok_or("accounts must be a list of {id, handle, network}.")?,
+    };
+    if items.len() > MAX_ATTACHED {
+        return Err(format!("accounts has at most {MAX_ATTACHED} entries."));
+    }
+    let mut out: Vec<i64> = Vec::new();
+    for item in items {
+        let id = item.get("id").and_then(Value::as_i64).ok_or("accounts must be a list of {id, handle, network}.")?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// The prompt lines of mentioned accounts: each must exist and be linked to `ws`.
+fn mentioned_accounts(store: &Shared, ws: i64, ids: &[i64]) -> Result<Vec<String>, String> {
+    let st = lock(store);
+    let mut lines = Vec::new();
+    for &id in ids {
+        let a = st.get_account(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("There is no such account: {id}."))?;
+        if !st.is_linked(ws, a.id).map_err(|e| e.to_string())? {
+            return Err(format!("{} is not linked to this workspace.", a.handle));
+        }
+        lines.push(format!("id {}: {} ({})", a.id, a.handle, a.network));
+    }
+    Ok(lines)
+}
+
 /// `chat.agent`: create the job, register the run and work on a thread.
 pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Input) -> Result<Value, String> {
     let tz = crate::planner::parse_zone(&input.time_zone)?;
+    let accounts = mentioned_accounts(store, ws, &input.accounts)?;
     let a = assignment_for(store, Role::Planner)?;
     let now = crate::scheduler::unix_now;
     let job = {
@@ -838,6 +888,7 @@ pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Inpu
         message: input.message,
         history: input.history,
         media: input.media,
+        accounts,
         tz,
         tz_name: input.time_zone,
         renders_dir: input.renders_dir,
@@ -949,6 +1000,7 @@ pub(super) mod tests {
             message: "hazme un video".into(),
             history: vec![("user".into(), "hola".into()), ("assistant".into(), "¿qué video?".into())],
             media: Vec::new(),
+            accounts: Vec::new(),
             tz: jiff::tz::TimeZone::UTC,
             tz_name: "UTC".into(),
             renders_dir: base.join("renders"),

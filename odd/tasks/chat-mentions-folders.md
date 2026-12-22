@@ -10,8 +10,8 @@ S4 "Y integracion con un worktree existe de cambio de UI." — owner choice: "S�
 ## Tasks
 T1 S4 — commit pusher-vectors WIP on feat/studio-vectors, merge into feat/consolidate, resolve conflicts, full tests. route: parent — clean merge — commit: e10dbc5 (merged)
 T2 S1 — chat input caret follows the text. route: inline — caret drawn as the last glyph (logic::draft_with_caret), 172 GUI tests — commit: see fix(gpui) caret
-T3 S3 — media folders: storage, API, library UI with nested folders, menu and drag. route: worker (writer rule: 2 independent heavy units with T4) — commit: -
-T4 S2 — @ mentions: picker for media and accounts, @media/ name search, reference passed to the agent. route: worker (parallel with T3) — commit: -
+T3 S3 — media folders: storage, API, library UI with nested folders, menu and drag. route: worker (writer rule: 2 independent heavy units with T4) — done, 8 folder tests, 180 GUI tests; drag/menus not run on screen (owner) — commit: 64b816f
+T4 S2 — @ mentions: picker for media and accounts, @media/ name search, reference passed to the agent. route: worker (parallel with T3) — done, 6 mention + 2 agent tests; full suite 53/186/244; popup not run on screen (owner) — commit: see feat @ mentions
 
 ## Log
 L1 (user) "Cuando escribo en el chat no me sigue la barrita de texto donde escribo, añadi soporte a poner un @ para seleccionar media, cuentas conectadas. Necesito que en media library pueda crear carpetas para organizar media. Y integracion con un worktree existe de cambio de UI."

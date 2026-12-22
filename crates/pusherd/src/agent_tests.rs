@@ -164,3 +164,62 @@ fn experiment_status_reports_unmeasured_posts_as_not_measured_never_zero() {
     assert_eq!(st[2]["detail"], "There is no such experiment.");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn chat_agent_accounts_are_validated_and_listed_in_the_prompt() {
+    let s = store();
+    let base = scratch("mention-accounts");
+    let mine = lock(&s).add_account_on("tiktok", "@mine", "", 0, 1).unwrap();
+    lock(&s).link_account(DEFAULT_WORKSPACE, mine).unwrap();
+    let loose = lock(&s).add_account_on("youtube", "@loose", "", 0, 1).unwrap();
+    let script = Script::new(vec![act("ok", vec![])]);
+    let runner: Arc<dyn ModelRunner> = script.clone();
+    let call = |accounts: Value| {
+        let body = json!({"message": "publica en @mine", "time_zone": "UTC", "renders_dir": base.join("renders"), "accounts": accounts});
+        flow::command(&s, &runner, "chat.agent", &body.to_string()).expect("ours")
+    };
+    let many: Vec<Value> = (0..21).map(|_| json!({"id": mine, "handle": "@mine", "network": "tiktok"})).collect();
+    let cases = [
+        (json!("x"), "accounts must be a list".to_owned()),
+        (json!([{"handle": "@mine"}]), "accounts must be a list".to_owned()),
+        (json!([{"id": 999, "handle": "@ghost", "network": "tiktok"}]), "There is no such account: 999.".to_owned()),
+        (json!([{"id": loose, "handle": "@loose", "network": "youtube"}]), "@loose is not linked to this workspace.".to_owned()),
+        (json!(many), "accounts has at most 20 entries.".to_owned()),
+    ];
+    for (accounts, why) in cases {
+        let e = call(accounts).unwrap_err();
+        assert!(e.contains(&why), "{e}");
+    }
+    assert!(lock(&s).board_jobs(DEFAULT_WORKSPACE, 10).unwrap().is_empty(), "a refused account creates no job");
+    assert!(script.prompts.lock().unwrap().is_empty(), "the model is never asked");
+
+    let job = call(json!([{"id": mine, "handle": "@mine", "network": "tiktok"}, {"id": mine, "handle": "@mine", "network": "tiktok"}])).unwrap()["job"].as_i64().unwrap();
+    for _ in 0..300 {
+        if flow::command(&s, &runner, "agent.get", &json!({"job": job}).to_string()).unwrap().unwrap()["state"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let p = script.prompts.lock().unwrap()[0].clone();
+    assert!(p.contains("Accounts the owner mentioned"), "{p}");
+    assert_eq!(p.matches(&format!("id {mine}: @mine (tiktok)")).count(), 1, "a repeated account is listed once: {p}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn chat_agent_without_accounts_has_no_accounts_section() {
+    let s = store();
+    let base = scratch("mention-none");
+    let script = Script::new(vec![act("ok", vec![])]);
+    let runner: Arc<dyn ModelRunner> = script.clone();
+    let body = json!({"message": "hola", "time_zone": "UTC", "renders_dir": base.join("renders")});
+    let job = flow::command(&s, &runner, "chat.agent", &body.to_string()).unwrap().unwrap()["job"].as_i64().unwrap();
+    for _ in 0..300 {
+        if flow::command(&s, &runner, "agent.get", &json!({"job": job}).to_string()).unwrap().unwrap()["state"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!script.prompts.lock().unwrap()[0].contains("Accounts the owner mentioned"));
+    let _ = std::fs::remove_dir_all(&base);
+}

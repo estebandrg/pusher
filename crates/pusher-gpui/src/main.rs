@@ -27,6 +27,7 @@ mod drawer;
 mod layout;
 mod logic;
 mod media;
+mod mentions;
 mod metrics;
 mod pages;
 mod store;
@@ -262,6 +263,7 @@ pub struct PusherApp {
     widths: Widths,
     splitter_press_x: f32,
     media: drawer::MediaDrawer,
+    mention: mentions::State,
 }
 
 impl PusherApp {
@@ -355,6 +357,7 @@ impl PusherApp {
             widths: Widths::default(),
             splitter_press_x: 0.0,
             media: drawer::MediaDrawer::new(library, cx),
+            mention: Default::default(),
         };
 
         app.refresh_media(cx);
@@ -647,6 +650,8 @@ impl PusherApp {
             if text.is_empty() { names } else { format!("{text}\n\n{names}") }
         };
         let text = if text.is_empty() { "Use the attached media.".to_owned() } else { text };
+        let accounts = mentions::still_mentioned(&text, &std::mem::take(&mut self.mention.chosen));
+        self.mention.fetched = false;
         let sid = self.current;
         self.store.push(sid, true, &shown, now_secs());
         self.messages.push(Message {
@@ -661,7 +666,7 @@ impl PusherApp {
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
 
-        self.agent_submit_media(sid, text, media, cx);
+        self.agent_submit_media(sid, text, media, accounts, cx);
     }
 
     fn is_paste(key: &gpui::Keystroke) -> bool {
@@ -671,8 +676,93 @@ impl PusherApp {
             && !key.modifiers.shift
     }
 
+    /// The open `@` popup: the token being typed and what it suggests.
+    pub(crate) fn mention_popup(&self) -> Option<(mentions::Token, Vec<mentions::Suggestion>)> {
+        let token = mentions::active_token(&self.input)?;
+        if self.mention.dismissed.as_deref() == Some(token.text.as_str()) {
+            return None;
+        }
+        let list = mentions::suggest(&token.text, &self.media.library(), &self.mention.media, &self.mention.accounts);
+        (!list.is_empty()).then_some((token, list))
+    }
+
+    /// Put a suggestion in the draft; media joins the attachments, an account the mentions.
+    pub(crate) fn mention_pick(&mut self, token: &mentions::Token, pick: mentions::Pick, cx: &mut Context<Self>) {
+        match &pick {
+            mentions::Pick::Media(path) => {
+                if !self.media.selected.contains(path) {
+                    self.media.selected.push(path.clone());
+                }
+            }
+            mentions::Pick::Account(a) => {
+                if !self.mention.chosen.iter().any(|c| c.id == a.id) {
+                    self.mention.chosen.push(a.clone());
+                }
+            }
+            mentions::Pick::Folder => {}
+        }
+        self.input = mentions::apply(&self.input, token, &pick);
+        self.mention.selected = 0;
+        self.draft_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Read the library and the connected accounts off the UI thread when a token opens.
+    fn mention_load(&mut self, cx: &mut Context<Self>) {
+        if self.mention.fetched || mentions::active_token(&self.input).is_none() {
+            return;
+        }
+        self.mention.fetched = true;
+        let (client, library) = (self.client.clone(), self.media.library());
+        cx.spawn(async move |this, cx| {
+            let (media, accounts) = cx
+                .background_executor()
+                .spawn(async move {
+                    let media = media::list(&library).unwrap_or_default();
+                    let accounts = client
+                        .call("account.list", &serde_json::json!({}), Duration::from_secs(5))
+                        .map(|v| flow_model::parse_accounts(&v))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| a.auth_state == "linked")
+                        .map(|a| mentions::Account { id: a.id, handle: a.handle, network: a.network })
+                        .collect::<Vec<_>>();
+                    (media, accounts)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.mention.media = media;
+                app.mention.accounts = accounts;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Keys while the popup is open; `true` when one was used.
+    fn mention_key(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some((token, list)) = self.mention_popup() else { return false };
+        let last = list.len() - 1;
+        let at = self.mention.selected.min(last);
+        match key.key.as_str() {
+            "up" => self.mention.selected = at.saturating_sub(1),
+            "down" => self.mention.selected = (at + 1).min(last),
+            "enter" if key.modifiers.shift => return false,
+            "enter" | "tab" => self.mention_pick(&token, list[at].pick.clone(), cx),
+            "escape" => self.mention.dismissed = Some(token.text),
+            _ => return false,
+        }
+        true
+    }
+
     fn on_input_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if !(key.modifiers.control || key.modifiers.alt || key.modifiers.platform) && self.mention_key(key, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if Self::is_paste(key) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 chat_search::insert_draft(&mut self.input, &text);
@@ -698,6 +788,16 @@ impl PusherApp {
         if key.key != "escape" {
             self.draft_scroll.scroll_to_bottom();
         }
+        self.mention.selected = 0;
+        match mentions::active_token(&self.input) {
+            Some(t) if self.mention.dismissed.as_deref() == Some(t.text.as_str()) => {}
+            Some(_) => self.mention.dismissed = None,
+            None => {
+                self.mention.dismissed = None;
+                self.mention.fetched = false;
+            }
+        }
+        self.mention_load(cx);
         cx.notify();
     }
 

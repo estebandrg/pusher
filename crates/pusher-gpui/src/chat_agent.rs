@@ -88,12 +88,13 @@ impl PusherApp {
 
     /// Send the message to the agent. `typing` stays on until the loop ends.
     pub(crate) fn agent_submit(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
-        self.agent_submit_media(sid, text, Vec::new(), cx);
+        self.agent_submit_media(sid, text, Vec::new(), Vec::new(), cx);
     }
 
     /// Like `agent_submit`, with the files the owner picked in the Media library:
     /// they go to the daemon as `media` (existing absolute paths, at most 20).
-    pub(crate) fn agent_submit_media(&mut self, sid: u64, text: String, media: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// `accounts` are the ones the owner mentioned with `@`: they go as `accounts: [{id, handle, network}]`.
+    pub(crate) fn agent_submit_media(&mut self, sid: u64, text: String, media: Vec<PathBuf>, accounts: Vec<crate::mentions::Account>, cx: &mut Context<Self>) {
         // Earlier turns, without the opening greeting and without the message just sent.
         let mut earlier: Vec<(bool, String)> = self
             .store
@@ -110,6 +111,9 @@ impl PusherApp {
         let media = am::media_paths(&media);
         if !media.is_empty() {
             body["media"] = json!(media);
+        }
+        if !accounts.is_empty() {
+            body["accounts"] = json!(accounts.iter().take(am::MEDIA_MAX).map(|a| json!({"id": a.id, "handle": a.handle, "network": a.network})).collect::<Vec<_>>());
         }
         self.chat_agent.runs.insert(sid, AgentRun::new());
         let client = self.client.clone();
