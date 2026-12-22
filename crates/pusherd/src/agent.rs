@@ -95,6 +95,12 @@ pub(crate) struct Ctx {
     pub videos_base: PathBuf,
     /// `hyperframes check --json` on a project directory: the error messages when it fails.
     pub check: Box<dyn Fn(&Path) -> Result<(), Vec<String>> + Send + Sync>,
+    /// ffprobe of a sound file (the audio plan reads real lengths).
+    pub probe: Box<dyn Fn(&Path) -> Result<crate::compose::Probe, String> + Send + Sync>,
+    /// The facts of a rendered mp4 (duration, size, sound), by ffprobe.
+    pub measure: Box<dyn Fn(&Path) -> Result<Value, String> + Send + Sync>,
+    /// How long `create_video` waits for its render before answering "still rendering".
+    pub render_wait: std::time::Duration,
     pub now: fn() -> i64,
 }
 
@@ -244,7 +250,14 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> 
 }
 
 /// Wrap the model's markup, CSS and GSAP script into a HyperFrames composition.
+#[allow(dead_code)]
 pub(crate) fn composition(duration: f64, html: &str, css: &str, script: &str) -> String {
+    composition_with(duration, html, css, script, None)
+}
+
+/// The same page with the audio tags, their CSS and the plan marker; without `extra` it is byte for byte `composition`.
+pub(crate) fn composition_with(duration: f64, html: &str, css: &str, script: &str, extra: Option<&crate::agent_video::Extra>) -> String {
+    let (audio, audio_css, marker) = extra.map(|e| (e.body.as_str(), e.css.as_str(), e.marker.as_str())).unwrap_or(("", "", ""));
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -256,13 +269,13 @@ pub(crate) fn composition(duration: f64, html: &str, css: &str, script: &str) ->
       * {{ margin: 0; padding: 0; box-sizing: border-box; }}
       html, body {{ margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #0b0610; }}
       #root {{ position: relative; width: 100%; height: 100%; overflow: hidden; font-family: sans-serif; background: #0b0610; }}
-{css}
+{css}{audio_css}
     </style>
   </head>
   <body>
-    <div id="root" data-composition-id="main" data-start="0" data-duration="{duration}" data-width="1080" data-height="1920">
+    <div id="root" data-composition-id="main" data-start="0" data-duration="{duration}" data-width="1080" data-height="1920"{marker}>
 {html}
-    </div>
+{audio}    </div>
     <script>
       window.__timelines = window.__timelines || {{}};
       const tl = gsap.timeline({{ paused: true }});
@@ -314,34 +327,87 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
     if html.len() > MAX_CODE || css.len() > MAX_CODE || script.len() > MAX_CODE {
         return Err("html, css and script are limited to 60000 characters each.".into());
     }
+    // Library files and the audio plan: every path is checked (and a voice made) before anything is written.
+    let prep = crate::agent_video::prepare(ctx, a, duration)?;
+    let names: Vec<String> = prep.copy.iter().map(|(n, _)| n.clone()).collect();
+    let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).map(|d| d.0).unwrap_or_default();
+    for code in [html, css, script] {
+        crate::still::check_page_references(code, &library).map_err(|_| {
+            "The page names a local file (file:, an absolute path or ..). A video reads only the library files listed in `assets` (as assets/<name>), data: and https addresses.".to_owned()
+        })?;
+    }
+    crate::agent_video::check_asset_names(&[html, css, script], &names)?;
+    let final_duration = prep.duration;
     let dir = ctx.videos_base.join("agent-videos").join(format!("job-{}-{n}", ctx.job));
     let output = ctx.renders_dir.join(format!("agent-{}-{n}.mp4", ctx.job));
-    let mut data = json!({"title": title, "duration": duration, "project_dir": dir, "output": output, "render_job": null,
+    let mut data = json!({"title": title, "duration": final_duration, "project_dir": dir, "output": output, "render_job": null,
                           "render_state": "checking", "render_error": null});
+    if final_duration != duration {
+        data["requested_duration"] = json!(duration);
+    }
+    if let Some(audio) = &prep.audio {
+        data["audio"] = audio.clone();
+        data["voice"] = audio["voice"].clone();
+    }
+    if !prep.assets.is_empty() {
+        data["assets"] = json!(prep.assets);
+    }
     ctx.set_data(step, data.clone());
-    project_files(&dir, n, ctx.job, &title, &composition(duration, html, css, script), (ctx.now)())?;
+    let fail = |data: &mut Value, e: String| {
+        data["render_state"] = json!("failed");
+        data["render_error"] = json!(e.clone());
+        Fail { msg: e, data: Some(data.clone()) }
+    };
+    if !prep.copy.is_empty() {
+        let assets = dir.join("assets");
+        if let Err(e) = std::fs::create_dir_all(&assets) {
+            return Err(fail(&mut data, format!("Could not create {}: {e}", assets.display())));
+        }
+        for (name, src) in &prep.copy {
+            if let Err(e) = std::fs::copy(src, assets.join(name)) {
+                return Err(fail(&mut data, format!("Could not copy {} into the video: {e}", src.display())));
+            }
+        }
+    }
+    project_files(&dir, n, ctx.job, &title, &composition_with(final_duration, html, css, script, prep.extra.as_ref()), (ctx.now)())?;
     if let Err(msgs) = (ctx.check)(&dir) {
         let why = format!("The composition failed `hyperframes check`; fix it and call create_video again:\n- {}", msgs.join("\n- "));
         data["render_state"] = json!("failed");
         data["render_error"] = json!(why);
         return Err(Fail { msg: why, data: Some(data) });
     }
-    let fail = |data: &mut Value, e: String| {
-        data["render_state"] = json!("failed");
-        data["render_error"] = json!(e.clone());
-        Fail { msg: e, data: Some(data.clone()) }
-    };
     if let Err(e) = std::fs::create_dir_all(&ctx.renders_dir) {
         return Err(fail(&mut data, format!("Could not create {}: {e}", ctx.renders_dir.display())));
     }
-    let job = RenderJob { project_dir: dir, output, quality: Quality::Looks, width: 1080, height: 1920 };
-    match lock(&ctx.store).enqueue(&job) {
-        Ok(id) => {
-            data["render_job"] = json!(id);
-            data["render_state"] = json!("queued");
-            Ok((Some(format!("Render started ({duration} s, 1080x1920); the owner watches its progress live in the chat")), data))
+    let job = RenderJob { project_dir: dir, output: output.clone(), quality: Quality::Looks, width: 1080, height: 1920 };
+    let id = match lock(&ctx.store).enqueue(&job) {
+        Ok(id) => id,
+        Err(e) => return Err(fail(&mut data, e.to_string())),
+    };
+    data["render_job"] = json!(id);
+    data["render_state"] = json!("queued");
+    // Wait for the render and report what the file really holds, so the answer can be checked against the request.
+    match crate::agent_video::wait_for_render(ctx, id, ctx.render_wait) {
+        Err(e) => {
+            let why = format!("The render failed: {e}");
+            return Err(fail(&mut data, why));
         }
-        Err(e) => Err(fail(&mut data, e.to_string())),
+        Ok(None) => Ok((Some(format!("Render started ({final_duration} s, 1080x1920); it is still rendering, the owner watches its progress live in the chat")), data)),
+        Ok(Some(())) => {
+            data["render_state"] = json!("ready");
+            match (ctx.measure)(&output) {
+                Ok(m) => {
+                    let sound = if m["has_audio"] == json!(true) { "with sound" } else { "without sound" };
+                    let detail = format!("Rendered: {} s, {}x{}, {sound}", m["duration"], m["width"], m["height"]);
+                    data["measured"] = m;
+                    Ok((Some(detail), data))
+                }
+                Err(e) => {
+                    data["measured_error"] = json!(e);
+                    Ok((Some("Rendered; its facts could not be measured".into()), data))
+                }
+            }
+        }
     }
 }
 
@@ -675,7 +741,7 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     } else {
         format!(
             "Media the owner attached to this message (absolute paths of files that exist on this computer): {}. Use them: pass the paths as `media` in create_template \
-(that is how a template gets its images and clips); create_video cannot embed outside files, so when the owner wants a video made from them, create the template with them \
+(that is how a template gets its images and clips); create_video embeds only files of the media library (assets), not outside paths, so when the owner wants a video made from attached files, create the template with them \
 and say so.\n\n",
             ctx.media.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")
         )
@@ -709,11 +775,18 @@ card, then calls you again with their results. When all the work is done, answer
 write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\
 Use Markdown only inside the reply string: simple prose for short answers, lists for steps, or a pipe table with a header and separator row when comparing metrics or schedules. Never wrap the JSON in a code fence.\n\n\
 Tools:\n\
-- create_video {{title, duration (seconds, 0.5-60), html, css?, script?}}: makes a 1080x1920 video and renders it. You write the body markup (it goes inside the root \
+- create_video {{title, duration (seconds, 0.5-60), html, css?, script?, assets?: [library paths], audio?: {{voice?, music?, sfx?, captions?}}}}: composes ONE finished 1080x1920 mp4, picture and sound together, \
+and renders it; the answer carries the facts measured on the rendered file (duration, size, has_audio, the voice used). You write the body markup (it goes inside the root \
 element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
-RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…); \
-give elements ids and position them absolutely inside the 1080x1920 canvas; use only CSS and inline SVG (no external images, fonts or scripts); animate with tl.fromTo/tl.to on \
-those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). The result of the check is returned to you: if it fails, fix the markup and call create_video again.\n\
+RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…; with audio use 30-99, the daemon uses 5-29 and 100+ for sound and captions); \
+give elements ids and position them absolutely inside the 1080x1920 canvas; animate with tl.fromTo/tl.to on \
+those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). \
+Use inline SVG and CSS for drawings (no external scripts or fonts). `assets` lists files of the media library (images, clips, sounds: the photos you made, voiceovers, anything library.list shows); each is copied into the video and \
+you use it in the markup as assets/<name>: the answer gives the mapping (library path → assets/<name>, the name is the file's name in lower case with dashes, a repeated name gets -2); the page may read only those files, data: and https addresses. \
+`audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon speaks `text` with the Fish Audio voice named by `voice`, a title or a 32-hex id, saves it in the library folder voiceovers/, and spends the owner's credit) \
+or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
+The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
+If something fails, the reason comes back (no Fish key, no credit, an unknown voice with its close titles, a missing library file, a failed check or render): fix it and call create_video again.\n\
 - create_template {{name, notes, media?: [paths]}}: a reusable template; media are files of the media library, files the owner attached to this message, or the \"output\" path of a create_video of this run.\n\
 - analyze_template {{template_id}}: analyse a template (needed before variants).\n\
 - generate_variants {{template_id, count (1-10)}}: write variants of an analysed template.\n\
@@ -725,6 +798,14 @@ those ids and make the animation fill the duration; the first frame (0 s) is the
 - pause_campaign {{campaign_id}} / resume_campaign {{campaign_id}}\n\
 - create_experiment {{name, arms: [{{label, variant_ids: [1-6 approved, unscheduled variant ids]}}] (2-4 arms), accounts: [1-6 account ids], times: [\"HH:MM\"] (2-6, each in a different hour), time_zone?, starts_on?, metric?: views|engagement}}: compares groups of variants under balanced conditions; it is planned first and created only if every post passes the rules.\n\
 - experiment_status {{experiment_id?}}: how an experiment is going (every experiment when no id is given). Report numbers as they are; a post that is not measured yet has no number.\n\
+How to work, for any request: map what the owner asks onto the tools you have. Media (photos, voices) is generated into the library first (the pusher tool: photos.create, voice.create, …); \
+a video is composed with create_video from any library files (assets) and audio; still images come from still.render; library.list shows what exists. \
+A request for a video means one finished mp4 made by create_video with its sound inside: do not create templates, variants, approvals, schedules or posts for it. Never approve, schedule, publish or delete unless the owner asked for exactly that. \
+When the owner gives a length, write the voice script to fit it (about 2.3 words per second in Spanish) and say the final length that create_video reports. \
+When the owner describes a voice (\"mujer motivadora\", \"voz grave\"), search with the pusher command voice.search (query, language), pick the best match and say which voice you used; use the exact title or id in audio.voice.voice. \
+Captions only when the owner asks for them. Music and sound effects come only from library audio files (list them with library.list); if there are none, say so instead of inventing paths. \
+After create_video, check the measured result against what was asked (length, has_audio, size, the voice) and fix it with another create_video or say plainly what differs. \
+When something is truly not possible with the tools, say exactly what is missing instead of detouring through templates, variants or scheduling.\n\
 {generic}\
 Posting, auto_publish and the other irreversible actions only happen through the pusher commands marked [needs the owner's confirmation]: they wait for the owner's click and you say what is waiting.\n\
 Trending TikTok sounds cannot be added through the API. When the owner wants a trending TikTok sound, send the video with the pusher command slot.publish and mode \"draft\" (it lands in their TikTok inbox; it still waits for their confirmation) and tell them to open TikTok, add the sound in the app and post it (the slot then shows sent_to_inbox: it is a draft, not a post, and nothing is measured until the owner posts it). Never mix commercial music into the video; royalty-free music from the library can be mixed in instead.",
@@ -939,6 +1020,9 @@ pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Inpu
         renders_dir: input.renders_dir,
         videos_base,
         check: Box::new(hf_check),
+        probe: Box::new(crate::compose::probe),
+        measure: Box::new(crate::agent_video::measure_output),
+        render_wait: crate::agent_video::RENDER_WAIT,
         now,
     };
     register(ctx.key());
@@ -1001,6 +1085,10 @@ mod plan_tests;
 mod command_tests;
 
 #[cfg(test)]
+#[path = "agent_video_tests.rs"]
+mod video_tests;
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::store::{DEFAULT_WORKSPACE, Store};
@@ -1011,7 +1099,7 @@ pub(super) mod tests {
     pub(super) struct Script {
         replies: Mutex<Vec<Value>>,
         pub(super) prompts: Mutex<Vec<String>>,
-        calls: AtomicUsize,
+        pub(super) calls: AtomicUsize,
     }
 
     impl Script {
@@ -1061,6 +1149,9 @@ pub(super) mod tests {
             renders_dir: base.join("renders"),
             videos_base: base.to_path_buf(),
             check,
+            probe: Box::new(crate::compose::probe),
+            measure: Box::new(crate::agent_video::measure_output),
+            render_wait: std::time::Duration::ZERO,
             now: crate::scheduler::unix_now,
         };
         register(c.key());

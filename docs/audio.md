@@ -55,6 +55,27 @@ From the chat, the owner can say it in plain words and the agent runs the comman
 
 The agent looks the voice up if it is unsure (`voice.search`), runs `variant.voiceover {variant, voice: "Ana"}`, picks a track in `lofi/` with `library.list` and calls `variant.set_audio {variant, music: {file: "lofi/<track>.mp3"}, sfx: [{file: "<folder>/whoosh.wav", at: 2}], captions: true}`. Another request can use another voice: nothing fixes one.
 
+## Videos from the chat
+
+The chat agent's own video tool, `create_video`, takes the same plan, so one request makes one mp4 with picture and sound, with no template, variant or schedule in between:
+
+```json
+{"title": "Stickmans neon", "duration": 7, "html": "...", "script": "...",
+ "assets": ["photos/neon-stickman.png"],
+ "audio": {"voice": {"text": "Hola, hoy empieza todo.", "voice": "Ana", "language": "es"},
+           "music": {"file": "lofi/bed.mp3", "volume": 0.35},
+           "sfx": [{"file": "fx/whoosh.wav", "at": 2}],
+           "captions": false}}
+```
+
+- `audio.voice` is `{text, voice, speed?, language?, model?}` (Fish Audio speaks `text` with the voice named by title or 32-hex id and saves `voiceovers/<words>.mp3` plus its `.words.json` in the library) or `{file, words_file?}` (a library voice). `music`, `sfx` and `captions` are as in the table above and take library sound files only; library paths are checked like `variant.set_audio` (inside the library, no links, no dot folders), and every path is checked before Fish is called so a typo spends no credit.
+- `assets` lists any library files (images, clips, sounds) to copy into the project as `assets/<name>` (file name in lower case with dashes, `-2` for a repeat); the answer returns the mapping and the page may use only those files.
+- The length is `max(duration, voice length + 0.6 s)`, at most 60 s; the page's timeline and `data-duration` use it, so the animation has to fill it. The answer reports `duration`, `requested_duration` (when different), the voice (`title`, `id`, `file`, `duration`) and, once the render is done, the facts measured on the mp4: `duration`, `width`x`height`, `has_audio`, `size_bytes`.
+- A voice error (no key, no credit, an unknown voice with its close titles, a script over 59.4 s) comes back as the tool's error; nothing is written or rendered. A Fish voice that was made stays in `voiceovers/`.
+- Visual elements should use `data-track-index` 30-99 when there is audio: the daemon writes the sound at 5-29 and captions at 100+.
+
+The agent is told to search voices with `voice.search` when the owner describes one, to size the script (about 2.3 Spanish words per second) to the length asked, to add captions only when asked, to take music and effects only from library files, and to check the measured result against the request.
+
 ## Trending TikTok sounds
 
 TikTok's API cannot add a trending sound. There are two ways to a video with music, and Pusher never mixes commercial music into the mp4:

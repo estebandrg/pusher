@@ -37,7 +37,7 @@ pub(crate) fn script_text(brief: &Value) -> String {
 
 /// `rel` as a plain file of the library (never through a link) that `accept` likes:
 /// its normalised relative path and its real path.
-fn library_file(library: &Path, rel: &str, accept: &dyn Fn(&Path) -> bool, what: &str) -> Result<(String, PathBuf), String> {
+pub(crate) fn library_file(library: &Path, rel: &str, accept: &dyn Fn(&Path) -> bool, what: &str) -> Result<(String, PathBuf), String> {
     let parts = crate::still::parts(rel)?;
     let (name, dirs) = parts.split_last().ok_or_else(|| format!("“{rel}” is not {what}."))?;
     let dir = crate::still::library_folder(library, &dirs.join("/"), false).map_err(|e| if e.contains("was not found") { format!("“{rel}” was not found in the media library.") } else { e })?;
@@ -141,7 +141,7 @@ fn object<'a>(v: &'a Value, k: &str) -> Result<&'a Map<String, Value>, String> {
     v.as_object().ok_or_else(|| format!("{k} must be an object"))
 }
 
-fn parse_voice(library: &Path, v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_voice(library: &Path, v: &Value) -> Result<Value, String> {
     let o = only(object(v, "voice")?, &["file", "words_file"])?;
     let (file, path) = sound(library, text(o, "file")?)?;
     let words = match opt_text(o, "words_file")? {
@@ -160,13 +160,13 @@ fn parse_voice(library: &Path, v: &Value) -> Result<Value, String> {
     Ok(json!({"file": file, "words_file": words}))
 }
 
-fn parse_music(library: &Path, v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_music(library: &Path, v: &Value) -> Result<Value, String> {
     let o = only(object(v, "music")?, &["file", "volume"])?;
     let (file, _) = sound(library, text(o, "file")?)?;
     Ok(json!({"file": file, "volume": number(o, "volume", false)?.unwrap_or(audio::DEFAULT_MUSIC_VOLUME)}))
 }
 
-fn parse_sfx(library: &Path, v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_sfx(library: &Path, v: &Value) -> Result<Value, String> {
     let list = v.as_array().ok_or("sfx must be a list of {file, at, volume?}")?;
     if list.len() > MAX_SFX {
         return Err(format!("At most {MAX_SFX} sound effects."));
@@ -181,7 +181,7 @@ fn parse_sfx(library: &Path, v: &Value) -> Result<Value, String> {
 }
 
 /// The settings after `req` changed the fields it names, checked as a whole. `None`: nothing is left to keep.
-fn merged(library: &Path, current: Option<&Value>, req: &Map<String, Value>) -> Result<Option<Value>, String> {
+pub(crate) fn merged(library: &Path, current: Option<&Value>, req: &Map<String, Value>) -> Result<Option<Value>, String> {
     let mut m = current.and_then(Value::as_object).cloned().map(|mut c| {
         for (k, v) in empty() {
             c.entry(k).or_insert(v);

@@ -186,6 +186,37 @@ fn music_html(name: &str, duration: f64, volume: f64, duck_to: f64, spans: &[(f6
 
 const CAPTION_CSS: &str = ".caption { position: absolute; left: 70px; right: 70px; bottom: 520px; box-sizing: border-box; padding: 18px 32px; border-radius: 28px; background: rgba(8, 4, 12, 0.6); color: #fff; text-align: center; font-size: 68px; font-weight: 900; line-height: 1.1; text-shadow: 0 0 10px #f65e9f, 0 0 26px #b44cff; }\n";
 
+/// The template's own soundtrack, at full volume.
+fn plain_soundtrack(name: &str, duration: f64) -> String {
+    format!("<audio id=\"music\" class=\"clip\" src=\"assets/{name}\" data-start=\"0\" data-duration=\"{}\" data-track-index=\"5\" data-volume=\"1\"></audio>\n", secs(duration))
+}
+
+/// ` data-pusher-audio-plan="true"` (with its leading space) when the tracks have sound; else nothing.
+pub fn marker_attr(t: &Tracks) -> String {
+    if t.voice.is_some() || t.music.is_some() || !t.sfx.is_empty() { format!(" {AUDIO_PLAN_MARKER}") } else { String::new() }
+}
+
+/// Write the audio tags of `t` into `body`, in page order: the music (`soundtrack` stands in when the
+/// plan has none), the voice, the effects and the captions. Returns the CSS the captions need
+/// (empty without captions). Shared by the variant page and the agent's own videos.
+pub fn write_tracks(t: &Tracks, soundtrack: Option<String>, body: &mut String) -> String {
+    if let Some(m) = &t.music {
+        body.push_str(&music_html(&m.name, m.duration, m.volume, m.duck_to, &t.spans));
+    } else if let Some(s) = soundtrack {
+        body.push_str(&s);
+    }
+    if let Some(v) = &t.voice {
+        let _ = writeln!(body, "<audio id=\"voice\" class=\"clip\" src=\"assets/{}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"6\" data-volume=\"{}\"></audio>", v.name, secs(v.start), secs(v.duration), secs(v.volume));
+    }
+    for (n, s) in t.sfx.iter().enumerate() {
+        let _ = writeln!(body, "<audio id=\"sfx{n}\" class=\"clip\" src=\"assets/{}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\" data-volume=\"{}\"></audio>", s.name, secs(s.start), secs(s.duration), 7 + n, secs(s.volume));
+    }
+    for (n, c) in t.captions.iter().enumerate() {
+        let _ = writeln!(body, "<div id=\"c{n}\" class=\"caption clip\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\">{}</div>", secs(c.start), secs(c.end - c.start), 100 + n, escape(&c.text));
+    }
+    if t.captions.is_empty() { String::new() } else { CAPTION_CSS.to_owned() }
+}
+
 /// The composition. `names[i]` is the file name of media `i` inside `assets/`.
 pub fn html(plan: &Plan, names: &[String]) -> String {
     html_with(plan, names, None)
@@ -208,33 +239,19 @@ pub fn html_with(plan: &Plan, names: &[String], tracks: Option<&Tracks>) -> Stri
         let _ = writeln!(body, "<{tag} id=\"v{n}\" class=\"clip\" src=\"assets/{name}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\"{extra}>{end}", secs(v.start), secs(v.duration), 1 + n % 2);
     }
     let mut css = String::new();
-    let marker = match tracks {
-        Some(t) if t.voice.is_some() || t.music.is_some() || !t.sfx.is_empty() => format!(" {AUDIO_PLAN_MARKER}"),
-        _ => String::new(),
-    };
+    let marker = tracks.map(marker_attr).unwrap_or_default();
     if let Some(t) = tracks {
-        if let Some(m) = &t.music {
-            body.push_str(&music_html(&m.name, m.duration, m.volume, m.duck_to, &t.spans));
+        let soundtrack = if t.music.is_some() {
+            None
         } else if let (Some((index, dur)), true) = (plan.soundtrack, t.voice.is_some()) {
             // The template's own music also gives way to the voice.
-            body.push_str(&music_html(&names[index], dur.min(plan.total), audio::DEFAULT_MUSIC_VOLUME, audio::DEFAULT_DUCK_TO, &t.spans));
-        } else if let Some((index, dur)) = plan.soundtrack {
-            let _ = writeln!(body, "<audio id=\"music\" class=\"clip\" src=\"assets/{}\" data-start=\"0\" data-duration=\"{}\" data-track-index=\"5\" data-volume=\"1\"></audio>", names[index], secs(dur.min(plan.total)));
-        }
-        if let Some(v) = &t.voice {
-            let _ = writeln!(body, "<audio id=\"voice\" class=\"clip\" src=\"assets/{}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"6\" data-volume=\"{}\"></audio>", v.name, secs(v.start), secs(v.duration), secs(v.volume));
-        }
-        for (n, s) in t.sfx.iter().enumerate() {
-            let _ = writeln!(body, "<audio id=\"sfx{n}\" class=\"clip\" src=\"assets/{}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\" data-volume=\"{}\"></audio>", s.name, secs(s.start), secs(s.duration), 7 + n, secs(s.volume));
-        }
-        for (n, c) in t.captions.iter().enumerate() {
-            let _ = writeln!(body, "<div id=\"c{n}\" class=\"caption clip\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\">{}</div>", secs(c.start), secs(c.end - c.start), 100 + n, escape(&c.text));
-        }
-        if !t.captions.is_empty() {
-            css = CAPTION_CSS.to_owned();
-        }
+            Some(music_html(&names[index], dur.min(plan.total), audio::DEFAULT_MUSIC_VOLUME, audio::DEFAULT_DUCK_TO, &t.spans))
+        } else {
+            plan.soundtrack.map(|(index, dur)| plain_soundtrack(&names[index], dur.min(plan.total)))
+        };
+        css = write_tracks(t, soundtrack, &mut body);
     } else if let Some((index, dur)) = plan.soundtrack {
-        let _ = writeln!(body, "<audio id=\"music\" class=\"clip\" src=\"assets/{}\" data-start=\"0\" data-duration=\"{}\" data-track-index=\"5\" data-volume=\"1\"></audio>", names[index], secs(dur.min(plan.total)));
+        body.push_str(&plain_soundtrack(&names[index], dur.min(plan.total)));
     }
     for (n, t) in plan.texts.iter().enumerate() {
         let class = if t.hook { "text hook clip" } else { "text beat clip" };
@@ -301,59 +318,70 @@ fn probe_sound(path: &Path, what: &str, probe_fn: &dyn Fn(&Path) -> Result<Probe
     Ok(p)
 }
 
+/// A sound file copied into the project's `assets/`: its name there, its source and its probe.
+pub type SoundFile = (String, PathBuf, Probe);
+
+/// The audio plan resolved for a video whose own length is `base()`: the tracks, the files to copy
+/// and the final length (the voice plus its tail when longer; at most `MAX_TOTAL`). `base` runs after
+/// the voice is probed, so errors come in the same order as before.
+pub fn audio_tracks(a: &AudioPlan, base: &dyn Fn() -> Result<f64, String>, probe_fn: &dyn Fn(&Path) -> Result<Probe, String>) -> Result<(Tracks, Vec<SoundFile>, f64), String> {
+    let mut sounds: Vec<SoundFile> = Vec::new();
+    let voice = match &a.voice {
+        Some(v) => {
+            let p = probe_sound(&v.file, "voiceover", probe_fn)?;
+            Some((v, p))
+        }
+        None => None,
+    };
+    let voice_secs = voice.as_ref().map(|(_, p)| p.duration);
+    let plan_total = audio::composition_duration(base()?, voice_secs);
+    if plan_total > MAX_TOTAL {
+        return Err(format!("The voiceover is too long for a {MAX_TOTAL} s post ({:.1} s).", voice_secs.unwrap_or(0.0)));
+    }
+    // The real file decides the length; the sidecar's duration only has to be plausible.
+    let mut checked = a.clone();
+    if let (Some(cv), Some(secs)) = (checked.voice.as_mut(), voice_secs) {
+        cv.duration = secs;
+    }
+    audio::validate(&checked, plan_total)?;
+    let mut t = Tracks::default();
+    let mut add = |src: &Path, stem: &str, p: Probe| {
+        let name = format!("{stem}.{}", p.extension);
+        sounds.push((name.clone(), src.to_path_buf(), p));
+        name
+    };
+    if let Some((v, p)) = voice {
+        t.spans = audio::speech_spans(&v.words, audio::SPAN_JOIN_SECS);
+        if a.captions {
+            t.captions = audio::caption_groups(&v.words);
+        }
+        let dur = p.duration;
+        t.voice = Some(SoundClip { name: add(&v.file, "voice", p), start: 0.0, duration: dur.min(plan_total), volume: 1.0 });
+    }
+    if let Some(m) = &a.music {
+        let p = probe_sound(&m.file, "music", probe_fn)?;
+        let dur = p.duration.min(plan_total);
+        t.music = Some(MusicClip { name: add(&m.file, "music", p), duration: dur, volume: m.volume, duck_to: m.duck_to });
+    }
+    for (i, s) in a.sfx.iter().enumerate() {
+        let p = probe_sound(&s.file, &format!("sound effect {}", i + 1), probe_fn)?;
+        let dur = p.duration.min(plan_total - s.at);
+        t.sfx.push(SoundClip { name: add(&s.file, &format!("sfx-{}", i + 1), p), start: s.at, duration: dur, volume: s.volume });
+    }
+    Ok((t, sounds, plan_total))
+}
+
 /// Like `build_project`, plus the audio plan: voiceover, music ducked under the voice, sound
 /// effects and captions. The video lasts as long as the voice (plus a short tail) when that is longer.
 #[allow(clippy::too_many_arguments)]
 pub fn build_project_with_audio(dir: &Path, id: i64, hook: &str, beats: &[String], media: &[PathBuf], audio_plan: Option<&AudioPlan>, probe_fn: &dyn Fn(&Path) -> Result<Probe, String>) -> Result<(PathBuf, Plan), String> {
     let probes: Vec<Probe> = media.iter().map(|p| probe_fn(p)).collect::<Result<_, _>>()?;
-    let mut sounds: Vec<(String, PathBuf, Probe)> = Vec::new(); // (asset name, source, probe)
+    let mut sounds: Vec<SoundFile> = Vec::new();
     let mut tracks = None;
     let mut plan_total = 0.0;
     if let Some(a) = audio_plan {
-        let voice = match &a.voice {
-            Some(v) => {
-                let p = probe_sound(&v.file, "voiceover", probe_fn)?;
-                Some((v, p))
-            }
-            None => None,
-        };
-        let voice_secs = voice.as_ref().map(|(_, p)| p.duration);
-        let base = plan(hook, beats, &probes)?.total;
-        plan_total = audio::composition_duration(base, voice_secs);
-        if plan_total > MAX_TOTAL {
-            return Err(format!("The voiceover is too long for a {MAX_TOTAL} s post ({:.1} s).", voice_secs.unwrap_or(0.0)));
-        }
-        // The real file decides the length; the sidecar's duration only has to be plausible.
-        let mut checked = a.clone();
-        if let (Some(cv), Some(secs)) = (checked.voice.as_mut(), voice_secs) {
-            cv.duration = secs;
-        }
-        audio::validate(&checked, plan_total)?;
-        let mut t = Tracks::default();
-        let mut add = |src: &Path, stem: &str, p: Probe| {
-            let name = format!("{stem}.{}", p.extension);
-            sounds.push((name.clone(), src.to_path_buf(), p));
-            name
-        };
-        if let Some((v, p)) = voice {
-            t.spans = audio::speech_spans(&v.words, audio::SPAN_JOIN_SECS);
-            if a.captions {
-                t.captions = audio::caption_groups(&v.words);
-            }
-            let dur = p.duration;
-            t.voice = Some(SoundClip { name: add(&v.file, "voice", p), start: 0.0, duration: dur.min(plan_total), volume: 1.0 });
-        }
-        if let Some(m) = &a.music {
-            let p = probe_sound(&m.file, "music", probe_fn)?;
-            let dur = p.duration.min(plan_total);
-            t.music = Some(MusicClip { name: add(&m.file, "music", p), duration: dur, volume: m.volume, duck_to: m.duck_to });
-        }
-        for (i, s) in a.sfx.iter().enumerate() {
-            let p = probe_sound(&s.file, &format!("sound effect {}", i + 1), probe_fn)?;
-            let dur = p.duration.min(plan_total - s.at);
-            t.sfx.push(SoundClip { name: add(&s.file, &format!("sfx-{}", i + 1), p), start: s.at, duration: dur, volume: s.volume });
-        }
-        tracks = Some(t);
+        let (t, s, total) = audio_tracks(a, &|| Ok(plan(hook, beats, &probes)?.total), probe_fn)?;
+        (tracks, sounds, plan_total) = (Some(t), s, total);
     }
     let plan = plan_min(hook, beats, &probes, plan_total)?;
     let project = dir.join(format!("variant-{id}"));

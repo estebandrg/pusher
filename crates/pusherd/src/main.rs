@@ -1,5 +1,6 @@
 mod agent;
 mod agent_commands;
+mod agent_video;
 mod campaigns;
 mod codex_images;
 mod experiments;
