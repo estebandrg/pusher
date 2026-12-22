@@ -1,0 +1,44 @@
+# Audio in videos
+
+A video can carry a voiceover, background music that gives way to the voice, sound effects at chosen moments and word-synced captions. The plan lives in `pusher_core::audio::AudioPlan`; `pusherd::compose::build_project_with_audio` turns it into a HyperFrames project (pinned 0.10.46). Without a plan nothing changes: `build_project` still plays the template's first sound file at full volume.
+
+## The plan
+
+| Part | Fields | Notes |
+|---|---|---|
+| `voice` | `file`, `words [{text,start,end}]`, `duration` | A library audio file plus its timings. |
+| `music` | `file`, `volume` (0.35), `duck_to` (0.14) | Starts with the video, fades in 0.5 s and out 1 s; never longer than the video. |
+| `sfx[]` | `file`, `at` (s), `volume` (1) | Plays once from `at`. |
+| `captions` | bool | Needs a voice with word timings. |
+
+If a voice is given but no `music`, the template's own soundtrack is ducked the same way (0.35 / 0.14).
+
+### Word timings sidecar
+
+The voiceover `<folder>/<slug>.<mp3|wav|opus>` has a sidecar `<same stem>.words.json`:
+
+```json
+{"duration": 7.2, "words": [{"text": "Hola", "start": 0.12, "end": 0.48}]}
+```
+
+Times are seconds from the start of the file. `pusher_core::audio::parse_sidecar` rejects invalid JSON, a missing or non-positive `duration`, words without `text`/`start`/`end`, negative times, `end < start`, words out of order and words ending after `duration` (50 ms slack), naming the word number.
+
+## Length
+
+The video lasts `max(template length, voice length + 0.6 s)`. The last picture is held and the beats are spread over the new length. The voice length is read from the audio file itself (ffprobe). A post made here is at most 60 s, so a voice over 59.4 s is refused.
+
+## Ducking
+
+Words closer than 0.5 s are merged into one speech span. For each span the music goes from full level to `duck_to` in 0.25 s ending when the span starts, stays there, and returns in 0.25 s after the span ends. It is written as a HyperFrames `data-automation` volume lane on the music clip: `data-volume` is the music `volume`, lane values multiply it (1 = full, `duck_to / volume` = ducked); the lane has at most 512 points.
+
+## Captions
+
+Only when `captions` is true. Words are grouped into lines of at most 4 words and 22 characters; a pause of 0.6 s or more starts a new line. A line shows from its first word and stays 0.15 s after its last (never into the next line). Style: white 68 px extra-bold text with a pink/violet glow on a translucent dark backing, 520 px above the bottom edge so the TikTok interface does not cover it. Hook and beat text are unchanged.
+
+## Validation and limits
+
+Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrames' +12 dB cap). Effects must start at 0 or later and before the video ends; the voice must fit the video; captions need a voice with words. Every audio file must be a sound file ffprobe can read. A render of a page with `<audio>` clips is rejected if the mp4 has no audio stream (`a:0`).
+
+## Not done here
+
+Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, and the wiring from variants, Fish Audio and the agent (task T4).
