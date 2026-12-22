@@ -145,7 +145,7 @@ impl Message {
     pub fn parsed(&self) -> &Parsed {
         self.parsed.get_or_init(|| Parsed {
             card: self.card.as_ref().and_then(agent_model::parse_card),
-            blocks: if self.from_user { Vec::new() } else { agent_model::parse_blocks(self.text.as_ref()) },
+            blocks: if self.from_user { agent_model::parse_blocks(&composer::sent_ranges(&self.text).0) } else { agent_model::parse_blocks(self.text.as_ref()) },
         })
     }
 }
@@ -1725,9 +1725,9 @@ mod message_cache_tests {
     }
 
     #[test]
-    fn user_messages_and_plain_replies_carry_no_card_and_user_text_is_not_split() {
+    fn chat_ux_user_text_has_markdown_but_no_card() {
         let user = message(true, "- not a list, just what I typed", None);
-        assert!(user.parsed().blocks.is_empty() && user.parsed().card.is_none());
+        assert!(matches!(user.parsed().blocks.as_slice(), [agent_model::Block::Bullet(_)]) && user.parsed().card.is_none());
         let plain = message(false, "ok", None);
         assert!(plain.parsed().card.is_none());
         assert_eq!(plain.parsed().blocks.len(), 1);

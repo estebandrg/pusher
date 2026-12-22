@@ -67,6 +67,8 @@ fn agent_error(reason: &str) -> &'static str {
 #[derive(Default)]
 pub(crate) struct AgentState {
     pub runs: HashMap<u64, AgentRun>,
+    pub retrying: HashSet<(u64, i64, i64)>,
+    retry_paths: HashMap<i64, crate::render_paths::RenderPaths>,
     watching: HashSet<render_tracking::RenderKey>,
     /// Activity rows the owner expanded, keyed `"<session>-<job>"`.
     pub expanded: HashSet<String>,

@@ -286,7 +286,9 @@ pub fn command(s: &Step) -> String {
 
 /// The media files a generic step produced (absolute paths, at most 50), in the order the daemon listed them.
 pub fn result_media(s: &Step) -> Vec<String> {
-    if s.tool != "pusher" {
+    let name = command_name(s);
+    if s.tool != "pusher" || matches!(name.rsplit('.').next(), Some("list" | "get" | "search" | "status" | "overview" | "preview" | "trash_list"))
+        || name.ends_with("_status") || name.starts_with("metrics.") || name.starts_with("usage.") || name == "ai.job" {
         return Vec::new();
     }
     s.data["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).filter(|p| p.starts_with('/')).take(50).map(str::to_owned).collect()
@@ -308,15 +310,21 @@ fn units(s: &Step) -> usize {
 /// compact cards and summary coalesce retries of the same failed operation.
 pub fn activity_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
     let mut seen = std::collections::HashSet::new();
-    steps.iter().filter(move |s| {
+    steps.iter().enumerate().filter(move |(index, s)| {
         if s.tool == "think" { return false; }
+        if s.tool == "create_video" && render_stage(s) == RenderStage::Failed
+            && let Some(title) = s.data["title"].as_str().filter(|t| !t.trim().is_empty())
+            && steps[index + 1..].iter().any(|later| later.tool == "create_video"
+                && later.data["title"] == title && render_stage(later) == RenderStage::Ready) {
+            return false;
+        }
         // Each render has its own output and each confirmation its own decision.
         if s.status != StepStatus::Failed || s.tool == "create_video" || s.data["pending"].is_object() {
             return true;
         }
         let Some(reason) = failure_reason(s) else { return true };
         seen.insert((s.tool.as_str(), command_name(s), reason))
-    })
+    }).map(|(_, step)| step)
 }
 
 pub fn command_name(s: &Step) -> &str {
@@ -814,6 +822,22 @@ mod tests {
         assert_eq!(summary(&[running]), "");
         assert_eq!(summary(&[failure, error("photos.create", key), error("still.render", model)]), "3 failed");
         assert_eq!(summary(&[waiting(), waiting()]), "Ran 2 commands");
+    }
+
+    #[test]
+    fn chat_ux_lookups_stay_in_activity_even_with_paths() {
+        for command in ["library.list", "voice.search", "variants.list", "slot.get", "publish.photos_status", "experiment.status"] {
+            let lookup = step("pusher", "done", json!({"command":command,"paths":["/m/private.png"]}));
+            assert!(result_media(&lookup).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn chat_ux_folds_only_a_recovered_video_in_the_same_turn() {
+        let video = |title, state| step("create_video", "done", json!({"title":title,"render_state":state}));
+        let steps = [video("Sky", "failed"), video("Sea","failed"), video("Sky","ready")];
+        assert_eq!(activity_steps(&steps).map(|s| &s.data["title"]).collect::<Vec<_>>(), [ "Sea", "Sky" ]);
+        assert_eq!(activity_steps(&steps[..2]).count(), 2);
     }
 
     #[test]

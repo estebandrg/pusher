@@ -1,11 +1,15 @@
-//! Native, display-only Markdown for assistant replies. No HTML or URL handlers.
+//! Native, selectable Markdown for chat messages. No HTML or URL handlers.
 
 use crate::agent_model::{Alignment, Block, Mark, parse_inline};
 use crate::tokens::{self, hex_a};
 use crate::ui;
-use gpui::{Div, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText, div, prelude::*, px, relative, rgb};
+use gpui::{Div, FontStyle, FontWeight, HighlightStyle, SharedString, div, prelude::*, px, relative, rgb};
 
-fn inline(src: &str) -> StyledText {
+#[path = "selectable.rs"]
+mod selectable;
+use selectable::Selectable;
+
+fn inline(src: &str) -> Selectable {
     let (plain, marks) = parse_inline(src);
     let runs = marks.into_iter().map(|(range, mark)| {
         let style = match mark {
@@ -27,7 +31,7 @@ fn inline(src: &str) -> StyledText {
         };
         (range, style)
     });
-    StyledText::new(plain).with_highlights(runs)
+    Selectable(plain, runs.collect())
 }
 
 fn list_item(marker: Div, text: &str) -> Div {
@@ -92,7 +96,7 @@ fn code(id: SharedString, language: &str, text: &str) -> Div {
                     .font_family("monospace")
                     .text_size(px(13.))
                     .line_height(relative(1.6))
-                    .child(source),
+                    .child(Selectable(source.to_string(), vec![])),
             ),
         )
 }
@@ -135,7 +139,7 @@ fn table(id: SharedString, align: &[Alignment], rows: &[Vec<String>]) -> Div {
                     Alignment::Center => col.text_center(),
                     Alignment::Right => col.text_right(),
                 }
-                .child(inline(cell))
+                .id(("cell", index * align.len() + i)).child(inline(cell))
             }))
         }));
     panel().child(div().id(id).w_full().min_w_0().overflow_x_scroll().child(grid))
@@ -153,9 +157,9 @@ pub(super) fn markdown(blocks: &[Block], key: usize) -> Div {
         .text_color(rgb(tokens::TEXT));
     for (index, block) in blocks.iter().enumerate() {
         let scroll_id = || SharedString::from(format!("markdown-{key}-{index}"));
-        col = col.child(match block {
+        let piece = match block {
             Block::Para(p) => div().w_full().min_w_0().child(inline(p)),
-            Block::Literal(s) => div().w_full().min_w_0().whitespace_normal().child(s.clone()),
+            Block::Literal(s) => div().w_full().min_w_0().whitespace_normal().child(Selectable(s.clone(), vec![])),
             Block::Heading(h) => div()
                 .w_full()
                 .min_w_0()
@@ -179,7 +183,8 @@ pub(super) fn markdown(blocks: &[Block], key: usize) -> Div {
                 .child(inline(text)),
             Block::Code { language, text } => code(scroll_id(), language, text),
             Block::Table { align, rows } => table(scroll_id(), align, rows),
-        });
+        };
+        col = col.child(piece.id(("block", index)));
     }
     col
 }

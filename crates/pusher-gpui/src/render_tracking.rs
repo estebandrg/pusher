@@ -162,6 +162,7 @@ impl PusherApp {
                     let again = changed.is_some() && matches!(report, Report::Queued | Report::Rendering);
                     if !again {
                         app.chat_agent.watching.remove(&key);
+                        if matches!(report, Report::Ready | Report::Failed(_)) && let Some(paths) = key.render.and_then(|id| app.chat_agent.retry_paths.remove(&id)) { paths.cleanup(); }
                     }
                     if changed == Some(true) {
                         if report == Report::Ready {
@@ -180,6 +181,70 @@ impl PusherApp {
     }
 }
 
+fn retry_target(store: &Store, sid: u64, job: i64, step: i64) -> Option<(Value, usize)> {
+    let card = store.get(sid)?.messages.iter().rev().filter_map(|m| m.card.as_ref()).find(|c| c["job"] == job)?;
+    let index = card["steps"].as_array()?.iter().position(|s| s["id"] == step)?;
+    let s = am::parse_step(&card["steps"][index]);
+    (s.tool == "create_video" && am::render_stage(&s) == am::RenderStage::Failed
+        && s.data["render_job"].as_i64().is_some()).then(|| (card.clone(), index))
+}
+
+impl PusherApp {
+    pub(crate) fn retry_video(&mut self, sid: u64, job: i64, step: i64, cx: &mut Context<Self>) {
+        let Some((card, index)) = retry_target(&self.store, sid, job, step) else { return };
+        let data = &card["steps"][index]["data"];
+        let Some(project) = data["project_dir"].as_str().map(std::path::PathBuf::from) else { return };
+        let previous = data["render_job"].clone();
+        let client = self.client.clone();
+        let workspace = client.workspace;
+        if !self.chat_agent.retrying.insert((sid, job, step)) { return; }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let base = client.data_dir().join("agent-videos");
+                if project.parent() != Some(&base)
+                    || !project.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with(&format!("job-{job}-")))
+                    || !project.join("index.html").is_file() {
+                    return Err("The original composition is no longer available.".to_string());
+                }
+                let name = format!("agent-{job}-{step}-retry-{}.mp4", std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+                let paths = crate::render_paths::RenderPaths::new(project, client.root.join("renders"), name, true)
+                    .map_err(|e| e.to_string())?;
+                let reply = client.enqueue(paths.project.to_str().unwrap(), paths.output.to_str().unwrap())?;
+                let Some(id) = reply.strip_prefix("ok ").and_then(|s| s.trim().parse::<i64>().ok()) else {
+                    paths.cleanup();
+                    return Err(reply);
+                };
+                Ok((id, paths))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                if workspace != app.client.workspace { return; }
+                app.chat_agent.retrying.remove(&(sid, job, step));
+                cx.notify();
+                // Re-read after the RPC: a sibling card may have changed in the meantime.
+                let Some((mut card, i)) = retry_target(&app.store, sid, job, step) else { return };
+                let s = &mut card["steps"][i];
+                if s["data"]["render_job"] != previous { return; }
+                match result {
+                    Ok((id, paths)) => {
+                        s["status"] = json!("done");
+                        s["detail"] = Value::Null;
+                        s["data"]["render_job"] = json!(id);
+                        s["data"]["output"] = json!(paths.actual_output);
+                        s["data"]["render_state"] = json!("queued");
+                        s["data"]["render_error"] = Value::Null;
+                        app.chat_agent.retry_paths.insert(id, paths);
+                    }
+                    Err(e) => s["data"]["render_error"] = json!(e),
+                }
+                app.track_reply(sid, &card, cx);
+                replace_card(&mut app.store, &mut app.messages, app.current, sid, job, card);
+            });
+        }).detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +254,17 @@ mod tests {
         json!({"job":job, "elapsed":2.0, "steps":[
             {"id":2, "tool":"create_video", "status":"done", "title":"Demo", "data":{"render_job":render, "render_state":state}}
         ]})
+    }
+
+    #[test]
+    fn chat_ux_retry_targets_only_the_failed_saved_step() {
+        let (mut store, sid, _) = conversation();
+        assert!(retry_target(&store, sid, 7, 2).is_none());
+        store.set_card(sid, 7, video(7, 81, "failed"));
+        let (card, index) = retry_target(&store, sid, 7, 2).unwrap();
+        assert_eq!(card["steps"][index]["data"]["render_job"], 81);
+        assert!(retry_target(&store, sid, 7, 3).is_none());
+        assert!(retry_target(&store, sid, 9, 2).is_none());
     }
 
     fn conversation() -> (Store, u64, Vec<Message>) {

@@ -112,7 +112,7 @@ fn head(icon_path: &str, hue: u32, title: &str, sub: String, right: Option<AnyEl
         .child(
             div().flex().flex_col().flex_1().min_w_0().gap(px(1.0))
                 .child(div().truncate().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::TEXT)).child(title.to_owned()))
-                .child(div().truncate().text_size(px(12.0)).text_color(muted(0.62)).child(sub)),
+                .child(div().truncate().text_size(px(12.0)).text_color(muted(0.62)).child(chat_markdown::markdown(&am::parse_blocks(&sub), 0))),
         )
         .children(right)
 }
@@ -182,23 +182,21 @@ fn status_glyph(s: &Step) -> AnyElement {
 impl PusherApp {
     /// One message of the conversation, without a bubble.
     pub(crate) fn message_row(&self, index: usize, m: &Message, cx: &mut Context<Self>) -> AnyElement {
-        if m.from_user {
-            return div().flex().items_stretch().gap(px(12.0)).w_full().min_w_0()
-                .child(div().w(px(3.0)).flex_none().rounded_full().bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgb(tokens::ACCENT_STRONG), 0.0),
-                    linear_color_stop(hex_a(tokens::ACCENT, 0x40), 1.0),
-                )))
-                .child(div().flex_1().min_w_0().py(px(2.0)).text_size(px(14.5)).line_height(relative(1.55)).font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xfff4f9)).whitespace_normal().child(crate::composer::sent_message(&m.text)))
-                .into_any_element();
-        }
-        let mut col = div().flex().flex_col().gap(px(10.0)).w_full().min_w_0();
         let parsed = m.parsed();
+        let mut col = div().id(SharedString::from(format!("chat-reply-{}-{index}", self.current)))
+            .flex().flex_col().gap_2().w_full().min_w_0();
         if let Some(card) = parsed.card.as_ref() {
             col = col.child(self.run_block(self.current, card.job, &card.steps, false, Duration::from_secs_f32(card.elapsed), cx));
         }
-        col.id(SharedString::from(format!("chat-reply-{}-{index}", self.current))).child(chat_markdown::markdown(&parsed.blocks, index)).into_any_element()
+        if !m.text.is_empty() {
+            let source = m.text.clone();
+            col = col.child(div().flex().items_start().gap_2().w_full()
+                .when(m.from_user, |d| d.pl_3().border_l_2().border_color(rgb(tokens::ACCENT)))
+                .child(div().flex_1().min_w_0().child(chat_markdown::markdown(&parsed.blocks, index)))
+                .child(icon_action("copy-message", "copy", "Copy Markdown").size(px(26.))
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.to_string())))));
+        }
+        col.into_any_element()
     }
 
     /// The run in progress under the last user message.
@@ -234,21 +232,21 @@ impl PusherApp {
                             s.data["pending"]["error"].as_str().or(s.detail.as_deref())
                                 .or_else(|| am::failure_reason(s)).unwrap_or_default()
                         };
-                        div().flex().items_start().gap_2().py_1().min_w_0().text_size(px(12.5))
+                        div().id(("activity-step", s.id as usize)).flex().items_start().gap_2().py_1().min_w_0().text_size(px(12.5))
                             .child(glyph(path, 13., rgb(hue)))
                             .child(div().flex_1().min_w_0().whitespace_normal()
                                 .child(div().text_color(rgb(tokens::TEXT)).child(s.title.clone()))
-                                .children((!detail.is_empty()).then(|| div().text_color(muted(0.72)).child(detail.to_owned()))))
+                                .children((!detail.is_empty()).then(|| div().text_color(muted(0.72)).child(chat_markdown::markdown(&am::parse_blocks(detail), s.id as usize)))))
                             .child(status_glyph(s))
                     })),
             );
         }
         for s in am::activity_steps(steps) {
             // Fileless command receipts are in activity; never suppress a decision or failure.
-            if s.tool == "pusher" && s.status != StepStatus::Failed && am::pending(s).is_none() && am::result_media(s).is_empty() {
+            if (s.tool == "pusher" || s.tool == "experiment_status") && s.status != StepStatus::Failed && am::pending(s).is_none() && am::result_media(s).is_empty() {
                 continue;
             }
-            col = col.child(self.step_card(sid, job, s, cx));
+            col = col.child(div().id(("step", s.id as usize)).child(self.step_card(sid, job, s, cx)));
         }
         col.into_any_element()
     }
@@ -396,7 +394,7 @@ impl PusherApp {
                     .child(div().truncate().flex_1().min_w_0().text_size(px(13.0)).text_color(rgb(tokens::TEXT)).child(s.title.clone()))
                     .child(status_glyph(s));
                 if let Some(detail) = &s.detail {
-                    row = row.child(div().flex_none().text_size(px(12.0)).text_color(muted(0.5)).child(detail.clone()));
+                    row = row.child(div().flex_none().text_size(px(12.0)).text_color(muted(0.5)).child(chat_markdown::markdown(&am::parse_blocks(detail), s.id as usize)));
                 }
                 row.into_any_element()
             }
@@ -504,7 +502,7 @@ impl PusherApp {
         };
         let hint = match stage {
             RenderStage::Unavailable => Some("Reopen this chat to check again."),
-            RenderStage::Failed => Some("Expand activity for details."),
+            RenderStage::Failed => Some(am::failure_reason(s).and_then(|e| e.lines().next()).unwrap_or("The renderer stopped without a reason.")),
             RenderStage::Ready if ready.is_none() => Some("No output file was reported."),
             _ => None,
         };
@@ -514,9 +512,20 @@ impl PusherApp {
             .child(div().flex().items_center().flex_wrap().gap_1().text_size(px(12.)).text_color(rgb(hue))
                 .child(state_icon).child(stage.label())
                 .children(duration.map(|d| div().text_color(muted(0.68)).child(format!("· {d:.1} s · MP4")))))
-            .children(hint.map(|text| div().text_size(px(12.)).text_color(muted(0.72)).child(text)))
+            .children(hint.map(|text| div().truncate().text_size(px(12.)).text_color(muted(0.72)).child(text.to_owned())))
             .children(ready.and_then(|p| Path::new(p).file_name()).map(|name| div().truncate()
                 .text_size(px(11.5)).text_color(muted(0.58)).child(name.to_string_lossy().into_owned()))));
+        if stage == RenderStage::Failed && s.data["render_job"].as_i64().is_some()
+            && !self.chat_agent.runs.contains_key(&sid) {
+            let step = s.id;
+            if self.chat_agent.retrying.contains(&(sid, job, step)) {
+                row = row.child(ui::spinner(16., rgb(tokens::ACCENT)));
+            } else {
+                row = row.child(crate::decisions::button("retry-video", "Retry", true)
+                    .child(ui::icon("refresh-cw", 14., rgb(tokens::TEXT)))
+                    .on_click(cx.listener(move |app, _, _, cx| app.retry_video(sid, job, step, cx))));
+            }
+        }
         if let Some(path) = ready {
             let target = PathBuf::from(path);
             let folder = target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);

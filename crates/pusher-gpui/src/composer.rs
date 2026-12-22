@@ -369,7 +369,7 @@ impl PusherApp {
 
 // History stores plain text. Recognize handles only at word starts, using the
 // saved attachment names to disambiguate filenames that contain spaces.
-fn sent_ranges(text: &str) -> (String, Vec<Range<usize>>) {
+pub(crate) fn sent_ranges(text: &str) -> (String, Vec<Range<usize>>) {
     let (body, files) = text.rsplit_once("\n\nAttached:\n").unwrap_or((text, ""));
     let mut ranges = Vec::new();
     for (start, _) in body.match_indices('@') {
@@ -409,24 +409,6 @@ fn sent_ranges(text: &str) -> (String, Vec<Range<usize>>) {
     let shown =
         if remaining.is_empty() { body.to_owned() } else { format!("{body}\n\nAttached:\n{}", remaining.join("\n")) };
     (shown, ranges)
-}
-
-pub(crate) fn sent_message(text: &str) -> AnyElement {
-    let (body, marks) = sent_ranges(text);
-    if marks.is_empty() {
-        return div().child(body).into_any_element();
-    }
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .w_full()
-        .children(parts(&body, marks.iter().cloned()).into_iter().map(|part| match part {
-            Part::Text(r) => div().flex_none().max_w_full().min_h(px(23.)).child(body[r].to_owned()).into_any_element(),
-            Part::Chip(i) => bubble(&body[marks[i].clone()]).pr_2().into_any_element(),
-            Part::Break => line_break(),
-        }))
-        .into_any_element()
 }
 
 #[cfg(test)]
