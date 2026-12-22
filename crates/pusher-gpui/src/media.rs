@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "media_folders.rs"]
+pub mod folders;
+
 #[derive(Clone, Copy)]
 enum Kind {
     Image,
@@ -41,19 +44,30 @@ pub fn matches_query(path: &Path, query: &str) -> bool {
     })
 }
 
-/// Return supported regular files, sorted by path. A new library is empty.
+/// Return supported regular files in `dir` and every visible subfolder
+/// (dot dirs such as `.projects` are skipped), sorted by path. Each entry is
+/// the real file path. A new library is empty.
 pub fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
     let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if media_type(&path).is_some() && entry.file_type()?.is_file() {
-            paths.push(path);
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && current == dir => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if !entry.file_name().to_string_lossy().starts_with('.') {
+                    pending.push(path);
+                }
+            } else if media_type(&path).is_some() && file_type.is_file() {
+                paths.push(path);
+            }
         }
     }
     paths.sort();
