@@ -5,12 +5,8 @@ use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 const FILES: &[(&str, &[u8])] = &[
-    ("studio/dusk.svg", include_bytes!("../assets/studio/dusk.svg")),
-    ("studio/city.svg", include_bytes!("../assets/studio/city.svg")),
-    ("studio/tides.svg", include_bytes!("../assets/studio/tides.svg")),
-    ("studio/stars.svg", include_bytes!("../assets/studio/stars.svg")),
+    ("studio/flourish.svg", include_bytes!("../assets/studio/flourish.svg")),
     ("studio/film.svg", include_bytes!("../assets/studio/film.svg")),
-    ("studio/aurora.svg", include_bytes!("../assets/studio/aurora.svg")),
     ("brand/tiktok.svg", include_bytes!("../assets/brand/tiktok.svg")),
     ("brand/youtube.svg", include_bytes!("../assets/brand/youtube.svg")),
     ("brand/instagram.svg", include_bytes!("../assets/brand/instagram.svg")),
@@ -129,7 +125,7 @@ mod tests {
     #[test]
     fn load_finds_known_and_ignores_unknown() {
         assert!(Assets.load("icons/git-branch.svg").unwrap().is_some());
-        for art in ["dusk", "city", "tides", "stars", "film", "aurora"] {
+        for art in ["flourish", "film"] {
             assert!(Assets.load(&format!("studio/{art}.svg")).unwrap().is_some(), "{art}");
         }
         for mark in ["tiktok", "youtube", "instagram", "orbit", "heart", "share"] {

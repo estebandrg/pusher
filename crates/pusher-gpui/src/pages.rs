@@ -10,7 +10,7 @@ use crate::{Frame, PusherApp, reveal};
 use gpui::{
     AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight,
     MouseButton, div, prelude::*, px,
-    relative, rgb,
+    rgb,
 };
 use std::time::Duration;
 
@@ -126,13 +126,9 @@ impl PusherApp {
                 .child(send));
 
         let stage = if fresh {
-            let roomy = height >= 550. && width >= 346.;
-            div().flex().flex_col().flex_1().min_h_0().items_center().justify_center().overflow_hidden()
-                .child(div().relative().flex().w_full().min_h_0().items_center().justify_center()
-                    .h(relative(if roomy { 0.62 } else { 0.88 }))
-                    .child(crate::postcards::sky())
-                    .child(chat_stage::Lockup { elapsed: f.since, compact }))
-                .children(roomy.then(|| self.studio_shortcuts(width, height, cx)))
+            div().relative().flex().flex_1().min_h_0().items_center().justify_center().overflow_hidden()
+                .children((height >= 460.).then(|| crate::postcards::flourish(compact, can_send)))
+                .child(chat_stage::Lockup { elapsed: f.since, compact })
                 .into_any_element()
         } else {
             // Same column as the composer, so text and prompt always share one width.

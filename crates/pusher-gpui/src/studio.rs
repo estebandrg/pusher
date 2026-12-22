@@ -742,20 +742,22 @@ impl PusherApp {
             if s.form_open {
                 return self.studio_form(cx).flex_1().into_any_element();
             }
+            let steps = [
+                ("01", "Set the style", "Describe the hook, pacing and tone to reuse."),
+                ("02", "Explore variations", "Analyze the template and generate alternate scripts."),
+                ("03", "Plan a release", "Review a variant, then choose an account and time."),
+            ];
             return div().id("flow-intro").flex_1().min_h_0().overflow_y_scroll()
-                .child(ui::glass_card().flex().flex_col().items_center().p_4().gap_3()
-                    .child(crate::postcards::storyboard())
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
-                        .child("Start with a template"))
-                    .child(div().w_full().max_w(px(440.)).flex().flex_col().gap_3().py_2()
-                        .children([
-                            ("layout-template", tokens::PEACH, "Set the style", "Describe the hook, pacing and tone to reuse."),
-                            ("git-branch", tokens::LILAC, "Explore variations", "Analyze the template and generate alternate scripts."),
-                            ("calendar", tokens::MINT, "Plan a release", "Review a variant, then choose an account and time."),
-                        ].map(|(icon, hue, title, hint)| {
-                            div().flex().items_center().gap_3()
-                                .child(ui::icon_tile(icon, 36., hue))
-                                .child(div().flex_1().min_w_0()
+                .child(div().flex().justify_center().px_4().py(px(if narrow { 24. } else { 56. }))
+                    .child(div().w_full().max_w(px(440.)).flex().flex_col()
+                        .child(div().pb_4().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD)
+                            .child("Start with a template"))
+                        .children(steps.map(|(number, title, hint)| {
+                            div().flex().items_start().gap_3().py_3()
+                                .border_t_1().border_color(hex_a(tokens::TEXT, 0x16))
+                                .child(div().flex_none().pt(px(2.)).w(px(22.)).text_size(px(11.))
+                                    .text_color(muted(0.55)).child(number))
+                                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
                                     .child(div().text_size(px(12.)).text_color(muted(0.72)).child(hint)))
                         }))))
