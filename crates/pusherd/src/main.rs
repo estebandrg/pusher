@@ -17,6 +17,8 @@ mod net;
 #[cfg(test)]
 mod networks_tests;
 mod planner;
+#[cfg(test)]
+mod probe_tests;
 mod publish;
 mod runner;
 mod scheduler;

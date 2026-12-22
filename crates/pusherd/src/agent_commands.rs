@@ -82,7 +82,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("voice.search", Ws, NOW, false, "{query?: part of the voice's name, language?: \"es\", mine?: only the owner's own voices, page?}", "{voices:[{id,title,description,tags,languages,author}], total, has_more}"),
     c("voice.get", Ws, NOW, false, "{id: a Fish voice id (32 hex)}", "{id,title,…}"),
     c("voice.create", Ws, NOW, true, "{text, voice: the voice's name or id, model?, format?: mp3|wav|opus (mp3), speed?: 0.5-2, language?, folder?: library folder, name?}: speaks the text with Fish Audio (spends credit) and saves the audio plus its word timings in the library", "{audio, words_file, duration, voice:{id,title}, model}"),
-    c("variant.get", Ws, NOW, false, "{id}", "{id,title,brief,status,slot,audio,…}: audio is null or {voice,music,sfx,captions}"),
+    c("variant.get", Ws, NOW, false, "{id}", "{id,title,brief,status,slot,publish,audio,…}: audio is null or {voice,music,sfx,captions}; publish.mode is direct or draft"),
     c("variant.set_audio", Ws, NOW, false, "{variant, voice?: {file, words_file?} | null, music?: {file, volume?: 0-3.98 (0.35)} | null, sfx?: [{file, at: seconds, volume?: 0-3.98 (1)}], captions?: true|false}: changes only the fields you name (each of voice, music and sfx is replaced whole; null or [] clears it); files are library paths of sound files; the voice's words_file defaults to its .words.json; only before the variant is scheduled", "{variant, audio}"),
     c("variant.voiceover", Ws, NOW, true, "{variant, voice: the voice's name or id, text?: what to say (default: the variant's hook then its beats), model?, speed?: 0.5-2, language?}: makes the voice with Fish Audio (spends credit) into the library folder voiceovers/ and attaches it to the variant; the video then lasts as long as the voice", "{variant, audio, voice:{id,title}, duration, spoken}"),
     // --- TikTok photo posts ---
@@ -94,14 +94,14 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("template.get", Ws, NOW, false, "{id}", "template"),
     c("template.analyze", Ws, NOW, false, "{id}", "{job}: follow with ai.job"),
     c("variants.generate", Ws, NOW, false, "{template_id, count (1-10)}", "{job}: follow with ai.job"),
-    c("variants.list", Ws, NOW, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish,metrics}]}"),
+    c("variants.list", Ws, NOW, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish:{status,error,retry,privacy,mode: direct|draft},metrics}]}: a variant whose draft reached the TikTok inbox has status sent_to_inbox (not published, not measured)"),
     c("variant.set_status", Ws, NOW, false, "{id, status: draft|approved|discarded}", "{}"),
     c("variant.schedule", Ws, NOW, false, "{id, account_id, at: unix seconds, local_hour: 0-23, auto_publish?}", "{slot_id,…}"),
     c("variant.unschedule", Ws, ASK, false, "{id}", "{}"),
     c("slots.overview", Ws, NOW, false, "{from?, to?: unix seconds}", "{slots:[…]}"),
     c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, mode?: direct|draft, …} | null}: mode draft sends the video to the TikTok inbox at its time instead of posting it", "{}"),
     c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?, mode?: direct|draft}: posts a rendered slot now; mode draft (default direct, privacy_level optional) sends it to the owner's TikTok inbox as a draft so they add a trending sound in the app (needs the video.upload permission)", "{publish}"),
-    c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry}"),
+    c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry,mode}"),
     c("slot.list", Ws, NOW, false, "{from?, to?}", "{slots}"),
     c("slot.get", Ws, NOW, false, "{id}", "slot"),
     c("slot.cancel", Ws, ASK, false, "{id}", "{}"),
@@ -471,6 +471,9 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
             match args.get("auto_publish") {
                 None => return Err("auto_publish must be an object or null".into()),
                 Some(Value::Null) => format!("Stop slot #{id} from posting by itself"),
+                Some(a) if flow::parse_auto_publish(a).is_ok_and(|p| flow::post_mode(&p) == crate::publish::PostMode::Draft) => {
+                    format!("Send slot #{id} to its TikTok account's inbox as a draft when it is due (nothing is posted; the owner adds a sound and posts it in the app)")
+                }
                 Some(_) => format!("Let slot #{id} post by itself when it is due"),
             }
         }

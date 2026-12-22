@@ -1034,7 +1034,7 @@ impl PusherApp {
             "Not created yet."
         } else if s.output_exists {
             "The video file is ready."
-        } else if matches!(kind, Kind::Ready | Kind::Published) {
+        } else if matches!(kind, Kind::Ready | Kind::SentToInbox | Kind::Published) {
             "The video file is missing from disk."
         } else {
             "Not created yet."
@@ -1066,7 +1066,7 @@ impl PusherApp {
             Some(a) => om::auto_words(a),
             None => "Off. You publish it yourself from Flow.".to_owned(),
         };
-        let can_cancel = matches!(kind, Kind::Planned | Kind::Ready);
+        let can_cancel = matches!(kind, Kind::Planned | Kind::Ready | Kind::SentToInbox);
         let can_turn_off = s.auto_publish.is_some() && matches!(kind, Kind::Planned | Kind::Ready);
         let decide = matches!(kind, Kind::Failed);
         let mut actions = div().flex().flex_wrap().gap(px(8.0));

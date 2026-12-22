@@ -220,6 +220,7 @@ fn voice_json(item: &Value) -> Value {
     json!({
         "id": item.get("_id").and_then(Value::as_str).unwrap_or(""),
         "title": item.get("title").and_then(Value::as_str).unwrap_or(""),
+        "description": item.get("description").and_then(Value::as_str).unwrap_or(""),
         "languages": item.get("languages").cloned().filter(Value::is_array).unwrap_or(json!([])),
         "tags": item.get("tags").cloned().filter(Value::is_array).unwrap_or(json!([])),
         "author": item.pointer("/author/nickname").and_then(Value::as_str).unwrap_or(""),

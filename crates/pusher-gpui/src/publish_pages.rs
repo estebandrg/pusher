@@ -232,7 +232,7 @@ impl PusherApp {
     pub(crate) fn variant_publishing(&self, v: &VariantView, cx: &mut Context<Self>) -> Option<Div> {
         let s = &self.studio;
         let (phase, hue) = variant_phase(v);
-        let active = matches!(v.status.as_str(), "scheduled" | "rendering" | "ready" | "published");
+        let active = matches!(v.status.as_str(), "scheduled" | "rendering" | "ready" | "sent_to_inbox" | "published");
         let id = v.id;
         let when = v.slot.as_ref().map(|x| format!("{} · {}", x.account, fmt_local(x.at, &tz())));
         let failure = v.publish.as_ref().filter(|p| p.status == "failed").and_then(|p| p.error.clone());
@@ -245,7 +245,7 @@ impl PusherApp {
             out = out.child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(pill(phase, hue))
                 .children(when.map(|w| div().text_size(px(12.0)).text_color(muted(0.7)).child(w)))
-                .children(v.slot.as_ref().and_then(|x| x.reason.clone()).filter(|_| v.status == "published").map(|r| div().text_size(px(11.5)).text_color(muted(0.5)).child(r))));
+                .children(v.slot.as_ref().and_then(|x| x.reason.clone()).filter(|_| matches!(v.status.as_str(), "published" | "sent_to_inbox")).map(|r| div().text_size(px(11.5)).text_color(muted(0.5)).child(r))));
         }
         out = out.children(failure.map(|e| note(Tone::Bad, &e)));
 
@@ -294,13 +294,13 @@ impl PusherApp {
         }
 
         // Scheduled or ready: it can be unscheduled; ready: it can be published.
-        if matches!(v.status.as_str(), "scheduled" | "ready") {
+        if matches!(v.status.as_str(), "scheduled" | "ready" | "sent_to_inbox") {
             any = true;
             let mut row = div().flex().flex_wrap().gap(px(8.0));
-            if v.status == "ready" {
+            if matches!(v.status.as_str(), "ready" | "sent_to_inbox") {
                 let open = s.pub_open == Some(id);
                 let vp = v.clone();
-                row = row.child(button(SharedString::from(format!("pub-toggle-{id}")), if open { "Close" } else { "Publish…" }, true).on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                row = row.child(button(SharedString::from(format!("pub-toggle-{id}")), if open { "Close" } else if v.status == "sent_to_inbox" { "Publish or send again…" } else { "Publish…" }, true).on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     if app.studio.pub_open == Some(vp.id) { app.studio.pub_open = None; cx.notify(); } else { app.open_publish(&vp, cx); let f = app.studio.caption_focus.clone(); window.focus(&f, cx); }
                 })));
             }
@@ -309,7 +309,7 @@ impl PusherApp {
             })));
             out = out.child(row);
         }
-        if v.status == "ready" && s.pub_open == Some(id) {
+        if matches!(v.status.as_str(), "ready" | "sent_to_inbox") && s.pub_open == Some(id) {
             out = out.child(self.publish_panel(v, cx));
         }
         any.then_some(out)
@@ -383,6 +383,22 @@ impl PusherApp {
         let net = acc.map_or_else(|| "TikTok".to_owned(), |a| a.network_label());
         let tiktok = is_tiktok(&network);
         let panel = div().flex().flex_col().gap(px(10.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x44)).bg(rgb(tokens::PANEL));
+        // An account that cannot publish directly but has the upload permission still sends drafts.
+        if let (Some(lines), true) = (acc.and_then(publish_gate), acc.is_some_and(can_send_draft)) {
+            let vd = v.clone();
+            let blocker = draft_blocker(v, self.daemon_online);
+            let ready = s.pub_consent && blocker.is_none();
+            return panel
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{account} can only send drafts to {net}")))
+                .children(lines.into_iter().map(|l| note(Tone::Bad, &l)))
+                .child(div().text_size(px(12.0)).text_color(muted(0.65)).child("Posting directly needs the permission above. A draft goes to your TikTok inbox: open TikTok, add a trending sound and post it there."))
+                .child(chip_button(SharedString::from(format!("consent-{id}")), format!("{}I want to send this video to {account}'s TikTok inbox", if s.pub_consent { "✓ " } else { "" }), s.pub_consent, tokens::ACCENT).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_consent = !app.studio.pub_consent; cx.notify(); })))
+                .child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                    .child(button(SharedString::from(format!("pub-draft-{id}")), "Send as draft", true).opacity(if ready { 1.0 } else { 0.5 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                        if app.studio.pub_consent && draft_blocker(&vd, app.daemon_online).is_none() { app.do_publish(&vd, true, cx); }
+                    })))
+                    .children(blocker.map(|b| div().text_size(px(12.0)).text_color(muted(0.6)).child(b))));
+        }
         // An account that cannot publish does not get a panel: it says what is missing.
         if let Some(lines) = acc.and_then(publish_gate) {
             return panel
@@ -450,9 +466,9 @@ impl PusherApp {
                 })))
                 .children(tiktok.then(|| {
                     let vd = v.clone();
-                    let ready = s.pub_consent && v.slot_id.is_some() && self.daemon_online;
+                    let ready = s.pub_consent && draft_blocker(v, self.daemon_online).is_none();
                     button(SharedString::from(format!("pub-draft-{id}")), "Send as draft", false).opacity(if ready { 1.0 } else { 0.5 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                        if app.studio.pub_consent && vd.slot_id.is_some() && app.daemon_online { app.do_publish(&vd, true, cx); }
+                        if app.studio.pub_consent && draft_blocker(&vd, app.daemon_online).is_none() { app.do_publish(&vd, true, cx); }
                     }))
                 }))
                 .children(blocker.map(|b| div().text_size(px(12.0)).text_color(muted(0.6)).child(b))))

@@ -726,7 +726,7 @@ those ids and make the animation fill the duration; the first frame (0 s) is the
 - experiment_status {{experiment_id?}}: how an experiment is going (every experiment when no id is given). Report numbers as they are; a post that is not measured yet has no number.\n\
 {generic}\
 Posting, auto_publish and the other irreversible actions only happen through the pusher commands marked [needs the owner's confirmation]: they wait for the owner's click and you say what is waiting.\n\
-Trending TikTok sounds cannot be added through the API. When the owner wants a trending TikTok sound, send the video with the pusher command slot.publish and mode \"draft\" (it lands in their TikTok inbox; it still waits for their confirmation) and tell them to open TikTok, add the sound in the app and post it. Never mix commercial music into the video; royalty-free music from the library can be mixed in instead.",
+Trending TikTok sounds cannot be added through the API. When the owner wants a trending TikTok sound, send the video with the pusher command slot.publish and mode \"draft\" (it lands in their TikTok inbox; it still waits for their confirmation) and tell them to open TikTok, add the sound in the app and post it (the slot then shows sent_to_inbox: it is a draft, not a post, and nothing is measured until the owner posts it). Never mix commercial music into the video; royalty-free music from the library can be mixed in instead.",
         generic = crate::agent_commands::prompt_section(),
         tz = ctx.tz_name,
         now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),

@@ -140,6 +140,8 @@ pub enum Kind {
     Planned,
     Creating,
     Ready,
+    /// A TikTok draft is in the owner's inbox: not a post.
+    SentToInbox,
     Published,
     Failed,
     Missed,
@@ -152,6 +154,7 @@ pub fn kind(state: &str) -> Kind {
         "planned" | "scheduled" => Kind::Planned,
         "creating" | "rendering" => Kind::Creating,
         "ready" => Kind::Ready,
+        "sent_to_inbox" => Kind::SentToInbox,
         "published" => Kind::Published,
         "failed" => Kind::Failed,
         "missed" => Kind::Missed,
@@ -166,6 +169,7 @@ pub fn state_label(state: &str) -> (&'static str, &'static str, u32) {
         Kind::Planned => ("Planned", "calendar", tokens::SKY_BLUE),
         Kind::Creating => ("Creating", "loader-circle", tokens::PEACH),
         Kind::Ready => ("Ready", "circle-check", tokens::MINT),
+        Kind::SentToInbox => ("In TikTok inbox", "send", tokens::SKY_BLUE),
         Kind::Published => ("Published", "send", tokens::MINT),
         Kind::Failed => ("Failed", "circle-x", tokens::ACCENT_STRONG),
         Kind::Missed => ("Missed", "triangle-alert", tokens::WARN),
@@ -221,7 +225,7 @@ pub fn posts(slots: &[OvSlot]) -> Vec<&OvSlot> {
     let mut p: Vec<&OvSlot> = slots
         .iter()
         .filter(|s| {
-            matches!(kind(&s.state), Kind::Ready | Kind::Published)
+            matches!(kind(&s.state), Kind::Ready | Kind::SentToInbox | Kind::Published)
                 || s.publish.as_ref().is_some_and(|p| p.status == "failed")
         })
         .collect();
@@ -467,6 +471,9 @@ mod tests {
         assert_eq!(state_label("rendering").0, "Creating");
         assert_eq!(state_label("ready").0, "Ready");
         assert_eq!(state_label("published").0, "Published");
+        assert_eq!(state_label("sent_to_inbox").0, "In TikTok inbox");
+        assert_eq!(kind("sent_to_inbox"), Kind::SentToInbox);
+        assert!(posts(&[slot(1, "@a", 1, "sent_to_inbox")]).len() == 1, "a draft in the inbox still lists the video to publish or resend");
         assert_eq!(state_label("failed").0, "Failed");
         assert_eq!(state_label("missed").0, "Missed");
         assert_eq!(state_label("cancelled").0, "Cancelled");

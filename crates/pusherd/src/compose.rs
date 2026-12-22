@@ -191,6 +191,10 @@ pub fn html(plan: &Plan, names: &[String]) -> String {
     html_with(plan, names, None)
 }
 
+/// Written on the page's root when it was composed with an audio plan that has sound: the render
+/// must then carry an audio stream (`hyperframes::expects_audio`). Legacy pages never have it.
+pub const AUDIO_PLAN_MARKER: &str = "data-pusher-audio-plan=\"true\"";
+
 /// The composition with the audio plan's tracks. Without them the page is exactly `html`.
 pub fn html_with(plan: &Plan, names: &[String], tracks: Option<&Tracks>) -> String {
     let mut body = String::new();
@@ -204,6 +208,10 @@ pub fn html_with(plan: &Plan, names: &[String], tracks: Option<&Tracks>) -> Stri
         let _ = writeln!(body, "<{tag} id=\"v{n}\" class=\"clip\" src=\"assets/{name}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\"{extra}>{end}", secs(v.start), secs(v.duration), 1 + n % 2);
     }
     let mut css = String::new();
+    let marker = match tracks {
+        Some(t) if t.voice.is_some() || t.music.is_some() || !t.sfx.is_empty() => format!(" {AUDIO_PLAN_MARKER}"),
+        _ => String::new(),
+    };
     if let Some(t) = tracks {
         if let Some(m) = &t.music {
             body.push_str(&music_html(&m.name, m.duration, m.volume, m.duck_to, &t.spans));
@@ -250,7 +258,7 @@ img, video {{ position: absolute; inset: 0; width: 100%; height: 100%; object-fi
 {css}</style>
 </head>
 <body>
-<div id="root" data-composition-id="main" data-start="0" data-duration="{}" data-width="{WIDTH}" data-height="{HEIGHT}" data-no-timeline>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{}" data-width="{WIDTH}" data-height="{HEIGHT}" data-no-timeline{marker}>
 {body}</div>
 </body>
 </html>

@@ -23,6 +23,9 @@ pub enum SlotState {
     Planned,
     Creating,
     Ready,
+    /// A TikTok draft reached the owner's inbox. Not a post: the owner may post it in the app
+    /// (nothing tells Pusher), send the video again, or publish it directly.
+    SentToInbox,
     Published,
     Failed,
     Missed,
@@ -30,10 +33,11 @@ pub enum SlotState {
 }
 
 impl SlotState {
-    pub const ALL: [SlotState; 7] = [
+    pub const ALL: [SlotState; 8] = [
         SlotState::Planned,
         SlotState::Creating,
         SlotState::Ready,
+        SlotState::SentToInbox,
         SlotState::Published,
         SlotState::Failed,
         SlotState::Missed,
@@ -45,6 +49,7 @@ impl SlotState {
             SlotState::Planned => "planned",
             SlotState::Creating => "creating",
             SlotState::Ready => "ready",
+            SlotState::SentToInbox => "sent_to_inbox",
             SlotState::Published => "published",
             SlotState::Failed => "failed",
             SlotState::Missed => "missed",
@@ -73,7 +78,8 @@ impl SlotState {
             (self, next),
             (Planned, Creating | Cancelled | Missed)
                 | (Creating, Ready | Failed | Cancelled | Missed)
-                | (Ready, Published | Missed | Cancelled)
+                | (Ready, Published | SentToInbox | Missed | Cancelled)
+                | (SentToInbox, SentToInbox | Published | Cancelled)
                 | (Failed, Planned | Cancelled)
                 | (Missed, Planned | Creating | Cancelled)
         )
@@ -259,7 +265,8 @@ mod tests {
         let legal = [
             (Planned, Creating), (Planned, Cancelled), (Planned, Missed),
             (Creating, Ready), (Creating, Failed), (Creating, Cancelled), (Creating, Missed),
-            (Ready, Published), (Ready, Missed), (Ready, Cancelled),
+            (Ready, Published), (Ready, SentToInbox), (Ready, Missed), (Ready, Cancelled),
+            (SentToInbox, SentToInbox), (SentToInbox, Published), (SentToInbox, Cancelled),
             (Failed, Planned), (Failed, Cancelled),
             (Missed, Planned), (Missed, Creating), (Missed, Cancelled),
         ];
@@ -269,6 +276,18 @@ mod tests {
             }
         }
         assert!(Published.is_terminal() && Cancelled.is_terminal() && !Missed.is_terminal());
+        assert_eq!(SentToInbox.as_str(), "sent_to_inbox");
+        assert!(!SentToInbox.is_terminal(), "the owner may still post it, or send it again");
+    }
+
+    #[test]
+    fn a_draft_in_the_inbox_is_not_a_post_for_the_hour_rule() {
+        let rules = [Rule::NeverSameHourTwiceInRow];
+        let existing = [slot(1, "@a", 10 * H, 18, SlotState::SentToInbox)];
+        assert!(check_rules(&rules, &existing, &candidate("@a", 34 * H, 18)).is_ok(), "nothing was posted at that hour");
+        assert!(!SlotState::SentToInbox.occupies_its_hour() && SlotState::Published.occupies_its_hour());
+        // The scheduler leaves it alone, however late it is.
+        assert!(plan_step(&existing, 1000 * H, DEFAULT_LEAD_SECS).is_empty());
     }
 
     #[test]

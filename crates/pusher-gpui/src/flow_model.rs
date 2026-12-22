@@ -28,6 +28,8 @@ pub struct PublishInfo {
     pub status: String,
     pub error: Option<String>,
     pub retry: bool,
+    /// `direct` (posted) or `draft` (sent to the TikTok inbox); an older daemon sends none: direct.
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +142,7 @@ pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
                 status: text(p, "status"),
                 error: p.get("error").and_then(Value::as_str).map(str::to_owned),
                 retry: p.get("retry").and_then(Value::as_bool).unwrap_or(false),
+                mode: p.get("mode").and_then(Value::as_str).unwrap_or("direct").to_owned(),
             }),
         })
     }).collect()
@@ -271,6 +274,7 @@ pub fn variant_phase(v: &VariantView) -> (&'static str, u32) {
         "scheduled" => ("scheduled", SKY_BLUE),
         "rendering" => ("rendering", PEACH),
         "ready" => ("ready to publish", MINT),
+        "sent_to_inbox" => ("in TikTok inbox", SKY_BLUE),
         "published" => ("published", MINT),
         "approved" => ("approved", MINT),
         "discarded" => ("discarded", crate::tokens::LABEL),
@@ -283,16 +287,33 @@ pub fn publish_blocker(v: &VariantView, privacy_chosen: bool, online: bool) -> O
     if !online {
         return Some("pusherd is not running.");
     }
-    if v.status != "ready" || v.slot.as_ref().is_none_or(|s| !s.output_exists) {
-        return Some("The video is not rendered yet.");
-    }
-    if v.publish.as_ref().is_some_and(|p| matches!(p.status.as_str(), "preparing" | "uploading" | "processing")) {
-        return Some("Publishing is already in progress.");
+    if let Some(why) = send_blocker(v) {
+        return Some(why);
     }
     if !privacy_chosen {
         return Some("Choose who can see the post.");
     }
     None
+}
+
+/// What stops a rendered video from going out at all: it is rendered (or already a draft in the
+/// inbox, which can be sent again or posted) and no attempt is running.
+fn send_blocker(v: &VariantView) -> Option<&'static str> {
+    if !matches!(v.status.as_str(), "ready" | "sent_to_inbox") || v.slot.as_ref().is_none_or(|s| !s.output_exists) {
+        return Some("The video is not rendered yet.");
+    }
+    if v.publish.as_ref().is_some_and(|p| matches!(p.status.as_str(), "preparing" | "uploading" | "processing")) {
+        return Some("Publishing is already in progress.");
+    }
+    None
+}
+
+/// Why the owner cannot send the video as a draft yet. A draft needs no privacy choice.
+pub fn draft_blocker(v: &VariantView, online: bool) -> Option<&'static str> {
+    if !online {
+        return Some("pusherd is not running.");
+    }
+    send_blocker(v)
 }
 
 /// What TikTok calls each privacy level, in words.
@@ -359,6 +380,11 @@ pub fn publish_gate(a: &AccountView) -> Option<Vec<String>> {
         lines.push(format!("This {} account cannot publish yet.", a.network_label()));
     }
     Some(lines)
+}
+
+/// Whether a TikTok account can send drafts (it has `video.upload`), even when it cannot publish directly.
+pub fn can_send_draft(a: &AccountView) -> bool {
+    is_tiktok(&a.network) && a.readiness.as_ref().is_some_and(|r| r.draft_can_publish)
 }
 
 /// The account a slot's handle names. A handle can exist once per network, so with
@@ -481,6 +507,8 @@ pub struct Readiness {
     pub linked: bool,
     pub can_link: bool,
     pub can_publish: bool,
+    /// TikTok only: the account can send videos as drafts (`readiness.draft.can_publish`).
+    pub draft_can_publish: bool,
     pub can_measure: bool,
     pub missing: Vec<Missing>,
     pub limits: Vec<String>,
@@ -495,6 +523,7 @@ pub fn parse_readiness(v: &Value) -> Option<Readiness> {
         linked: flag("linked"),
         can_link: flag("can_link"),
         can_publish: flag("can_publish"),
+        draft_can_publish: r["draft"]["can_publish"].as_bool().unwrap_or(false),
         can_measure: flag("can_measure"),
         missing: r["missing"].as_array().into_iter().flatten().map(|m| Missing { code: text(m, "code"), message: text(m, "message") }).collect(),
         limits: strings(r, "limits"),
@@ -1154,10 +1183,48 @@ mod tests {
         assert_eq!((v[0].slot_id, v[0].slot.as_ref().map(|s| (s.state.as_str(), s.at, s.output_exists)), v[0].publish.as_ref().map(|p| (p.status.as_str(), p.retry))), (Some(9), Some(("ready", 1000, true)), Some(("failed", true))));
         assert_eq!(variant_phase(&v[0]).0, "publish failed");
         assert_eq!(variant_phase(&variant_with("scheduled", Some(slot_info("planned", false)), None)).0, "scheduled");
-        assert_eq!(variant_phase(&variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "uploading".into(), error: None, retry: false }))).0, "publishing");
+        assert_eq!(variant_phase(&variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "uploading".into(), error: None, retry: false, mode: "direct".into() }))).0, "publishing");
         assert_eq!([variant_phase(&variant_with("rendering", None, None)).0, variant_phase(&variant_with("published", None, None)).0, variant_phase(&variant_with("approved", None, None)).0, variant_phase(&variant_with("draft", None, None)).0], ["rendering", "published", "approved", "draft"]);
         let none = parse_variants(&json!({"variants": [{"id": 1, "template_id": 1, "slot": null, "publish": null}]}));
         assert!(none[0].slot.is_none() && none[0].publish.is_none());
+    }
+
+    #[test]
+    fn a_draft_in_the_inbox_reads_as_that_and_can_be_sent_again_or_posted() {
+        let v = parse_variants(&json!({"variants": [{"id": 5, "template_id": 2, "title": "One", "status": "sent_to_inbox", "slot_id": 9,
+            "slot": {"state": "sent_to_inbox", "at": 1000, "account": "@a", "reason": "Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it.", "output_exists": true},
+            "publish": {"status": "complete", "error": null, "retry": false, "privacy": "SELF_ONLY", "mode": "draft"}}]}));
+        assert_eq!(v[0].publish.as_ref().map(|p| p.mode.as_str()), Some("draft"));
+        assert_eq!(variant_phase(&v[0]).0, "in TikTok inbox");
+        assert_eq!(parse_variants(&json!({"variants": [{"id": 1, "template_id": 1, "publish": {"status": "failed"}}]}))[0].publish.as_ref().map(|p| p.mode.as_str()), Some("direct"), "an older daemon sends no mode: it was a direct post");
+        // The video is still there to publish for real, or to send again.
+        assert_eq!(publish_blocker(&v[0], true, true), None);
+        assert_eq!(draft_blocker(&v[0], true), None);
+        assert!(draft_blocker(&v[0], false).unwrap().contains("pusherd"));
+    }
+
+    #[test]
+    fn the_draft_button_has_its_own_blockers() {
+        let ready = variant_with("ready", Some(slot_info("ready", true)), None);
+        assert_eq!(draft_blocker(&ready, true), None, "no privacy choice is needed for a draft");
+        assert!(draft_blocker(&variant_with("scheduled", Some(slot_info("planned", false)), None), true).unwrap().contains("not rendered"));
+        assert!(draft_blocker(&variant_with("ready", Some(slot_info("ready", false)), None), true).unwrap().contains("not rendered"));
+        let busy = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "processing".into(), error: None, retry: false, mode: "draft".into() }));
+        assert!(draft_blocker(&busy, true).unwrap().contains("in progress"));
+    }
+
+    #[test]
+    fn an_account_with_only_the_upload_permission_can_send_drafts_but_not_publish() {
+        let tiktok = |can_publish: bool, draft: Value| parse_accounts(&json!({"accounts": [{"id": 4, "handle": "@a", "network": "tiktok", "auth_state": "linked",
+            "readiness": {"label": "TikTok", "linked": true, "can_link": true, "can_publish": can_publish, "missing": [{"code": "publish_permission", "message": "Link it again."}], "draft": draft}}]})).remove(0);
+        let upload_only = tiktok(false, json!({"can_publish": true, "missing": []}));
+        assert!(publish_gate(&upload_only).is_some(), "it still cannot publish directly");
+        assert!(can_send_draft(&upload_only), "but drafts only need video.upload");
+        assert!(!can_send_draft(&tiktok(false, json!({"can_publish": false, "missing": [{"code": "upload_permission", "message": "x"}]}))));
+        assert!(!can_send_draft(&tiktok(false, Value::Null)), "an older daemon without readiness.draft offers nothing new");
+        assert!(can_send_draft(&tiktok(true, json!({"can_publish": true, "missing": []}))));
+        let youtube = parse_accounts(&json!({"accounts": [{"id": 5, "handle": "@y", "network": "youtube", "auth_state": "linked", "readiness": {"can_publish": false, "draft": {"can_publish": true}}}]})).remove(0);
+        assert!(!can_send_draft(&youtube), "drafts exist only for TikTok");
     }
 
     #[test]
@@ -1169,10 +1236,10 @@ mod tests {
         assert!(publish_blocker(&variant_with("scheduled", Some(slot_info("planned", false)), None), true, true).unwrap().contains("not rendered"));
         assert!(publish_blocker(&variant_with("ready", Some(slot_info("ready", false)), None), true, true).unwrap().contains("not rendered"), "a missing file blocks it");
         for status in ["preparing", "uploading", "processing"] {
-            let busy = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: status.into(), error: None, retry: false }));
+            let busy = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: status.into(), error: None, retry: false, mode: "direct".into() }));
             assert!(publish_blocker(&busy, true, true).unwrap().contains("in progress"), "{status}");
         }
-        let failed = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "failed".into(), error: Some("x".into()), retry: true }));
+        let failed = variant_with("ready", Some(slot_info("ready", true)), Some(PublishInfo { status: "failed".into(), error: Some("x".into()), retry: true, mode: "direct".into() }));
         assert_eq!(publish_blocker(&failed, true, true), None, "a failed attempt can be retried");
         assert_eq!([privacy_label("SELF_ONLY"), privacy_label("PUBLIC_TO_EVERYONE"), privacy_label("FOLLOWER_OF_CREATOR"), privacy_label("MUTUAL_FOLLOW_FRIENDS")], ["Only me", "Everyone", "Followers", "Friends (mutual follows)"]);
     }

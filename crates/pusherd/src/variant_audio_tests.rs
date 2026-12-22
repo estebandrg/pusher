@@ -306,3 +306,19 @@ fn a_missing_audio_file_stops_scheduling_with_the_reason_and_frees_the_variant()
     let v = lock(&w.s).get_variant(w.variant).unwrap().unwrap();
     assert_eq!((v.status.as_str(), v.slot_id), ("approved", None));
 }
+
+#[test]
+fn captions_over_the_word_cap_are_refused_when_set_and_nothing_changes() {
+    let w = world();
+    let words: Vec<String> = (0..2001).map(|i| format!(r#"{{"text":"a","start":{},"end":{}}}"#, i as f64 * 0.01, i as f64 * 0.01 + 0.005)).collect();
+    put(&w, "voz/largo.mp3", b"x");
+    put(&w, "voz/largo.words.json", format!(r#"{{"duration": 25.0, "words": [{}]}}"#, words.join(",")).as_bytes());
+    // Without captions a long voice is fine.
+    go(&w, "variant.set_audio", json!({"variant": w.variant, "voice": {"file": "voz/largo.mp3"}})).unwrap();
+    let before = stored(&w);
+    let e = go(&w, "variant.set_audio", json!({"variant": w.variant, "captions": true})).unwrap_err();
+    assert_eq!(e, "Captions cover at most 2000 words, and this voiceover has 2001. Turn captions off or use a shorter script.");
+    assert_eq!(stored(&w), before, "a refused request stores nothing");
+    let e = go(&w, "variant.set_audio", json!({"variant": w.variant, "voice": {"file": "voz/largo.mp3"}, "captions": true})).unwrap_err();
+    assert!(e.starts_with("Captions cover at most 2000 words"), "{e}");
+}

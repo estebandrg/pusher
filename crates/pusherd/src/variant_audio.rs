@@ -215,7 +215,7 @@ fn editable(st: &Store, ws: i64, id: i64) -> Result<Variant, String> {
     if st.get_template(v.template_id).map_err(|e| e.to_string())?.is_some_and(|t| t.kind == "photo") {
         return Err("A photo variant is an image: it has no audio.".into());
     }
-    if v.slot_id.is_some() || ["scheduling", "rendering", "ready", "scheduled", "published"].contains(&v.status.as_str()) {
+    if v.slot_id.is_some() || ["scheduling", "rendering", "ready", "scheduled", "sent_to_inbox", "published"].contains(&v.status.as_str()) {
         return Err("This variant is already scheduled and its video is built: unschedule it (variant.unschedule) to change its audio.".into());
     }
     Ok(v)

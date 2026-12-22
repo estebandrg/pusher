@@ -1107,6 +1107,14 @@ fn a_draft_goes_through_the_confirmation_card_and_an_invalid_mode_is_refused_wit
     let d = flow::parse_auto_publish(&json!({"mode": "draft"})).unwrap();
     assert_eq!((d["mode"].as_str(), flow::post_mode(&d)), (Some("draft"), crate::publish::PostMode::Draft));
     assert!(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY", "mode": "x"})).is_err());
+    // The card of an automatic draft says it goes to the inbox; an automatic post still says it posts by itself.
+    let (_, st) = chat(&e, "auto", Plan::new(done_after(1, vec![
+        pusher("slot.set_auto_publish", json!({"id": slot, "auto_publish": {"mode": "draft"}})),
+        pusher("slot.set_auto_publish", json!({"id": slot, "auto_publish": {"privacy_level": "SELF_ONLY"}})),
+    ])));
+    let (draft, direct) = (st[0]["data"]["pending"]["summary"].as_str().unwrap(), st[1]["data"]["pending"]["summary"].as_str().unwrap());
+    assert_eq!(draft, format!("Send slot #{slot} to its TikTok account's inbox as a draft when it is due (nothing is posted; the owner adds a sound and posts it in the app)"));
+    assert_eq!(direct, format!("Let slot #{slot} post by itself when it is due"));
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(tt.seen.lock().unwrap().is_empty(), "nothing reached TikTok");
 }

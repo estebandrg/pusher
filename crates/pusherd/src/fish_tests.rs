@@ -196,8 +196,8 @@ fn search_sends_the_filters_with_the_key_in_a_header_and_lists_voices() {
     let f = fake(vec![("GET /model?".to_owned(), 200, "application/json", list(vec![voice_item(ID_A, "Ana cálida"), voice_item(ID_B, "Beto")]))]);
     let got = search(&data, "Ana & co", "es", true, 3).unwrap();
     assert_eq!(got["voices"], json!([
-        {"id": ID_A, "title": "Ana cálida", "languages": ["es"], "tags": ["calm"], "author": "ana"},
-        {"id": ID_B, "title": "Beto", "languages": ["es"], "tags": ["calm"], "author": "ana"},
+        {"id": ID_A, "title": "Ana cálida", "description": "d", "languages": ["es"], "tags": ["calm"], "author": "ana"},
+        {"id": ID_B, "title": "Beto", "description": "d", "languages": ["es"], "tags": ["calm"], "author": "ana"},
     ]));
     assert_eq!((got["page"].as_u64(), got["has_more"].as_bool(), got["total"].as_u64()), (Some(3), Some(false), Some(2)));
     let sent = f.requests()[0].clone();

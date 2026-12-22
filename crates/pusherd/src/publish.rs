@@ -118,7 +118,8 @@ pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMod
         let account = s.account_for_slot(slot_id, &slot.account)?.ok_or_else(|| format!("{} is not a registered account.", slot.account))?;
         (slot, account)
     };
-    if slot.state != SlotState::Ready {
+    // A video already in the owner's inbox may be sent again or posted directly; a posted one is done.
+    if !matches!(slot.state, SlotState::Ready | SlotState::SentToInbox) {
         return Err(format!("Only a rendered video can be published. This one is {}.", slot.state.as_str()));
     }
     if !slot.output.is_file() {
@@ -289,11 +290,12 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
                 fail(store, id, &text, retry);
                 return done();
             }
-            // A draft is done once it is in the owner's inbox; nothing is posted, so nothing is measured.
+            // A draft is done once it is in the owner's inbox. Nothing is posted yet, so nothing is measured:
+            // the owner posts it in TikTok, which Pusher is not told about (unless TikTok completes it while we still ask).
             Ok((PostState::Draft, _)) if draft => {
                 let s = lock(store);
                 let _ = s.set_publish(id, "complete", None, None, false, now);
-                let _ = s.transition_slot(slot_id, SlotState::Published, Some(&format!("Sent to the TikTok inbox as a draft ({publish_id}).")));
+                let _ = s.transition_slot(slot_id, SlotState::SentToInbox, Some(draft_message()));
                 let _ = s.sync_variants_from_slots();
                 return done();
             }
@@ -341,6 +343,8 @@ mod tests {
         access: String,
         privacy: Vec<String>,
         init_error: Option<String>,
+        /// An error code the inbox (draft) init answers with.
+        inbox_error: Option<String>,
         evil_upload_url: bool,
         script: Vec<String>,
         init_bodies: Vec<Value>,
@@ -443,7 +447,10 @@ mod tests {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             g.inbox_bodies.push(v);
             let url = format!("{}/upload/?upload_id=2&upload_token=t", g.base);
-            json_reply(json!({"data": {"publish_id": "v_inbox_file~v2-1.77", "upload_url": url}, "error": {"code": "ok", "message": ""}}))
+            match g.inbox_error.clone() {
+                Some(code) => (403, json!({"data": {}, "error": {"code": code, "message": "refused"}}).to_string()),
+                None => json_reply(json!({"data": {"publish_id": "v_inbox_file~v2-1.77", "upload_url": url}, "error": {"code": "ok", "message": ""}})),
+            }
         } else if first.starts_with("PUT /upload/") {
             let range = header("content-range").unwrap_or_default();
             let ct = header("content-type").unwrap_or_default();
@@ -686,10 +693,75 @@ mod tests {
         assert!(g.statuses_asked >= 2);
         drop(g);
         let slot_row = lock(&e.store).get_slot(slot).unwrap().unwrap();
-        assert_eq!(slot_row.state, SlotState::Published);
-        assert!(slot_row.reason.unwrap().contains("draft"), "the slot says it went as a draft");
+        assert_eq!(slot_row.state, SlotState::SentToInbox, "a draft in the inbox is not a post");
+        assert_eq!(slot_row.reason.as_deref(), Some("Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it."));
         assert!(lock(&e.store).pending_posts_due(i64::MAX).unwrap().is_empty(), "a draft has no post to measure");
+        let report = crate::metrics::post_report(&lock(&e.store), slot).unwrap();
+        assert_eq!((report["visibility"].as_str(), report["post_ids"].as_array().map(Vec::len)), (Some("none"), Some(0)), "a draft in the inbox is not a post: {report}");
         assert_eq!(draft_message(), "Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it.");
+    }
+
+    #[test]
+    fn a_draft_can_be_sent_again_or_published_directly_but_a_real_post_is_never_repeated() {
+        let e = env("user.info.basic,video.publish,video.upload");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        let now = crate::scheduler::unix_now();
+        e.tt.state.lock().unwrap().script = vec!["SEND_TO_USER_INBOX".into()];
+        let first = start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, now).unwrap();
+        wait_publish(&e, slot, "complete");
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::SentToInbox);
+        // Again as a draft: a second attempt, the slot stays in the inbox state.
+        let second = start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, now).unwrap();
+        assert_ne!(first, second);
+        for _ in 0..600 {
+            if e.tt.state.lock().unwrap().inbox_bodies.len() == 2 && lock(&e.store).latest_publish(slot).unwrap().is_some_and(|p| p.id == second && p.status == "complete") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(e.tt.state.lock().unwrap().inbox_bodies.len(), 2, "the video went to the inbox twice");
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::SentToInbox);
+        // Directly after a draft: it is posted for real.
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        let third = start(&e.store, slot, opts("SELF_ONLY"), now).unwrap();
+        for _ in 0..600 {
+            if lock(&e.store).latest_publish(slot).unwrap().is_some_and(|p| p.id == third && p.status == "complete") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
+        // A real post is not repeated, as a post or as a draft.
+        assert!(start(&e.store, slot, opts("SELF_ONLY"), now).unwrap_err().contains("Only a rendered video"), "{:?}", lock(&e.store).get_slot(slot).unwrap().unwrap().state);
+        assert!(start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, now).unwrap_err().contains("Only a rendered video"));
+    }
+
+    #[test]
+    fn a_draft_the_owner_posts_while_tiktok_is_still_asked_becomes_published_and_measured() {
+        let e = env("user.info.basic,video.upload");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().post_ids = vec![7_300_000_000_000_000_002];
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, crate::scheduler::unix_now()).unwrap();
+        wait_publish(&e, slot, "complete");
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
+        let report = crate::metrics::post_report(&lock(&e.store), slot).unwrap();
+        assert_eq!(report["post_ids"], json!(["7300000000000000002"]), "a post TikTok completed is measured: {report}");
+    }
+
+    #[test]
+    fn too_many_pending_drafts_is_explained_and_nothing_is_marked() {
+        let e = env("user.info.basic,video.upload");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().inbox_error = Some("spam_risk_too_many_pending_share".into());
+        start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "failed");
+        assert_eq!(p.error.as_deref(), Some("TikTok allows at most 5 unposted drafts in 24 hours. Post or delete some drafts in the TikTok app, then try again."));
+        assert!(!p.retry);
+        assert!(e.tt.state.lock().unwrap().uploads.is_empty(), "no video was sent");
+        let row = lock(&e.store).get_slot(slot).unwrap().unwrap();
+        assert_eq!((row.state, row.reason), (SlotState::Ready, None), "the slot is untouched");
+        assert!(lock(&e.store).pending_posts_due(i64::MAX).unwrap().is_empty());
     }
 
     #[test]

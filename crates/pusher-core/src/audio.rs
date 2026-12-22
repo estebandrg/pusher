@@ -16,6 +16,8 @@ pub const DUCK_RAMP_SECS: f64 = 0.25;
 /// Words closer than this belong to the same speech span (twice the ramp, so ramps never overlap).
 pub const SPAN_JOIN_SECS: f64 = 0.5;
 pub const CAPTION_MAX_WORDS: usize = 4;
+/// Most words of a voiceover that captions are drawn for (each caption is a page element).
+pub const MAX_CAPTION_WORDS: usize = 2000;
 pub const CAPTION_MAX_CHARS: usize = 22;
 /// A pause this long always starts a new caption.
 pub const CAPTION_BREAK_SECS: f64 = 0.6;
@@ -215,6 +217,9 @@ pub fn validate(plan: &AudioPlan, duration: f64) -> Result<(), String> {
     if plan.captions && !plan.voice.as_ref().is_some_and(|v| !v.words.is_empty()) {
         return Err("Captions need a voiceover with word timings.".into());
     }
+    if let Some(n) = plan.voice.as_ref().map(|v| v.words.len()).filter(|n| plan.captions && *n > MAX_CAPTION_WORDS) {
+        return Err(format!("Captions cover at most {MAX_CAPTION_WORDS} words, and this voiceover has {n}. Turn captions off or use a shorter script."));
+    }
     if let Some(m) = &plan.music {
         level("Music volume", m.volume)?;
         level("Music duck level", m.duck_to)?;
@@ -348,5 +353,21 @@ mod tests {
         check(&|p| p.voice.as_mut().unwrap().words[0].end = 1.5, 5.0, "Word 1");
         check(&|p| p.voice = None, 5.0, "Captions need a voiceover");
         check(&|p| p.voice.as_mut().unwrap().words.clear(), 5.0, "Captions need");
+    }
+
+    #[test]
+    fn captions_are_capped_by_the_words_of_the_voice() {
+        let many = |n: usize, captions: bool| {
+            let mut p = voiced();
+            p.captions = captions;
+            p.voice.as_mut().unwrap().words = (0..n).map(|_| w("a", 0.0, 0.5)).collect();
+            p
+        };
+        assert_eq!(validate(&many(MAX_CAPTION_WORDS, true), 5.0), Ok(()), "the cap itself is allowed");
+        assert_eq!(
+            validate(&many(MAX_CAPTION_WORDS + 1, true), 5.0).unwrap_err(),
+            "Captions cover at most 2000 words, and this voiceover has 2001. Turn captions off or use a shorter script."
+        );
+        assert_eq!(validate(&many(MAX_CAPTION_WORDS + 1, false), 5.0), Ok(()), "without captions the words are not drawn");
     }
 }

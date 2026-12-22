@@ -70,9 +70,11 @@ pub fn parse_probe(stdout: &str, path: &Path) -> Result<RenderOutput, RenderErro
     })
 }
 
-/// Whether the project's page plays any sound of its own (an `<audio>` clip: voice, music or effects).
+/// Whether the project's page was composed with an audio plan (voice, music or effects): then the
+/// render must carry an audio stream. A legacy page, even with a template soundtrack, keeps the
+/// baseline check of the video stream only.
 pub fn expects_audio(project_dir: &Path) -> bool {
-    std::fs::read_to_string(project_dir.join("index.html")).is_ok_and(|page| page.contains("<audio "))
+    std::fs::read_to_string(project_dir.join("index.html")).is_ok_and(|page| page.contains(crate::compose::AUDIO_PLAN_MARKER))
 }
 
 /// Reads `ffprobe -select_streams a:0 -of json`: the render must carry an audio stream.
@@ -201,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn an_audio_stream_is_required_only_when_the_page_has_sound_clips() {
+    fn an_audio_stream_is_required_only_when_the_page_was_composed_with_an_audio_plan() {
         assert_eq!(parse_audio_probe(r#"{"streams":[{"codec_type":"audio"}]}"#), Ok(()));
         let e = parse_audio_probe(r#"{"streams":[]}"#).unwrap_err();
         assert_eq!(e, RenderError::Verification("the video has sound clips but the output has no audio stream".into()));
@@ -212,8 +214,11 @@ mod tests {
         assert!(!expects_audio(&dir), "no page");
         std::fs::write(dir.join("index.html"), "<img src=a.png><video muted></video>").unwrap();
         assert!(!expects_audio(&dir), "silent pictures and muted footage need no audio stream");
-        std::fs::write(dir.join("index.html"), "<audio id=\"voice\" class=\"clip\"></audio>").unwrap();
-        assert!(expects_audio(&dir));
+        // A legacy page (the template's own soundtrack) keeps the baseline check: video only.
+        std::fs::write(dir.join("index.html"), "<audio id=\"music\" class=\"clip\"></audio>").unwrap();
+        assert!(!expects_audio(&dir), "a template soundtrack alone does not demand an audio stream");
+        std::fs::write(dir.join("index.html"), format!("<div id=\"root\" {}><audio id=\"voice\" class=\"clip\"></audio></div>", crate::compose::AUDIO_PLAN_MARKER)).unwrap();
+        assert!(expects_audio(&dir), "a page composed with an audio plan does");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -92,7 +92,7 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 
 pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
 /// `scheduling` is transient: a caller of `schedule_variant` holds the variant while it composes the video.
-pub const VARIANT_STATUSES: [&str; 8] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "published"];
+pub const VARIANT_STATUSES: [&str; 9] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "sent_to_inbox", "published"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -407,16 +407,16 @@ impl Store {
     }
 
     /// A variant follows its slot: planned -> scheduled, creating -> rendering,
-    /// ready, published. A slot that will not happen (missed, failed, cancelled)
+    /// ready, sent_to_inbox (a TikTok draft), published. A slot that will not happen (missed, failed, cancelled)
     /// frees the variant: it goes back to approved and can be scheduled again.
     pub fn sync_variants_from_slots(&self) -> rusqlite::Result<usize> {
         let followed = self.conn.execute(
             "UPDATE variants SET status = CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
-                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'sent_to_inbox' THEN 'sent_to_inbox' WHEN 'published' THEN 'published' END
              WHERE slot_id IS NOT NULL AND status != 'discarded'
-               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('planned','creating','ready','published')
+               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('planned','creating','ready','sent_to_inbox','published')
                AND status != CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
-                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END",
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'sent_to_inbox' THEN 'sent_to_inbox' WHEN 'published' THEN 'published' END",
             [],
         )?;
         let freed = self.conn.execute(
@@ -617,7 +617,7 @@ mod tests {
         s.link_variant_slot(ids[0], slot).unwrap();
         assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, "scheduled");
         assert_eq!(s.variant_for_slot(slot).unwrap().unwrap().id, ids[0]);
-        for (state, want) in [("creating", "rendering"), ("ready", "ready"), ("published", "published")] {
+        for (state, want) in [("creating", "rendering"), ("ready", "ready"), ("sent_to_inbox", "sent_to_inbox"), ("published", "published")] {
             s.conn.execute("UPDATE slots SET state = ?1", [state]).unwrap();
             s.sync_variants_from_slots().unwrap();
             assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, want, "{state}");

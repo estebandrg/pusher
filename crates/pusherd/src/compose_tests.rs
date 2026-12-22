@@ -53,6 +53,7 @@ fn without_a_plan_the_page_is_what_it_was() {
         assert!(!page.contains(absent), "{absent} must not appear without a plan");
     }
     assert!(page.contains("data-composition-id=\"main\" data-start=\"0\" data-duration=\"3\""));
+    assert!(!page.contains(AUDIO_PLAN_MARKER), "a legacy page (even with a template soundtrack) carries no plan marker");
     assert_eq!(plan_min("Hook", &["Beat".into()], &media, 0.0).unwrap(), pl);
 }
 
@@ -75,6 +76,7 @@ fn every_track_is_in_the_page_with_its_attributes() {
     let audio = plan_with(&dir);
     let (project, pl) = build_project_with_audio(&dir.join("out"), 3, "Hook", &["Beat".into()], &[img], Some(&audio), &fake_probe).unwrap();
     let page = fs::read_to_string(project.join("index.html")).unwrap();
+    assert!(page.contains(&format!("data-no-timeline {AUDIO_PLAN_MARKER}>")), "a page with an audio plan says so: {page}");
     assert_eq!(pl.total, 10.6, "the voice (10 s) plus the 0.6 s tail beats the 3 s template");
     assert_eq!(pl.visuals[0].duration, 10.6, "the picture is held for the whole voice");
     assert!(page.contains("data-composition-id=\"main\" data-start=\"0\" data-duration=\"10.6\""), "{page}");
@@ -146,6 +148,10 @@ fn music_without_a_voice_has_no_ducking_and_a_bad_plan_builds_nothing() {
     let (project, _) = build_project_with_audio(&out, 1, "Hook", &[], &[img.clone()], Some(&music_only), &fake_probe).unwrap();
     let page = fs::read_to_string(project.join("index.html")).unwrap();
     assert!(page.contains("data-volume=\"0.35\"") && !page.contains("data-automation") && !page.contains("id=\"voice\""), "{page}");
+    assert!(page.contains(AUDIO_PLAN_MARKER), "music alone is a plan with sound");
+    // A plan with nothing to play promises no sound.
+    let (empty, _) = build_project_with_audio(&out, 9, "Hook", &[], &[img.clone()], Some(&AudioPlan::default()), &fake_probe).unwrap();
+    assert!(!fs::read_to_string(empty.join("index.html")).unwrap().contains(AUDIO_PLAN_MARKER));
 
     let err = |a: &AudioPlan, id: i64| {
         let e = build_project_with_audio(&out, id, "Hook", &[], &[img.clone()], Some(a), &fake_probe).unwrap_err();

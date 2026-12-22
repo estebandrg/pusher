@@ -611,13 +611,18 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
+/// The latest publish attempt as rows show it. `mode` is `direct` or `draft` (sent to the TikTok inbox).
+fn publish_json(p: &crate::store::Publish) -> Value {
+    json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy, "mode": p.mode})
+}
+
 /// A variant as the app and the agent see it: where it is in its slot and in TikTok, its metrics and its audio settings.
 pub(crate) fn variant_row(st: &Store, v: &Variant) -> Value {
     let slot = v.slot_id.and_then(|id| st.get_slot(id).ok().flatten());
     let publish = v.slot_id.and_then(|id| st.latest_publish(id).ok().flatten());
     json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id,
            "slot": slot.map(|s| json!({"state": s.state.as_str(), "at": s.at, "account": s.account, "reason": s.reason, "output_exists": s.output.is_file()})),
-           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
+           "publish": publish.map(|p| publish_json(&p)),
            "metrics": crate::metrics::row_metrics(st, v.slot_id),
            "audio": v.audio})
 }
@@ -1134,7 +1139,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                            "reason": s.reason, "output": s.output, "output_exists": s.output.is_file(),
                            "variant_id": variant.as_ref().map(|v| v.id), "variant_title": variant.as_ref().map(|v| v.title.clone()),
                            "template_name": template.map(|t| t.name), "auto_publish": st.slot_auto_publish(s.id).ok().flatten(),
-                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
+                           "publish": publish.map(|p| publish_json(&p)),
                            "metrics": crate::metrics::row_metrics(&st, Some(s.id))})
                 }).collect::<Vec<_>>();
                 Ok(json!({"slots": rows}))
@@ -1796,7 +1801,16 @@ mod tests {
         lock(&s).set_publish(attempt, "failed", None, Some("boom"), true, 6).unwrap();
         let again = call(&s, &fake, "slots.overview", json!({"from": at + 1800})).unwrap();
         assert_eq!(again["slots"].as_array().unwrap().len(), 1, "from filters by time");
-        assert_eq!(again["slots"][0]["publish"], json!({"status": "failed", "error": "boom", "retry": true, "privacy": "SELF_ONLY"}));
+        assert_eq!(again["slots"][0]["publish"], json!({"status": "failed", "error": "boom", "retry": true, "privacy": "SELF_ONLY", "mode": "direct"}));
+        // A draft says so everywhere the attempt is shown: the overview, the variants and one variant.
+        let draft = lock(&s).begin_publish_mode(slot, acc, "SELF_ONLY", "", "draft", 7).unwrap();
+        lock(&s).set_publish(draft, "complete", None, None, false, 8).unwrap();
+        let shown = call(&s, &fake, "slots.overview", json!({"from": at + 1800})).unwrap();
+        assert_eq!(shown["slots"][0]["publish"], json!({"status": "complete", "error": null, "retry": false, "privacy": "SELF_ONLY", "mode": "draft"}));
+        let listed = call(&s, &fake, "variants.list", json!({"template_id": t})).unwrap();
+        let row = listed["variants"].as_array().unwrap().iter().find(|r| r["id"] == v).unwrap();
+        assert_eq!(row["publish"]["mode"], "draft");
+        assert_eq!(call(&s, &fake, "variant.get", json!({"id": v})).unwrap()["publish"]["mode"], "draft");
         assert_eq!(call(&s, &fake, "slots.overview", json!({"to": at + 3600})).unwrap()["slots"].as_array().unwrap().len(), 1, "to is exclusive");
         assert!(call(&s, &fake, "slots.overview", json!({"x": 1})).unwrap_err().contains("unknown field"));
         let _ = std::fs::remove_dir_all(&dir);

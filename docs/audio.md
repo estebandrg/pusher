@@ -37,7 +37,9 @@ Only when `captions` is true. Words are grouped into lines of at most 4 words an
 
 ## Validation and limits
 
-Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrames' +12 dB cap). Effects must start at 0 or later and before the video ends; the voice must fit the video; captions need a voice with words. Every audio file must be a sound file ffprobe can read. A render of a page with `<audio>` clips is rejected if the mp4 has no audio stream (`a:0`).
+Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrames' +12 dB cap). Effects must start at 0 or later and before the video ends; the voice must fit the video; captions need a voice with words, and cover at most 2000 words (`MAX_CAPTION_WORDS`; a 60 s voice has about 200): a voice with more is refused with `Captions cover at most 2000 words, and this voiceover has N. Turn captions off or use a shorter script.` when the settings are saved (`variant.set_audio`, `variant.voiceover`) and again when the video is composed; without captions the number of words does not matter. Every audio file must be a sound file ffprobe can read.
+
+**The audio stream check.** `compose` writes the attribute `data-pusher-audio-plan="true"` on the page's root `<div>` when the video was composed with an audio plan that has sound (a voice, music or at least one effect). The render check (`hyperframes::expects_audio`) requires an audio stream (`a:0`) in the mp4 only for such pages; a page without the marker (every video made before audio existed, including those with the template's own soundtrack `<audio id="music">`) keeps the baseline check of the video stream only, byte-for-byte as before. A plan with nothing to play does not get the marker.
 
 ## How to use it
 
@@ -58,7 +60,7 @@ The agent looks the voice up if it is unsure (`voice.search`), runs `variant.voi
 TikTok's API cannot add a trending sound. There are two ways to a video with music, and Pusher never mixes commercial music into the mp4:
 
 1. **Royalty-free music mixed in.** Put music you may use in the media library and set it with `variant.set_audio {music}`. It is part of the mp4, ducked under the voice, and the video is posted as it is.
-2. **Draft plus a sound in the app.** Send the video to the owner's TikTok inbox with `slot.publish {id, mode: "draft"}` (or `mode: "draft"` inside `auto_publish`). TikTok notifies the owner, who opens the app, adds a trending sound, writes the caption and posts. In the app's publish panel this is the "Send as draft" button; the chat agent does it when the owner asks for a trending sound, after the usual confirmation card. It needs the `video.upload` permission (link the account again if it lacks it). Details: `daemon-protocol.md`, TikTok drafts.
+2. **Draft plus a sound in the app.** Send the video to the owner's TikTok inbox with `slot.publish {id, mode: "draft"}` (or `mode: "draft"` inside `auto_publish`). TikTok notifies the owner, who opens the app, adds a trending sound, writes the caption and posts. In the app's publish panel this is the "Send as draft" button; the chat agent does it when the owner asks for a trending sound, after the usual confirmation card. It needs the `video.upload` permission (link the account again if it lacks it); the button also appears for an account that has `video.upload` but not `video.publish` (the panel then offers drafts only). A draft is **not a post**: the slot and the variant become `sent_to_inbox` ("In TikTok inbox"), nothing is measured, and it can be sent again or published directly. TikTok allows at most 5 unposted drafts in 24 hours. Pusher is not told when the owner posts the draft in the app (see `daemon-protocol.md`). Details: `daemon-protocol.md`, TikTok drafts.
 
 ## Not done here
 
