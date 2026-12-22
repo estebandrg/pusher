@@ -181,6 +181,12 @@ impl Store {
         Ok(())
     }
 
+    /// A row as an older version wrote it, whatever the provider (tests only).
+    #[cfg(test)]
+    pub(crate) fn put_raw_assignment(&self, role: &str, provider: &str, model: &str) {
+        self.conn.execute("INSERT OR REPLACE INTO model_assignments (role, provider, model) VALUES (?1, ?2, ?3)", params![role, provider, model]).unwrap();
+    }
+
     pub fn assignments(&self) -> rusqlite::Result<Vec<pusher_core::models::Assignment>> {
         use pusher_core::models::{Assignment, Provider, Role};
         let mut stmt = self.conn.prepare("SELECT role, provider, model FROM model_assignments ORDER BY role")?;
@@ -494,6 +500,12 @@ mod tests {
         // A row from a newer version this one cannot read is skipped, not fatal.
         s.conn.execute("INSERT INTO model_assignments VALUES ('future_role','claude','m')", []).unwrap();
         assert_eq!(s.assignments().unwrap().len(), 2);
+        // The API-key era wrote `photos-creator|openai|...`: it reads as unassigned, and a Codex choice replaces it.
+        s.put_raw_assignment("photos-creator", "openai", "gpt-image-2.6-flare");
+        assert_eq!(s.assignments().unwrap().len(), 2);
+        assert!(s.assignments().unwrap().iter().all(|a| a.role != Role::PhotosCreator));
+        s.set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Codex, model: "gpt-6.1-sol".into() }).unwrap();
+        assert_eq!(s.assignments().unwrap().iter().filter(|a| a.role == Role::PhotosCreator).count(), 1);
     }
 
     #[test]

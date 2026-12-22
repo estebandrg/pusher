@@ -71,7 +71,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("library.restore", Ws, NOW, false, "{id: a trash id}", "{path}"),
     c("library.empty_trash", Ws, ASK, false, "{}: deletes the trash for good", "{removed}"),
     // --- photos and stills ---
-    c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, multiples of 16), quality?: low|medium|high|auto, format?: png|jpeg|webp (png)}: OpenAI image model of the Photos creator role", "{photos:[library paths], paths:[files], folder, model, size, format}"),
+    c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, each side 64-4096, e.g. 1080x1920), format?: png|jpeg|webp (png)}: images made by the Codex CLI with the model of the Photos creator role (takes about 1-2 minutes per image; any quality field is ignored)", "{photos:[library paths], paths:[files], folder, model, size, format}"),
     c("still.render", Ws, NOW, true, "{html | template_id | variant_id (one of them), text?, photos?: [library photo paths], size?: \"1080x1920\" | width+height, format?: jpeg|png|webp (jpeg), folder: library folder, name?}", "{path, width, height, format}"),
     c("still.render_variants", Ws, NOW, true, "{template_id, variant_ids?: [ids] (all not discarded), size?|width+height, format?, folder}", "{photos:[{variant_id,path,width,height,format}]}"),
     c("photo_template.create", Ws, NOW, false, "{name, notes?, folder?: library folder | photos?: [library photo paths], count, html?: page with {{photo1}}…, gap?, background?, text_position?, width?, height?}", "{id, photos, count}"),
@@ -143,16 +143,14 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("workspace.link_account", OwnWorkspace, ASK, false, "{account}: to this workspace", "{}"),
     c("workspace.unlink_account", OwnWorkspace, ASK, false, "{account}: from this workspace", "{}"),
     // --- models ---
-    c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], has_key:{openai}, image_models}"),
-    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode|openai, model}", "{}"),
+    c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], providers:[{provider,installed}]}"),
+    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode for the other roles, codex for photos-creator, model}", "{}"),
     c("models.suggest", Global, NOW, false, "{provider}", "{models}"),
     c("models.test", Ws, ASK, false, "{provider, model}", "{job}"),
 ];
 
 /// What the agent cannot run, and why. Said to the model when it tries.
 pub(crate) const DENIED: &[(&str, &str)] = &[
-    ("models.set_key", "the owner types API keys in Models; they never pass through the chat"),
-    ("models.clear_key", "the owner removes API keys in Models"),
     ("chat.agent", "that is this chat itself"),
     ("chat.plan", "the owner's calendar planner; plan with your own tools (variant.schedule, create_campaign)"),
     ("plan.get", "belongs to the calendar planner"),
@@ -287,7 +285,7 @@ fn take(store: &flow::Shared, ws: i64, id: &str, to: &'static str) -> Result<Pen
 /// `agent.confirm`: the owner's click. Runs the action once.
 pub(crate) fn confirm(store: &flow::Shared, runner: &flow::Runner, ws: i64, id: &str) -> Result<Value, String> {
     let p = take(store, ws, id, "confirmed")?;
-    let outcome = call_once(store, runner, &p.command, &p.body).map_err(|e| redact(&e));
+    let outcome = call_once(store, runner, &p.command, &p.body);
     let key = crate::agent::store_key(store);
     match &outcome {
         Ok(result) => {
@@ -325,11 +323,6 @@ pub(crate) fn cancel(store: &flow::Shared, ws: i64, id: &str) -> Result<Value, S
         s["detail"] = json!(detail);
     });
     Ok(json!({"state": "cancelled"}))
-}
-
-/// The saved OpenAI key never leaves in a message.
-fn redact(text: &str) -> String {
-    flow::data_dir().map_or_else(|_| text.to_owned(), |d| crate::openai::redact(&d, text))
 }
 
 /// Keep an action for the owner: the card shows `summary`, the click runs `command` with `body`.
@@ -489,9 +482,6 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
         "models.test" => {
             let provider = Provider::parse(flow::text(args, "provider")?).ok_or("unknown provider")?;
             let model = flow::text(args, "model")?.trim().to_owned();
-            if !provider.is_cli() {
-                return Err("OpenAI is not a model CLI; the Photos creator is checked when it makes photos.".into());
-            }
             pusher_core::models::valid_model(&model)?;
             format!("Run a connection test of {model} ({})", provider.as_str())
         }
@@ -641,7 +631,6 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     let body = Value::Object(args).to_string();
     let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner, &name, &body) };
     let result = done.map_err(|e| {
-        let e = redact(&e);
         Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) }
     })?;
     let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).ok().map(|d| d.0);

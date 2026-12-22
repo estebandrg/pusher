@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"019e0000-0000-7000-8000-000000000001"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Your global instructions are large (99 KB) and may be truncated.","severity":"warning"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"image_generation","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"image_generation","status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"ok\":true,\"word\":\"pusher\"}"}}
+{"type":"turn.completed","usage":{"input_tokens":66000,"cached_input_tokens":40000,"output_tokens":120,"reasoning_output_tokens":30}}

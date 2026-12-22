@@ -599,9 +599,9 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 76] = [
+pub(crate) const OURS: [&str; 74] = [
     "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
-    "models.get", "models.set", "models.set_key", "models.clear_key", "models.test", "models.suggest", "template.create", "template.list", "template.get",
+    "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
     "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
     "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
     "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
@@ -753,9 +753,6 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     "roles": Role::ALL.iter().map(|r| json!({"role": r.as_str(), "label": r.label()})).collect::<Vec<_>>(),
                     "providers": Provider::ALL.iter().map(|p| json!({"provider": p.as_str(), "installed": on_path(p.program())})).collect::<Vec<_>>(),
                     "assignments": assigned.iter().map(|a| json!({"role": a.role.as_str(), "provider": a.provider.as_str(), "model": a.model})).collect::<Vec<_>>(),
-                    // Whether a key is saved, never the key.
-                    "has_key": {"openai": data_dir().map(|d| crate::openai::has_key(&d)).unwrap_or(false)},
-                    "image_models": models::IMAGE_MODELS,
                 }))
             }
             "models.set" => {
@@ -767,25 +764,11 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 lock(store).set_assignment(&Assignment { role, provider, model }).map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
-            "models.set_key" => {
-                only(o, &["provider", "key"])?;
-                if text(o, "provider")? != "openai" {
-                    return Err("Only the openai provider takes an API key.".into());
-                }
-                crate::openai::set_key(&data_dir()?, text(o, "key")?).map(|()| json!({"has_key": true}))
-            }
-            "models.clear_key" => {
-                only(o, &["provider"])?;
-                if text(o, "provider")? != "openai" {
-                    return Err("Only the openai provider takes an API key.".into());
-                }
-                crate::openai::clear_key(&data_dir()?).map(|()| json!({"has_key": false}))
-            }
             "models.suggest" => {
                 only(o, &["provider"])?;
                 match Provider::parse(text(o, "provider")?).ok_or("unknown provider")? {
                     Provider::Claude => Ok(json!({"models": ["haiku", "sonnet", "opus"]})),
-                    Provider::Openai => Ok(json!({"models": models::IMAGE_MODELS})),
+                    Provider::Codex => Ok(json!({"models": crate::codex_images::suggest_models(&crate::codex_images::codex_home())})),
                     Provider::Opencode => {
                         let raw = crate::runner::run_argv(&["opencode".into(), "models".into()], std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?;
                         let list: Vec<&str> = raw.stdout.lines().map(str::trim).filter(|l| models::valid_model(l).is_ok()).take(300).collect();
@@ -796,9 +779,6 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "models.test" => {
                 only(o, &["provider", "model"])?;
                 let provider = Provider::parse(text(o, "provider")?).ok_or("unknown provider")?;
-                if !provider.is_cli() {
-                    return Err("OpenAI is not a model CLI; the Photos creator is checked when it makes photos.".into());
-                }
                 let model = text(o, "model")?.trim().to_owned();
                 models::valid_model(&model)?;
                 let a = Assignment { role: Role::Planner, provider, model };
@@ -1225,7 +1205,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &[])?;
                 let jobs = lock(store).board_jobs(ws, 80).map_err(|e| e.to_string())?;
                 let one = |j: &crate::store::BoardJob| json!({"id": j.id, "kind": j.kind, "state": j.state, "error": j.error, "provider": j.provider, "model": j.model, "label": j.label, "created_at": j.created_at, "updated_at": j.updated_at});
-                let mut columns: Vec<Value> = Role::ALL.iter().filter(|r| !models::role_is_http(**r)).map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
+                let mut columns: Vec<Value> = Role::ALL.iter().filter(|r| **r != Role::PhotosCreator).map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
                     let mine: Vec<&crate::store::BoardJob> = jobs.iter().filter(|j| j.role.as_deref() == Some(role)).collect();
                     let (active, rest): (Vec<_>, Vec<_>) = mine.into_iter().partition(|j| j.state == "queued" || j.state == "running");
                     json!({"role": role, "active": active.into_iter().map(one).collect::<Vec<_>>(), "recent": rest.into_iter().take(4).map(one).collect::<Vec<_>>()})
@@ -1249,12 +1229,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 crate::library::handle(&library, cmd, &Value::Object(o.clone()))
             }
             "photos.create" => {
+                // `quality` is still accepted so older callers keep working; Codex has no such knob, so it is ignored.
                 only(o, &["description", "count", "folder", "size", "quality", "format"])?;
-                let a = assignment_for(store, Role::PhotosCreator)?;
-                let data = data_dir()?;
-                if !crate::openai::has_key(&data) {
-                    return Err("No OpenAI API key is saved. Add it in Models, on the Photos creator row.".into());
-                }
+                let a = assignment_for(store, Role::PhotosCreator).map_err(|_| "No model is assigned to Photos creator. Choose a Codex model in Models.".to_owned())?;
                 let count = match o.get("count") {
                     None | Some(Value::Null) => 1,
                     Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("count must be an integer")?,
@@ -1265,11 +1242,16 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                         Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| format!("{k} must be a string")),
                     }
                 };
-                let (size, quality, format, folder) = (opt("size", crate::openai::DEFAULT_SIZE)?, opt("quality", "auto")?, opt("format", "png")?, opt("folder", "")?);
+                opt("quality", "auto")?;
+                let (size, format, folder) = (opt("size", crate::codex_images::DEFAULT_SIZE)?, opt("format", "png")?, opt("folder", "")?);
                 let (library, _) = crate::still::workspace_dirs(store, ws)?;
-                let files = crate::openai::generate_photos(&data, &a.model, text(o, "description")?, count, &size, &quality, &format, &library, &folder)?;
+                let files = crate::codex_images::generate_photos(runner.as_ref(), &crate::codex_images::codex_home(), &a.model, text(o, "description")?, count, &size, &format, &library, &folder)?;
                 let rel: Vec<String> = files.iter().map(|f| f.strip_prefix(&library).unwrap_or(f).to_string_lossy().into_owned()).collect();
-                Ok(json!({"photos": rel, "paths": files, "folder": folder, "model": a.model, "size": size, "format": format}))
+                let mut out = json!({"photos": rel, "paths": files, "folder": folder, "model": a.model, "size": size, "format": format, "requested": count});
+                if (rel.len() as u64) < u64::from(count) {
+                    out["note"] = json!(format!("Codex made {} of the {count} photos asked for.", rel.len()));
+                }
+                Ok(out)
             }
             "publish.photos" => {
                 let req = photo_request(store, ws, o)?;
@@ -1343,6 +1325,11 @@ mod tests {
     fn call(s: &Shared, r: &Arc<Fake>, name: &str, body: Value) -> Result<Value, String> {
         let runner: Runner = r.clone();
         command(s, &runner, name, &body.to_string()).expect("a flow command")
+    }
+
+    fn call_opt(s: &Shared, r: &Arc<Fake>, name: &str, body: Value) -> Option<Result<Value, String>> {
+        let runner: Runner = r.clone();
+        command(s, &runner, name, &body.to_string())
     }
 
     fn wait_job(s: &Shared, id: i64) -> crate::store::AiJob {
@@ -1475,39 +1462,45 @@ mod tests {
     }
 
     #[test]
-    fn the_photos_creator_takes_only_openai_image_models_and_the_key_is_never_returned() {
-        use std::os::unix::fs::PermissionsExt;
+    fn the_photos_creator_takes_only_codex_and_the_other_roles_never_codex() {
         let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("pusher-photos-role-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        set_data_dir(dir.clone());
+        let home = std::env::temp_dir().join(format!("pusher-photos-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        crate::codex_images::set_home_override(Some(home.clone()));
         let s = store();
         let fake = Fake::new(vec![]);
         let set = |role: &str, provider: &str, model: &str| call(&s, &fake, "models.set", json!({"role": role, "provider": provider, "model": model}));
-        assert!(set("photos-creator", "claude", "gpt-image-2.6-flare").unwrap_err().contains("openai"));
-        assert!(set("photos-creator", "openai", "gpt-5").unwrap_err().contains("image model"));
-        assert!(set("planner", "openai", "gpt-image-2.6-flare").is_err(), "other roles stay on the CLIs");
+        assert!(set("photos-creator", "claude", "sonnet").unwrap_err().contains("codex provider"));
+        assert!(set("photos-creator", "openai", "gpt-image-2.6-flare").unwrap_err().contains("unknown provider"), "the API provider is gone");
+        for role in ["planner", "variant_writer", "template_analyst"] {
+            assert!(set(role, "codex", "gpt-6.1-sol").unwrap_err().contains("only for the Photos creator"), "{role}");
+        }
         assert!(call(&s, &fake, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().is_empty(), "refused choices store nothing");
-        set("photos-creator", "openai", "gpt-image-2.6-sunburst").unwrap();
+        set("photos-creator", "codex", "gpt-6.1-sol").unwrap();
         set("planner", "claude", "haiku").unwrap();
         let got = call(&s, &fake, "models.get", json!({})).unwrap();
         assert!(got["roles"].as_array().unwrap().iter().any(|r| r["role"] == "photos-creator" && r["label"] == "Photos creator"));
-        assert!(got["assignments"].as_array().unwrap().contains(&json!({"role": "photos-creator", "provider": "openai", "model": "gpt-image-2.6-sunburst"})));
-        assert_eq!(got["has_key"]["openai"], false);
-        assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "openai"})).unwrap()["models"], json!(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]));
-        assert!(call(&s, &fake, "models.test", json!({"provider": "openai", "model": "gpt-image-2.6-flare"})).is_err(), "no CLI is ever run for openai");
+        assert!(got["assignments"].as_array().unwrap().contains(&json!({"role": "photos-creator", "provider": "codex", "model": "gpt-6.1-sol"})));
+        assert!(got["providers"].as_array().unwrap().iter().any(|p| p["provider"] == "codex" && p["installed"].is_boolean()));
+        assert!(got.get("has_key").is_none() && got.get("image_models").is_none(), "no key or image-model list any more");
+        for gone in ["models.set_key", "models.clear_key"] {
+            assert!(call_opt(&s, &fake, gone, json!({"provider": "openai", "key": "k"})).is_none(), "{gone} is not a command");
+        }
 
-        assert!(call(&s, &fake, "models.set_key", json!({"provider": "claude", "key": "sk-x"})).is_err());
-        assert!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "a b"})).is_err());
-        assert_eq!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "sk-live-SECRET"})).unwrap(), json!({"has_key": true}));
+        // Models come from Codex's own cache; no cache is an empty list.
+        assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "codex"})).unwrap()["models"], json!([]));
+        std::fs::write(home.join("models_cache.json"), r#"{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-6.1-sol"}]}"#).unwrap();
+        assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "codex"})).unwrap()["models"], json!(["gpt-6.3-astra", "gpt-6.1-sol"]));
+        assert!(call(&s, &fake, "models.suggest", json!({"provider": "openai"})).is_err());
+
+        // A row from the API-key era reads as unassigned, never as an error.
+        lock(&s).put_raw_assignment("photos-creator", "openai", "gpt-image-2.6-flare");
         let got = call(&s, &fake, "models.get", json!({})).unwrap();
-        assert_eq!(got["has_key"]["openai"], true);
-        assert!(!got.to_string().contains("SECRET"), "the key is never returned");
-        assert_eq!(std::fs::metadata(dir.join("openai/key")).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(call(&s, &fake, "models.clear_key", json!({"provider": "openai"})).unwrap(), json!({"has_key": false}));
-        assert_eq!(call(&s, &fake, "models.get", json!({})).unwrap()["has_key"]["openai"], false);
-        assert!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "k", "extra": 1})).unwrap_err().contains("unknown field"));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got["assignments"], json!([{"role": "planner", "provider": "claude", "model": "haiku"}]));
+        assert!(call(&s, &fake, "photos.create", json!({"description": "x"})).unwrap_err().contains("Choose a Codex model in Models"));
+        crate::codex_images::set_home_override(None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1521,9 +1514,13 @@ mod tests {
         let j = wait_job(&s, job);
         assert_eq!(j.state, "failed");
         assert!(j.error.unwrap().contains("not available"));
+        // Codex is tested like the other CLIs.
+        let codex = Fake::new(vec![Ok(json!({"ok": true}))]);
+        let job = call(&s, &codex, "models.test", json!({"provider": "codex", "model": "gpt-6.1-sol"})).unwrap()["job"].as_i64().unwrap();
+        assert_eq!(wait_job(&s, job).state, "done");
         let usage = call(&s, &ok, "usage.summary", json!({"since": 0})).unwrap();
         let rows = usage["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| r["role"] == "connection_test"), "tests are not attributed to a real role");
     }
 

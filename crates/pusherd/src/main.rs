@@ -1,6 +1,7 @@
 mod agent;
 mod agent_commands;
 mod campaigns;
+mod codex_images;
 mod experiments;
 mod compose;
 mod control;
@@ -12,7 +13,6 @@ mod library;
 mod media_server;
 mod metrics;
 mod net;
-mod openai;
 #[cfg(test)]
 mod networks_tests;
 mod planner;

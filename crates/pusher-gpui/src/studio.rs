@@ -38,7 +38,6 @@ enum Field {
     AccNote,
     ClientKey,
     ClientSecret,
-    OpenaiKey,
     Name,
     Notes,
 }
@@ -109,10 +108,6 @@ pub(crate) struct Studio {
     accnote_focus: FocusHandle,
     key_focus: FocusHandle,
     secret_focus: FocusHandle,
-    openai_focus: FocusHandle,
-    openai_key: String,
-    /// Whether the daemon holds an OpenAI key; the key itself is never known here.
-    openai_saved: bool,
     usage_days: i64,
     daily: Vec<DailyRow>,
     open_role: Option<usize>,
@@ -190,9 +185,6 @@ impl Studio {
             accnote_focus: cx.focus_handle().tab_stop(true),
             key_focus: cx.focus_handle().tab_stop(true),
             secret_focus: cx.focus_handle().tab_stop(true),
-            openai_focus: cx.focus_handle().tab_stop(true),
-            openai_key: String::new(),
-            openai_saved: false,
             usage_days: 30,
             daily: vec![],
             open_role: dev_var("PUSHER_MODELS_OPEN").and_then(|v| v.parse().ok()),
@@ -206,7 +198,7 @@ impl Studio {
             message: None,
             model_text: vec![String::new(); 4],
             model_dirty: vec![false; 4],
-            model_provider: vec!["claude".into(), "claude".into(), "claude".into(), "openai".into()],
+            model_provider: vec!["claude".into(), "claude".into(), "claude".into(), "codex".into()],
             model_status: vec![None, None, None, None],
             suggestions: HashMap::new(),
             name_focus: cx.focus_handle().tab_stop(true),
@@ -343,8 +335,8 @@ impl PusherApp {
                         }
                     }
                 }
-                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v), v["has_key"]["openai"].as_bool().unwrap_or(false))) {
-                    (s.roles, s.providers, s.assignments, s.openai_saved) = m;
+                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v))) {
+                    (s.roles, s.providers, s.assignments) = m;
                 }
                 if let Some(t) = keep(&mut failed, "templates", templates, parse_templates) { s.templates = t; }
                 if let Some(v) = keep(&mut failed, "variants", variants, parse_variants) { s.variants = v; }
@@ -520,7 +512,6 @@ impl PusherApp {
             Field::PubCaption => 2200,
             Field::Handle => 63,
             Field::ClientKey | Field::ClientSecret => 200,
-            Field::OpenaiKey => 400,
         };
         let paste = if key.key == "v" && command { cx.read_from_clipboard().and_then(|i| i.text()) } else { None };
         if command && paste.is_none() {
@@ -536,7 +527,6 @@ impl PusherApp {
             Field::AccNote => &mut self.studio.acc_note,
             Field::ClientKey => &mut self.studio.acc_key,
             Field::ClientSecret => &mut self.studio.acc_secret,
-            Field::OpenaiKey => &mut self.studio.openai_key,
         };
         let push = |t: &mut String, text: &str| {
             if multiline {
@@ -653,7 +643,6 @@ impl PusherApp {
             Field::AccNote => s.accnote_focus.clone(),
             Field::ClientKey => s.key_focus.clone(),
             Field::ClientSecret => s.secret_focus.clone(),
-            Field::OpenaiKey => s.openai_focus.clone(),
         };
         let on_focus = focus.clone();
         div()
