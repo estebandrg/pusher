@@ -1,5 +1,4 @@
 use super::*;
-use crate::media;
 use std::fs;
 use std::time::SystemTime;
 
@@ -7,7 +6,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        // Tests run in parallel and can read the same clock: a counter keeps each dir unique.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = format!("{}-{n}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos());
         let dir = std::env::temp_dir().join(format!("pusher-folders-{}-{stamp}", std::process::id()));
         fs::create_dir_all(dir.join("media")).unwrap();
         Self(dir)
@@ -143,7 +145,7 @@ fn deleting_a_folder_moves_everything_up_and_never_deletes_media() {
 }
 
 #[test]
-fn recursive_list_returns_real_paths_and_skips_dot_dirs() {
+fn all_lists_visible_folders_and_skips_dot_dirs() {
     let t = Scratch::new();
     let root = t.root();
     let a = create(&root, &root, "A").unwrap();
@@ -157,9 +159,8 @@ fn recursive_list_returns_real_paths_and_skips_dot_dirs() {
     fs::write(hidden.join("asset-1.png"), b"5").unwrap();
     fs::create_dir(root.join(".trash")).unwrap();
     fs::write(root.join(".trash/gone.png"), b"6").unwrap();
-    assert_eq!(media::list(&root).unwrap(), [a.join("B/deep.mp4"), a.join("mid.wav"), root.join("top.png")]);
-    assert!(media::list(&root.join("missing")).unwrap().is_empty());
-    assert!(media::matches_query(&a.join("B/deep.mp4"), "video deep"));
+    assert_eq!(all(&root).unwrap(), [a.clone(), b.clone()]);
+    assert!(all(&root.join("missing")).unwrap().is_empty());
 }
 
 #[test]

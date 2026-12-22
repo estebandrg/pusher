@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant, SystemTime};
 
-#[path = "media_folders.rs"]
-pub mod folders;
+pub use pusher_core::media_folders as folders;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -264,6 +263,24 @@ fn new_project(parent: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_recurses_into_folders_and_skips_dot_dirs() {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pusher-medialist-{}-{stamp}", std::process::id()));
+        let b = root.join("A/B");
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(root.join(".trash")).unwrap();
+        fs::write(root.join("top.png"), b"1").unwrap();
+        fs::write(root.join("A/mid.wav"), b"2").unwrap();
+        fs::write(b.join("deep.mp4"), b"3").unwrap();
+        fs::write(b.join("notes.txt"), b"4").unwrap();
+        fs::write(root.join(".trash/gone.png"), b"6").unwrap();
+        assert_eq!(list(&root).unwrap(), [b.join("deep.mp4"), root.join("A/mid.wav"), root.join("top.png")]);
+        assert!(list(&root.join("missing")).unwrap().is_empty());
+        assert!(matches_query(&b.join("deep.mp4"), "video deep"));
+        fs::remove_dir_all(&root).unwrap();
+    }
     use std::{fs, process::Command, time::SystemTime};
 
     struct Scratch(PathBuf);
