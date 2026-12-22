@@ -1,7 +1,7 @@
 //! View models and small rules for the Flow and Models pages. Pure: no GPUI,
 //! no I/O, so every rule here has a unit test.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemplateView {
@@ -286,6 +286,72 @@ pub fn privacy_label(level: &str) -> &'static str {
     }
 }
 
+/// The privacy choices a network accepts, as (daemon level, words). TikTok's come from
+/// `account.creator_info` per account, so this is empty for it.
+pub fn fixed_privacy_choices(network: &str) -> &'static [(&'static str, &'static str)] {
+    match network {
+        "youtube" => &[("PUBLIC_TO_EVERYONE", "Public"), ("SELF_ONLY", "Private")],
+        "instagram" => &[("PUBLIC_TO_EVERYONE", "Everyone")],
+        _ => &[],
+    }
+}
+
+/// The level to send: a choice the network does not accept never goes out.
+/// Instagram publishes Reels to everyone, so it is always that.
+pub fn effective_privacy(network: &str, chosen: Option<&str>) -> Option<String> {
+    match network {
+        "instagram" => Some("PUBLIC_TO_EVERYONE".into()),
+        "youtube" => chosen.filter(|c| fixed_privacy_choices("youtube").iter().any(|(l, _)| l == c)).map(str::to_owned),
+        _ => chosen.map(str::to_owned),
+    }
+}
+
+/// Only TikTok has per-post comment/duet/stitch switches and an account-level creator query.
+pub fn is_tiktok(network: &str) -> bool {
+    network == "tiktok" || network.is_empty()
+}
+
+/// Whether the AI-generated label has a field on the network (Instagram's API has none).
+pub fn has_ai_label(network: &str) -> bool {
+    network != "instagram"
+}
+
+/// The consent fields of `slot.publish` / `auto_publish` for this network: TikTok's flags
+/// only for TikTok, the AI label wherever the network has a field for it.
+pub fn consent_fields(network: &str, privacy: &str, caption: &str, allow: [bool; 3], ai: bool) -> Value {
+    let mut o = json!({ "privacy_level": privacy, "caption": caption });
+    if is_tiktok(network) {
+        o["disable_comment"] = json!(!allow[0]);
+        o["disable_duet"] = json!(!allow[1]);
+        o["disable_stitch"] = json!(!allow[2]);
+    }
+    if has_ai_label(network) {
+        o["ai_label"] = json!(ai);
+    }
+    o
+}
+
+/// What the publish panel says instead of opening when the account cannot publish.
+pub fn publish_gate(a: &AccountView) -> Option<Vec<String>> {
+    let r = a.readiness.as_ref().filter(|r| !r.can_publish)?;
+    let mut lines: Vec<String> = r.missing.iter().map(|m| m.message.clone()).collect();
+    if lines.is_empty() {
+        lines.push(format!("This {} account cannot publish yet.", a.network_label()));
+    }
+    Some(lines)
+}
+
+/// The account a slot's handle names. A handle can exist once per network, so with
+/// several matches prefer one that can publish.
+pub fn account_for_handle<'a>(accounts: &'a [AccountView], handle: &str) -> Option<&'a AccountView> {
+    let mut found = accounts.iter().filter(|a| a.handle.eq_ignore_ascii_case(handle));
+    let first = found.next()?;
+    if !first.cannot_publish() {
+        return Some(first);
+    }
+    Some(found.find(|a| !a.cannot_publish()).unwrap_or(first))
+}
+
 // ---------------------------------------------------------- board, accounts --
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,6 +442,92 @@ pub struct AccountView {
     pub stats_at: Option<i64>,
     pub relink_soon: bool,
     pub link_error: Option<String>,
+    /// What the daemon says this account still needs; `None` from a daemon that predates networks.
+    pub readiness: Option<Readiness>,
+}
+
+/// One thing an account still needs, in the daemon's words, with its machine code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Missing {
+    pub code: String,
+    pub message: String,
+}
+
+/// `readiness` of an `account.list` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Readiness {
+    pub label: String,
+    pub link_mode: String,
+    pub linked: bool,
+    pub can_link: bool,
+    pub can_publish: bool,
+    pub can_measure: bool,
+    pub missing: Vec<Missing>,
+    pub limits: Vec<String>,
+}
+
+pub fn parse_readiness(v: &Value) -> Option<Readiness> {
+    let r = v.get("readiness").filter(|r| r.is_object())?;
+    let flag = |k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Some(Readiness {
+        label: text(r, "label"),
+        link_mode: text(r, "link_mode"),
+        linked: flag("linked"),
+        can_link: flag("can_link"),
+        can_publish: flag("can_publish"),
+        can_measure: flag("can_measure"),
+        missing: r["missing"].as_array().into_iter().flatten().map(|m| Missing { code: text(m, "code"), message: text(m, "message") }).collect(),
+        limits: strings(r, "limits"),
+    })
+}
+
+impl AccountView {
+    /// The network's own name: the daemon's `readiness.label`, else the known mark name.
+    pub fn network_label(&self) -> String {
+        match &self.readiness {
+            Some(r) if !r.label.is_empty() => r.label.clone(),
+            _ => self.platform().0.to_owned(),
+        }
+    }
+
+    /// Whether the account is known to be unable to publish (an old daemon without readiness never blocks).
+    pub fn cannot_publish(&self) -> bool {
+        self.readiness.as_ref().is_some_and(|r| !r.can_publish)
+    }
+
+    /// Every missing message, in the daemon's order.
+    pub fn missing_messages(&self) -> Vec<String> {
+        self.readiness.iter().flat_map(|r| r.missing.iter().map(|m| m.message.clone())).collect()
+    }
+}
+
+/// One entry of `network.list`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkInfo {
+    pub id: String,
+    pub label: String,
+    pub link_mode: String,
+    pub keys_hint: String,
+    pub needs_redirect_uri: bool,
+    pub prerequisites: Vec<String>,
+    pub limits: Vec<String>,
+    pub verified_against: String,
+}
+
+pub fn parse_networks(reply: &Value) -> Vec<NetworkInfo> {
+    reply["networks"].as_array().into_iter().flatten().filter_map(|n| {
+        let id = text(n, "id");
+        (!id.is_empty()).then(|| NetworkInfo {
+            label: text(n, "label"),
+            link_mode: text(n, "link_mode"),
+            keys_hint: text(n, "keys_hint"),
+            needs_redirect_uri: n.get("needs_redirect_uri").and_then(Value::as_bool).unwrap_or(false),
+            prerequisites: strings(n, "prerequisites"),
+            limits: strings(n, "limits"),
+            verified_against: text(n, "verified_against"),
+            id,
+        })
+    }).collect()
 }
 
 pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
@@ -398,6 +550,7 @@ pub fn parse_accounts(reply: &Value) -> Vec<AccountView> {
             stats_at: a.get("stats_at").and_then(Value::as_i64),
             relink_soon: a.get("relink_soon").and_then(Value::as_bool).unwrap_or(false),
             link_error: a.get("link_error").and_then(Value::as_str).map(str::to_owned),
+            readiness: parse_readiness(a),
         })
     }).collect()
 }
@@ -421,6 +574,9 @@ pub struct LinkUi {
     pub error: Option<String>,
     pub url: Option<String>,
     pub seconds_left: i64,
+    /// `loopback` (the daemon waits for the browser) or `paste_url` (the owner pastes the final address).
+    pub mode: String,
+    pub instructions: Option<String>,
 }
 
 pub fn parse_link(reply: &Value) -> LinkUi {
@@ -429,6 +585,8 @@ pub fn parse_link(reply: &Value) -> LinkUi {
         error: reply.get("error").and_then(Value::as_str).map(str::to_owned),
         url: reply.get("url").and_then(Value::as_str).map(str::to_owned),
         seconds_left: reply.get("seconds_left").and_then(Value::as_i64).unwrap_or(0),
+        mode: text(reply, "mode"),
+        instructions: reply.get("instructions").and_then(Value::as_str).map(str::to_owned),
     }
 }
 

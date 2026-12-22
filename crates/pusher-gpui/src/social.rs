@@ -80,6 +80,35 @@ pub fn filter(name: &'static str, active: bool) -> Stateful<Div> {
         .child(name)
 }
 
+/// The network choice of the add-account form: the brand mark and its name.
+pub fn picker(name: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("pick-{name}")))
+        .aria_label(format!("{name} account"))
+        .tab_index(0)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .h(px(40.))
+        .px_3()
+        .rounded(px(11.))
+        .border_1()
+        .border_color(hex_a(
+            if active { tokens::ACCENT } else { tokens::TEXT },
+            if active { 200 } else { 34 },
+        ))
+        .bg(hex_a(tokens::ACCENT, if active { 48 } else { 4 }))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(muted(if active { 1. } else { 0.8 }))
+        .cursor_pointer()
+        .focus(|s| s.border_color(rgb(tokens::TEXT)))
+        .hover(|s| s.bg(hex_a(tokens::ACCENT, 35)))
+        .child(logo(name, 22.))
+        .child(name)
+}
+
 pub fn constellation() -> Div {
     let satellite = |name: &str, size: f32, color: u32| {
         div()

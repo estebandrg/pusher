@@ -1,6 +1,7 @@
-//! Scheduling a variant and publishing it to TikTok, from the variant's card.
-//! Publishing always needs the owner's explicit choices: who can see the post
-//! (from what TikTok offers that account), the caption, and a confirmation.
+//! Scheduling a variant and publishing it, from the variant's card, to the network of
+//! its account (TikTok, YouTube or Instagram). Publishing always needs the owner's explicit
+//! choices: who can see the post (what that network offers), the caption, and a confirmation.
+//! An account whose `readiness` says it cannot publish never opens the panel: it shows what is missing.
 
 use super::*;
 use crate::flow_model::*;
@@ -89,12 +90,19 @@ impl PusherApp {
                 let id = v.id;
                 let mut body = json!({ "id": id, "account_id": account, "at": at, "local_hour": hour });
                 if s.sched_auto {
-                    let (Some(privacy), true) = (s.pub_privacy.clone(), s.pub_consent) else {
+                    let chosen = s.accounts.iter().find(|a| a.id == account);
+                    let network = chosen.map_or("tiktok", |a| a.network.as_str());
+                    if let Some(lines) = chosen.and_then(publish_gate) {
+                        self.studio.message = Some((Tone::Bad, format!("This account cannot publish automatically yet. {}", lines.join(" "))));
+                        cx.notify();
+                        return;
+                    }
+                    let (Some(privacy), true) = (effective_privacy(network, s.pub_privacy.as_deref()), s.pub_consent) else {
                         self.studio.message = Some((Tone::Bad, "To publish automatically, choose who can see the post and confirm it.".into()));
                         cx.notify();
                         return;
                     };
-                    body["auto_publish"] = json!({ "privacy_level": privacy, "caption": s.pub_caption, "disable_comment": !s.pub_allow[0], "disable_duet": !s.pub_allow[1], "disable_stitch": !s.pub_allow[2], "ai_label": s.pub_ai });
+                    body["auto_publish"] = consent_fields(network, &privacy, &s.pub_caption, s.pub_allow, s.pub_ai);
                 }
                 self.pub_call("variant.schedule", body, "Schedule", |a| { a.studio.sched_open = None; a.studio.sched_auto = false; a.studio.pub_consent = false; }, cx);
             }
@@ -106,6 +114,11 @@ impl PusherApp {
         self.studio.creator = None;
         self.studio.creator_error = None;
         self.studio.pub_privacy = None;
+        // Only TikTok has per-account options to load.
+        if self.studio.accounts.iter().find(|a| a.id == account).is_some_and(|a| !is_tiktok(&a.network)) {
+            cx.notify();
+            return;
+        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let reply = cx.background_executor().spawn(async move { client.call("account.creator_info", &json!({ "id": account }), LONG) }).await;
@@ -135,11 +148,23 @@ impl PusherApp {
         s.pub_ai = true;
         s.pub_caption = if v.caption.is_empty() { v.title.clone() } else { v.caption.clone() };
         let handle = v.slot.as_ref().map(|x| x.account.clone()).unwrap_or_default();
-        let Some(account) = s.accounts.iter().find(|a| a.handle.eq_ignore_ascii_case(&handle)).map(|a| a.id) else {
+        let Some(found) = account_for_handle(&s.accounts, &handle).cloned() else {
             s.creator_error = Some(format!("{handle} is not a registered account."));
             cx.notify();
             return;
         };
+        // An account that cannot publish shows what is missing (the panel); nothing to ask.
+        if publish_gate(&found).is_some() {
+            cx.notify();
+            return;
+        }
+        // YouTube and Instagram have no per-account options to load.
+        if !is_tiktok(&found.network) {
+            s.pub_privacy = effective_privacy(&found.network, None);
+            cx.notify();
+            return;
+        }
+        let account = found.id;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let reply = cx.background_executor().spawn(async move { client.call("account.creator_info", &json!({ "id": account }), LONG) }).await;
@@ -161,19 +186,24 @@ impl PusherApp {
 
     fn do_publish(&mut self, v: &VariantView, cx: &mut Context<Self>) {
         let s = &self.studio;
-        let (Some(slot), Some(privacy)) = (v.slot_id, s.pub_privacy.clone()) else { return };
+        let handle = v.slot.as_ref().map(|x| x.account.clone()).unwrap_or_default();
+        let found = account_for_handle(&s.accounts, &handle);
+        let network = found.map_or("tiktok".to_owned(), |a| a.network.clone());
+        let label = found.map_or_else(|| "TikTok".to_owned(), |a| a.network_label());
+        let (Some(slot), Some(privacy)) = (v.slot_id, effective_privacy(&network, s.pub_privacy.as_deref())) else { return };
         if !s.pub_consent {
             self.studio.message = Some((Tone::Bad, "Confirm that you want to post this video first.".into()));
             cx.notify();
             return;
         }
-        let body = json!({ "id": slot, "privacy_level": privacy, "caption": s.pub_caption, "disable_comment": !s.pub_allow[0], "disable_duet": !s.pub_allow[1], "disable_stitch": !s.pub_allow[2], "ai_label": s.pub_ai });
+        let mut body = consent_fields(&network, &privacy, &s.pub_caption, s.pub_allow, s.pub_ai);
+        body["id"] = json!(slot);
         self.pub_call("slot.publish", body, "Publish", |a| { a.studio.pub_open = None; a.studio.pub_consent = false; }, cx);
-        self.follow_publish(slot, cx);
+        self.follow_publish(slot, label, cx);
     }
 
-    /// Check the post's progress until TikTok decides, refreshing the card as it goes.
-    fn follow_publish(&mut self, slot: i64, cx: &mut Context<Self>) {
+    /// Check the post's progress until the network decides, refreshing the card as it goes.
+    fn follow_publish(&mut self, slot: i64, label: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             for _ in 0..400 {
@@ -185,7 +215,7 @@ impl PusherApp {
                 if this.update(cx, |app, cx| {
                     app.studio_reload(cx);
                     if done {
-                        app.studio.message = Some(if status == "complete" { (Tone::Good, "Published on TikTok.".into()) } else { (Tone::Bad, "Publishing failed. The card says why.".into()) });
+                        app.studio.message = Some(if status == "complete" { (Tone::Good, format!("Published on {label}.")) } else { (Tone::Bad, "Publishing failed. The card says why.".into()) });
                     }
                 }).is_err() || done {
                     return;
@@ -230,7 +260,8 @@ impl PusherApp {
             if open {
                 let accounts: Vec<_> = s.accounts.iter().map(|a| {
                     let aid = a.id;
-                    chip_button(SharedString::from(format!("sched-acc-{id}-{aid}")), format!("{}{}", a.handle, if a.auth_state == "linked" { "" } else { " · not linked" }), s.sched_account == Some(aid), tokens::MINT)
+                    let suffix = if a.auth_state != "linked" { " · not linked" } else if a.cannot_publish() { " · cannot publish yet" } else { "" };
+                    chip_button(SharedString::from(format!("sched-acc-{id}-{aid}")), format!("{} · {}{suffix}", a.handle, a.network_label()), s.sched_account == Some(aid), tokens::MINT)
                         .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                             app.studio.sched_account = Some(aid);
                             if app.studio.sched_auto { app.load_creator(aid, cx); }
@@ -244,6 +275,9 @@ impl PusherApp {
                     .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher renders the video ahead of time and keeps it ready. Unless you turn on automatic posting below, it never posts by itself: you publish it from here when it is ready."))
                     .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Account")).children(accounts))
                     .children(s.accounts.is_empty().then(|| note(Tone::Bad, "Add an account in Accounts first.")))
+                    .children(s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a)).filter(|a| a.cannot_publish()).map(|a| {
+                        note(Tone::Info, &format!("{} cannot publish to {} yet ({}). You can still schedule it and post by hand once it is ready.", a.handle, a.network_label(), a.missing_messages().first().cloned().unwrap_or_default()))
+                    }))
                     .child(div().flex().flex_wrap().gap(px(10.0))
                         .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, &example.0, false, cx)))
                         .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, &example.1, false, cx))))
@@ -298,11 +332,17 @@ impl PusherApp {
         if !s.sched_auto {
             return out.child(div().text_size(px(11.0)).text_color(muted(0.5)).child("Off: the video is rendered and waits for you to publish it."));
         }
-        let account_linked = s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a)).is_some_and(|a| a.auth_state == "linked");
-        if !account_linked {
-            return out.child(note(Tone::Bad, "This account is not linked to TikTok, so it cannot publish automatically. Link it in Accounts."));
+        let acc = s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a));
+        let network = acc.map_or("tiktok", |a| a.network.as_str()).to_owned();
+        let net = acc.map_or_else(|| "TikTok".to_owned(), |a| a.network_label());
+        if acc.is_none_or(|a| a.auth_state != "linked") {
+            return out.child(note(Tone::Bad, &format!("This account is not linked to {net}, so it cannot publish automatically. Link it in Accounts.")));
         }
-        if s.creator.as_ref().is_none_or(|c| Some(c.account_id) != s.sched_account) {
+        if let Some(lines) = acc.and_then(publish_gate) {
+            return out.child(note(Tone::Bad, "This account cannot publish automatically yet:")).children(lines.into_iter().map(|l| note(Tone::Bad, &l)));
+        }
+        let tiktok = is_tiktok(&network);
+        if tiktok && s.creator.as_ref().is_none_or(|c| Some(c.account_id) != s.sched_account) {
             if let Some(e) = &s.creator_error {
                 return out.child(note(Tone::Bad, e));
             }
@@ -310,15 +350,20 @@ impl PusherApp {
             return out.child(div().flex().items_center().gap(px(8.0)).child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Asking TikTok what this account can post…"))
                 .child(button(SharedString::from(format!("auto-load-{id}")), "Load", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { if let Some(a) = acc { app.load_creator(a, cx); } }))));
         }
-        let c = s.creator.as_ref().expect("checked above");
-        let levels: Vec<_> = c.options.iter().map(|o| {
-            let (pick, on) = (o.clone(), s.pub_privacy.as_deref() == Some(o.as_str()));
-            chip_button(SharedString::from(format!("auto-priv-{id}-{o}")), privacy_label(o).to_owned(), on, tokens::SKY_BLUE).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.pub_privacy = Some(pick.clone()); cx.notify(); }))
+        let options: Vec<(String, String)> = if tiktok {
+            s.creator.as_ref().map(|c| c.options.iter().map(|o| (o.clone(), privacy_label(o).to_owned())).collect()).unwrap_or_default()
+        } else {
+            fixed_privacy_choices(&network).iter().map(|(l, t)| ((*l).to_owned(), (*t).to_owned())).collect()
+        };
+        let chosen = effective_privacy(&network, s.pub_privacy.as_deref());
+        let levels: Vec<_> = options.into_iter().map(|(level, text)| {
+            let on = chosen.as_deref() == Some(level.as_str());
+            chip_button(SharedString::from(format!("auto-priv-{id}-{level}")), text, on, tokens::SKY_BLUE).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.pub_privacy = Some(level.clone()); cx.notify(); }))
         }).collect();
         out = out
             .child(div().flex().flex_col().gap(px(6.0)).child(caption("Who can see this post")).child(div().flex().flex_wrap().gap(px(6.0)).children(levels)))
             .child(self.studio_field(Field::PubCaption, "auto-caption".into(), "Caption", &s.pub_caption, "Describe the video", false, cx))
-            .child(chip_button(SharedString::from(format!("auto-ai-{id}")), format!("{}Label as AI-generated", if s.pub_ai { "✓ " } else { "" }), s.pub_ai, tokens::LILAC).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_ai = !app.studio.pub_ai; cx.notify(); })))
+            .children(has_ai_label(&network).then(|| chip_button(SharedString::from(format!("auto-ai-{id}")), format!("{}Label as AI-generated", if s.pub_ai { "✓ " } else { "" }), s.pub_ai, tokens::LILAC).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_ai = !app.studio.pub_ai; cx.notify(); }))))
             .child(chip_button(SharedString::from(format!("auto-consent-{id}")), format!("{}Post this video automatically at the time above", if s.pub_consent { "✓ " } else { "" }), s.pub_consent, tokens::ACCENT).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_consent = !app.studio.pub_consent; cx.notify(); })))
             .child(div().text_size(px(11.0)).text_color(muted(0.5)).child("It posts once, at that time, only if Pusher is running and the video is rendered. If the time passes while Pusher is off, nothing is posted and the slot shows as missed."));
         out
@@ -328,16 +373,37 @@ impl PusherApp {
         let s = &self.studio;
         let id = v.id;
         let account = v.slot.as_ref().map(|x| x.account.clone()).unwrap_or_default();
+        let acc = account_for_handle(&s.accounts, &account);
+        let network = acc.map_or("tiktok", |a| a.network.as_str()).to_owned();
+        let net = acc.map_or_else(|| "TikTok".to_owned(), |a| a.network_label());
+        let tiktok = is_tiktok(&network);
         let panel = div().flex().flex_col().gap(px(10.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x44)).bg(rgb(tokens::PANEL));
-        if let Some(e) = &s.creator_error {
-            return panel.child(note(Tone::Bad, e)).child(div().text_size(px(12.0)).text_color(muted(0.65)).child("Pusher needs TikTok's answer about what this account may post before it can publish."));
+        // An account that cannot publish does not get a panel: it says what is missing.
+        if let Some(lines) = acc.and_then(publish_gate) {
+            return panel
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{account} cannot publish to {net} yet")))
+                .children(lines.into_iter().map(|l| note(Tone::Bad, &l)))
+                .child(div().text_size(px(12.0)).text_color(muted(0.65)).child("Fix this in Accounts, then open Publish again."));
         }
-        let Some(c) = &s.creator else {
-            return panel.child(div().text_size(px(12.5)).text_color(muted(0.65)).child("Asking TikTok what this account can post…"));
+        let creator = if tiktok {
+            if let Some(e) = &s.creator_error {
+                return panel.child(note(Tone::Bad, e)).child(div().text_size(px(12.0)).text_color(muted(0.65)).child("Pusher needs TikTok's answer about what this account may post before it can publish."));
+            }
+            let Some(c) = &s.creator else {
+                return panel.child(div().text_size(px(12.5)).text_color(muted(0.65)).child("Asking TikTok what this account can post…"));
+            };
+            Some(c)
+        } else {
+            None
         };
-        let levels: Vec<_> = c.options.iter().map(|o| {
-            let (pick, on) = (o.clone(), s.pub_privacy.as_deref() == Some(o.as_str()));
-            chip_button(SharedString::from(format!("priv-{id}-{o}")), privacy_label(o).to_owned(), on, tokens::SKY_BLUE).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.pub_privacy = Some(pick.clone()); cx.notify(); }))
+        let options: Vec<(String, String)> = match creator {
+            Some(c) => c.options.iter().map(|o| (o.clone(), privacy_label(o).to_owned())).collect(),
+            None => fixed_privacy_choices(&network).iter().map(|(l, t)| ((*l).to_owned(), (*t).to_owned())).collect(),
+        };
+        let chosen = effective_privacy(&network, s.pub_privacy.as_deref());
+        let levels: Vec<_> = options.into_iter().map(|(level, text)| {
+            let on = chosen.as_deref() == Some(level.as_str());
+            chip_button(SharedString::from(format!("priv-{id}-{level}")), text, on, tokens::SKY_BLUE).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| { app.studio.pub_privacy = Some(level.clone()); cx.notify(); }))
         }).collect();
         let allow = |i: usize, label: &str, disabled: bool, cx: &mut Context<Self>| {
             let on = s.pub_allow[i] && !disabled;
@@ -348,22 +414,34 @@ impl PusherApp {
             }))
         };
         let vp = v.clone();
-        let blocker = publish_blocker(v, s.pub_privacy.is_some() && s.pub_consent, self.daemon_online).or(if s.pub_privacy.is_some() && !s.pub_consent { Some("Confirm that you want to post this video.") } else { None });
+        let consented = chosen.is_some() && s.pub_consent;
+        let blocker = publish_blocker(v, consented, self.daemon_online).or(if chosen.is_some() && !s.pub_consent { Some("Confirm that you want to post this video.") } else { None });
+        let title = match creator {
+            Some(c) => format!("Publish to @{} on TikTok", c.username.trim_start_matches('@')),
+            None => format!("Publish to {account} on {net}"),
+        };
+        let level_hint = match network.as_str() {
+            "youtube" => "Google keeps every upload private until it audits your API project, whatever you choose here.".to_owned(),
+            "instagram" => "Instagram publishes Reels to everyone: there is no private option.".to_owned(),
+            _ => "These are the options TikTok offers this account right now. If your TikTok app has not passed its audit, only “Only me” will work.".to_owned(),
+        };
+        let net_for_click = network.clone();
         panel
-            .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("Publish to @{} on TikTok", c.username.trim_start_matches('@'))))
+            .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
             .child(div().flex().flex_col().gap(px(6.0)).child(caption("Who can see this post")).child(div().flex().flex_wrap().gap(px(6.0)).children(levels))
-                .child(div().text_size(px(11.0)).text_color(muted(0.5)).child("These are the options TikTok offers this account right now. If your TikTok app has not passed its audit, only “Only me” will work.")))
-            .child(self.studio_field(Field::PubCaption, "pub-caption".into(), "Caption (hashtags and @mentions work)", &s.pub_caption, "Describe the video", false, cx))
-            .child(div().flex().flex_wrap().gap(px(6.0)).child(allow(0, "Comments", c.comment_disabled, cx)).child(allow(1, "Duets", c.duet_disabled, cx)).child(allow(2, "Stitches", c.stitch_disabled, cx)))
-            .child(div().flex().flex_col().gap(px(3.0))
+                .child(div().text_size(px(11.0)).text_color(muted(0.5)).child(level_hint)))
+            .child(self.studio_field(Field::PubCaption, "pub-caption".into(), if tiktok { "Caption (hashtags and @mentions work)" } else { "Caption" }, &s.pub_caption, "Describe the video", false, cx))
+            .children(creator.map(|c| div().flex().flex_wrap().gap(px(6.0)).child(allow(0, "Comments", c.comment_disabled, cx)).child(allow(1, "Duets", c.duet_disabled, cx)).child(allow(2, "Stitches", c.stitch_disabled, cx))))
+            .children(has_ai_label(&network).then(|| div().flex().flex_col().gap(px(3.0))
                 .child(chip_button(SharedString::from(format!("ai-{id}")), format!("{}Label as AI-generated", if s.pub_ai { "✓ " } else { "" }), s.pub_ai, tokens::LILAC).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_ai = !app.studio.pub_ai; cx.notify(); })))
-                .child(div().text_size(px(10.5)).text_color(muted(0.45)).child("Platforms require AI-generated content to be labelled. Turn this off only if it does not apply.")))
+                .child(div().text_size(px(10.5)).text_color(muted(0.45)).child("Platforms require AI-generated content to be labelled. Turn this off only if it does not apply."))))
             .child(div().flex().flex_col().gap(px(3.0))
                 .child(chip_button(SharedString::from(format!("consent-{id}")), format!("{}I want to post this video to {account}", if s.pub_consent { "✓ " } else { "" }), s.pub_consent, tokens::ACCENT).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.pub_consent = !app.studio.pub_consent; cx.notify(); })))
-                .child(div().text_size(px(10.5)).text_color(muted(0.45)).child("By continuing you agree that Pusher sends this video and caption to TikTok on your behalf.")))
+                .child(div().text_size(px(10.5)).text_color(muted(0.45)).child(format!("By continuing you agree that Pusher sends this video and caption to {net} on your behalf."))))
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(button(SharedString::from(format!("pub-go-{id}")), "Publish now", true).opacity(if blocker.is_some() { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    if publish_blocker(&vp, app.studio.pub_privacy.is_some() && app.studio.pub_consent, app.daemon_online).is_none() { app.do_publish(&vp, cx); }
+                    let ok = effective_privacy(&net_for_click, app.studio.pub_privacy.as_deref()).is_some() && app.studio.pub_consent;
+                    if publish_blocker(&vp, ok, app.daemon_online).is_none() { app.do_publish(&vp, cx); }
                 })))
                 .children(blocker.map(|b| div().text_size(px(12.0)).text_color(muted(0.6)).child(b))))
     }

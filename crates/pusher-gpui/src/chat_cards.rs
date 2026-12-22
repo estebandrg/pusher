@@ -60,6 +60,8 @@ fn look(tool: &str) -> (&'static str, u32) {
         "create_template" => ("icons/layout-template.svg", tokens::MINT),
         "analyze_template" => ("icons/search.svg", tokens::MINT),
         "add_account" => ("agent/user-plus.svg", tokens::PEACH),
+        "create_campaign" | "pause_campaign" | "resume_campaign" => ("icons/refresh-cw.svg", tokens::PEACH),
+        "create_experiment" | "experiment_status" => ("icons/lightbulb.svg", tokens::LILAC),
         _ => ("agent/wrench.svg", 0xd9b3c6),
     }
 }
@@ -396,6 +398,14 @@ impl PusherApp {
                     Some(badge_pill("Added", tokens::MINT).into_any_element()),
                 ))
                 .into_any_element(),
+            "create_campaign" | "pause_campaign" | "resume_campaign" | "create_experiment" | "experiment_status" if !failed && !running => {
+                let (path, hue) = look(&s.tool);
+                let facts: Vec<String> = d["facts"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect();
+                shell(hue)
+                    .child(head(path, hue, &name("title", &s.title), s.detail.clone().unwrap_or_default(), Some(badge_pill(&name("badge", "Done"), tokens::MINT).into_any_element())))
+                    .children((!facts.is_empty()).then(|| div().flex().flex_col().gap(px(6.0)).children(facts.into_iter().map(|f| fact("icons/clock.svg", f, hue)))))
+                    .into_any_element()
+            }
             _ => {
                 let (path, hue) = look(&s.tool);
                 let hue = if failed { BAD } else { hue };
@@ -514,7 +524,7 @@ mod tests {
 
     #[test]
     fn every_tool_icon_is_embedded() {
-        for tool in ["think", "create_video", "schedule", "unschedule", "generate_variants", "set_variant_status", "create_template", "analyze_template", "add_account", "other"] {
+        for tool in ["think", "create_video", "schedule", "unschedule", "generate_variants", "set_variant_status", "create_template", "analyze_template", "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "other"] {
             let (path, _) = look(tool);
             assert!(crate::assets::Assets.load(path).unwrap().is_some(), "{path}");
         }
