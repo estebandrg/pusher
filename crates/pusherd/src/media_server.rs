@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub struct Served {
     port: u16,
-    path: String,
+    paths: Vec<String>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -34,9 +34,20 @@ impl Drop for Served {
 impl Served {
     /// Serve `file` on `127.0.0.1:port` (0 = any free port).
     pub fn start(file: &Path, port: u16) -> Result<Self, String> {
-        let meta = std::fs::metadata(file).map_err(|e| format!("Cannot read the video: {e}"))?;
-        if !meta.is_file() || meta.len() == 0 {
-            return Err("The rendered video file is missing or empty. Render it again.".into());
+        Self::start_many(&[file.to_path_buf()], port)
+    }
+
+    /// Serve several files on one port, each under its own unguessable path (see `paths`, in the same order).
+    /// A JPEG or WebP is served under `/p/<token>.jpg|.webp`, anything else as a video under `/v/<token>.mp4`.
+    pub fn start_many(files: &[PathBuf], port: u16) -> Result<Self, String> {
+        if files.is_empty() {
+            return Err("There is nothing to serve.".into());
+        }
+        for file in files {
+            let meta = std::fs::metadata(file).map_err(|e| format!("Cannot read the file: {e}"))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err("The file to serve is missing or empty.".into());
+            }
         }
         // A fixed port may still be held for a moment by the previous publish's server: wait for it briefly.
         let mut tries = 0;
@@ -47,26 +58,36 @@ impl Served {
                     tries += 1;
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(format!("Pusher cannot listen on 127.0.0.1:{port} to hand the video to Instagram ({e}). Is another program using that port?")),
+                Err(e) => return Err(format!("Pusher cannot listen on 127.0.0.1:{port} to hand the file over ({e}). Is another program using that port?")),
             }
         };
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let path = format!("/v/{}.mp4", pusher_core::tiktok::hex(&crate::tiktok::random_bytes(24)?));
+        let mut routes: Vec<(String, PathBuf)> = Vec::new();
+        for file in files {
+            let token = pusher_core::tiktok::hex(&crate::tiktok::random_bytes(24)?);
+            let path = match photo_extension(file) {
+                Some(ext) => format!("/p/{token}.{ext}"),
+                None => format!("/v/{token}.mp4"),
+            };
+            routes.push((path, file.clone()));
+        }
+        let paths = routes.iter().map(|(p, _)| p.clone()).collect();
+        let routes = Arc::new(routes);
         let stop = Arc::new(AtomicBool::new(false));
-        let (file, route, flag) = (file.to_path_buf(), path.clone(), stop.clone());
+        let flag = stop.clone();
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (file, route, flag) = (file.clone(), route.clone(), flag.clone());
-                        std::thread::spawn(move || handle(stream, &file, &route, &flag));
+                        let (routes, flag) = (routes.clone(), flag.clone());
+                        std::thread::spawn(move || handle(stream, &routes, &flag));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
         });
-        Ok(Self { port, path, stop, thread: Some(thread) })
+        Ok(Self { port, paths, stop, thread: Some(thread) })
     }
 
     pub fn port(&self) -> u16 {
@@ -75,12 +96,28 @@ impl Served {
 
     /// The path under the public address, e.g. `/v/<token>.mp4`.
     pub fn path(&self) -> &str {
-        &self.path
+        &self.paths[0]
+    }
+
+    /// Every served path, in the order the files were given.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+}
+
+/// `jpg` or `webp` for a photo (`jpeg` is served as `jpg`), `None` for anything else.
+fn photo_extension(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => Some("jpg"),
+        Some("webp") => Some("webp"),
+        _ => None,
     }
 }
 
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
         Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         _ => "video/mp4",
@@ -115,7 +152,7 @@ fn parse_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
     })
 }
 
-fn handle(mut stream: TcpStream, file: &PathBuf, route: &str, stop: &AtomicBool) {
+fn handle(mut stream: TcpStream, routes: &[(String, PathBuf)], stop: &AtomicBool) {
     let _ = stream.set_nonblocking(false);
     let Some(head) = crate::tiktok::read_head(&mut stream) else { return };
     let mut lines = head.lines();
@@ -126,14 +163,14 @@ fn handle(mut stream: TcpStream, file: &PathBuf, route: &str, stop: &AtomicBool)
         return reply(&mut stream, "405 Method Not Allowed", &[("Allow", "GET, HEAD".into()), ("Content-Length", "0".into())]);
     }
     // Exactly the token path (a query string is ignored); anything else is not there.
-    if target.split('?').next() != Some(route) {
+    let Some(file) = routes.iter().find(|(route, _)| target.split('?').next() == Some(route.as_str())).map(|(_, f)| f) else {
         return reply(&mut stream, "404 Not Found", &[("Content-Length", "0".into())]);
-    }
-    let Ok(mut f) = std::fs::File::open(file) else {
+    };
+    let Ok(mut f) = std::fs::File::open(file.as_path()) else {
         return reply(&mut stream, "404 Not Found", &[("Content-Length", "0".into())]);
     };
     let Ok(len) = f.metadata().map(|m| m.len()) else { return };
-    let ctype = ("Content-Type", content_type(file).to_owned());
+    let ctype = ("Content-Type", content_type(file.as_path()).to_owned());
     let (status, from, to, mut headers) = match range.as_deref().and_then(|r| parse_range(r, len)) {
         None => ("200 OK", 0, len - 1, vec![]),
         Some(Ok((a, b))) => ("206 Partial Content", a, b, vec![("Content-Range", format!("bytes {a}-{b}/{len}"))]),
@@ -283,6 +320,29 @@ mod tests {
         assert!(get(port, "POST", &path, "").0.starts_with("HTTP/1.1 405"));
         drop(served);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "closed with the publish");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_photos_are_served_each_under_its_own_token_with_their_type_and_it_closes() {
+        let dir = std::env::temp_dir().join(format!("pusher-media-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("one.JPEG"), dir.join("two.webp"));
+        std::fs::write(&a, b"jpeg bytes").unwrap();
+        std::fs::write(&b, b"webp bytes!").unwrap();
+        let served = Served::start_many(&[a, b], 0).unwrap();
+        let (port, paths) = (served.port(), served.paths().to_vec());
+        assert!(paths[0].starts_with("/p/") && paths[0].ends_with(".jpg") && paths[1].starts_with("/p/") && paths[1].ends_with(".webp") && paths[0] != paths[1]);
+        let (h, body) = get(port, "GET", &paths[0], "");
+        assert!(h.starts_with("HTTP/1.1 200") && h.contains("Content-Type: image/jpeg") && h.contains("Content-Length: 10"), "{h}");
+        assert_eq!(body, b"jpeg bytes");
+        let (h, body) = get(port, "GET", &paths[1], "");
+        assert!(h.contains("Content-Type: image/webp"), "{h}");
+        assert_eq!(body, b"webp bytes!");
+        assert!(get(port, "GET", &paths[0].replace(".jpg", ".png"), "").0.starts_with("HTTP/1.1 404"));
+        assert!(Served::start_many(&[], 0).is_err());
+        drop(served);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

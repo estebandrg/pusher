@@ -514,6 +514,132 @@ pub fn parse_post_status(body: &str) -> Result<PostState, ApiError> {
     })
 }
 
+// ------------------------------------------------------------ photo posts --
+
+/// `content/init` for photo posts (carousels).
+pub const PHOTO_INIT_URL: &str = "https://open.tiktokapis.com/v2/post/publish/content/init/";
+/// A photo post holds 1 to 35 photos.
+pub const MAX_PHOTOS: usize = 35;
+pub const MAX_PHOTO_TITLE_UTF16: usize = 90;
+pub const MAX_PHOTO_DESCRIPTION_UTF16: usize = 4000;
+pub const MAX_PHOTO_BYTES: u64 = 20 * MIB;
+/// "Up to 1080p": the short side at most 1080 and the long side at most 1920.
+pub const MAX_PHOTO_SHORT_SIDE: u32 = 1080;
+pub const MAX_PHOTO_LONG_SIDE: u32 = 1920;
+
+/// What the owner decides for one photo post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoPost {
+    pub title: String,
+    pub description: String,
+    pub privacy_level: String,
+    pub disable_comment: bool,
+    pub auto_add_music: bool,
+    pub brand_content_toggle: bool,
+    pub brand_organic_toggle: bool,
+    pub ai_label: bool,
+    /// Which photo (0-based) is the cover.
+    pub cover_index: usize,
+}
+
+/// An address TikTok can pull a photo from: https, one line, no credentials, no fragment.
+pub fn photo_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    !host.is_empty() && !host.contains('@') && !url.contains('#') && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Check the choices and the photo addresses against what this creator may do before asking TikTok.
+pub fn validate_photo_post(post: &PhotoPost, urls: &[String], info: &CreatorInfo) -> Result<(), String> {
+    if urls.is_empty() {
+        return Err("A photo post needs at least one photo.".into());
+    }
+    if urls.len() > MAX_PHOTOS {
+        return Err(format!("A TikTok photo post holds at most {MAX_PHOTOS} photos; this one has {}.", urls.len()));
+    }
+    if let Some(bad) = urls.iter().position(|u| !photo_url_ok(u)) {
+        return Err(format!("Photo {} does not have an https address TikTok can download from.", bad + 1));
+    }
+    if post.cover_index >= urls.len() {
+        return Err(format!("The cover must be one of the {} photos (number 1 to {}).", urls.len(), urls.len()));
+    }
+    if !PRIVACY_LEVELS.contains(&post.privacy_level.as_str()) {
+        return Err("Choose who can see the post.".into());
+    }
+    if !info.privacy_options.contains(&post.privacy_level) {
+        return Err(format!("TikTok does not allow “{}” for this account right now. It offers: {}.", post.privacy_level, info.privacy_options.join(", ")));
+    }
+    if post.title.encode_utf16().count() > MAX_PHOTO_TITLE_UTF16 {
+        return Err(format!("The title is longer than {MAX_PHOTO_TITLE_UTF16} characters."));
+    }
+    if post.description.encode_utf16().count() > MAX_PHOTO_DESCRIPTION_UTF16 {
+        return Err(format!("The description is longer than {MAX_PHOTO_DESCRIPTION_UTF16} characters."));
+    }
+    Ok(())
+}
+
+/// The JSON for `content/init`: a direct photo post pulled from `urls`.
+/// An empty title or description is left out.
+pub fn photo_init_body(post: &PhotoPost, urls: &[String], info: &CreatorInfo) -> Result<String, String> {
+    validate_photo_post(post, urls, info)?;
+    let mut post_info = serde_json::json!({
+        "privacy_level": post.privacy_level,
+        "disable_comment": post.disable_comment,
+        "auto_add_music": post.auto_add_music,
+        "brand_content_toggle": post.brand_content_toggle,
+        "brand_organic_toggle": post.brand_organic_toggle,
+        "is_aigc": post.ai_label,
+    });
+    if !post.title.is_empty() {
+        post_info["title"] = post.title.clone().into();
+    }
+    if !post.description.is_empty() {
+        post_info["description"] = post.description.clone().into();
+    }
+    Ok(serde_json::json!({
+        "post_info": post_info,
+        "source_info": {"source": "PULL_FROM_URL", "photo_cover_index": post.cover_index, "photo_images": urls},
+        "post_mode": "DIRECT_POST",
+        "media_type": "PHOTO",
+    })
+    .to_string())
+}
+
+/// The `publish_id` of a `content/init` answer (there is no upload address: TikTok pulls the photos).
+pub fn parse_photo_init(body: &str) -> Result<String, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::Malformed(e.to_string()))?;
+    if let Some(e) = api_error(&v) {
+        return Err(e);
+    }
+    v.pointer("/data/publish_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| ApiError::Malformed("missing publish_id".into()))
+}
+
+/// Whether a photo of this size is within TikTok's limits.
+pub fn photo_size_ok(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("The photo has no size.".into());
+    }
+    let (short, long) = (width.min(height), width.max(height));
+    if short > MAX_PHOTO_SHORT_SIDE || long > MAX_PHOTO_LONG_SIDE {
+        return Err(format!("The photo is {width}x{height}; TikTok accepts up to 1080p ({MAX_PHOTO_SHORT_SIDE}x{MAX_PHOTO_LONG_SIDE}). Make it smaller."));
+    }
+    Ok(())
+}
+
+/// An error code or a status `fail_reason` of a photo post, in words the owner can act on.
+pub fn explain_photo_reason(code: &str) -> String {
+    match code {
+        "url_ownership_unverified" => "TikTok could not verify that you own the address the photos are served from. In TikTok for Developers, open your app, then URL properties, and verify the domain or URL prefix saved as this account's photo address.".to_owned(),
+        "photo_pull_failed" => "TikTok could not download the photos from the saved photo address. Check that the address reaches this computer (the forwarding to Pusher's photo port) and try again.".to_owned(),
+        "picture_size_check_failed" => "TikTok does not accept the size of one of the photos (JPEG or WebP, up to 1080p and 20 MB).".to_owned(),
+        "publish_cancelled" => "The post was cancelled before it finished.".to_owned(),
+        other => match explain_api_error(other) {
+            Some(text) => text.to_owned(),
+            None => explain_failure(other).0,
+        },
+    }
+}
+
 // ---------------------------------------------------------------- metrics --
 
 pub const VIDEO_QUERY_URL: &str = "https://open.tiktokapis.com/v2/video/query/";
@@ -627,6 +753,7 @@ pub fn explain_api_error(code: &str) -> Option<&'static str> {
         "spam_risk_too_many_posts" => "You reached TikTok's daily limit for posts made through apps. Try again tomorrow.",
         "spam_risk_user_banned_from_posting" => "TikTok has banned this account from posting.",
         "reached_active_user_cap" => "Your TikTok app reached its daily limit of publishing users. Try again tomorrow.",
+        "url_ownership_unverified" => "TikTok could not verify that you own the address the photos are served from. Verify the domain or URL prefix in TikTok for Developers (URL properties).",
         "rate_limit_exceeded" => "TikTok is limiting requests. Wait a minute and try again.",
         "access_token_invalid" => "TikTok no longer accepts this account's access. Link it again.",
         _ => return None,
@@ -972,5 +1099,91 @@ mod tests {
         }
         assert!(upload_url_ok("http://127.0.0.1:9/upload", true) && upload_url_ok("http://localhost:9/upload", true));
         assert!(!upload_url_ok("http://evil.com/x", true) && !upload_url_ok("http://127.0.0.1.evil.com/x", true), "test mode opens only loopback");
+    }
+
+    fn creator() -> CreatorInfo {
+        CreatorInfo { username: "c".into(), nickname: "C".into(), privacy_options: vec!["SELF_ONLY".into(), "PUBLIC_TO_EVERYONE".into()], comment_disabled: false, duet_disabled: false, stitch_disabled: false, max_duration_sec: 300 }
+    }
+
+    fn photo_post() -> PhotoPost {
+        PhotoPost { title: "Mi carrusel".into(), description: "desc".into(), privacy_level: "SELF_ONLY".into(), disable_comment: true, auto_add_music: true, brand_content_toggle: false, brand_organic_toggle: true, ai_label: true, cover_index: 1 }
+    }
+
+    fn urls(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("https://fotos.example.com/p/{i}.jpg")).collect()
+    }
+
+    #[test]
+    fn the_photo_init_body_has_exactly_the_documented_shape() {
+        let body = photo_init_body(&photo_post(), &urls(3), &creator()).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v, serde_json::json!({
+            "post_info": {"title": "Mi carrusel", "description": "desc", "privacy_level": "SELF_ONLY", "disable_comment": true, "auto_add_music": true,
+                          "brand_content_toggle": false, "brand_organic_toggle": true, "is_aigc": true},
+            "source_info": {"source": "PULL_FROM_URL", "photo_cover_index": 1, "photo_images": urls(3)},
+            "post_mode": "DIRECT_POST",
+            "media_type": "PHOTO",
+        }));
+        let mut bare = photo_post();
+        bare.title.clear();
+        bare.description.clear();
+        bare.cover_index = 0;
+        let v: Value = serde_json::from_str(&photo_init_body(&bare, &urls(1), &creator()).unwrap()).unwrap();
+        assert!(v["post_info"].get("title").is_none() && v["post_info"].get("description").is_none(), "empty text is left out");
+    }
+
+    #[test]
+    fn photo_posts_are_refused_before_asking_tiktok_when_they_break_a_limit() {
+        let ok = |p: &PhotoPost, u: &[String]| validate_photo_post(p, u, &creator());
+        assert!(ok(&photo_post(), &urls(35)).is_ok() && ok(&photo_post(), &urls(2)).is_ok());
+        assert_eq!(ok(&photo_post(), &[]).unwrap_err(), "A photo post needs at least one photo.");
+        assert_eq!(ok(&photo_post(), &urls(36)).unwrap_err(), "A TikTok photo post holds at most 35 photos; this one has 36.");
+        let mut p = photo_post();
+        p.cover_index = 2;
+        assert!(ok(&p, &urls(2)).unwrap_err().starts_with("The cover must be one of the 2 photos"));
+        p.cover_index = 0;
+        p.title = "a".repeat(90);
+        assert!(ok(&p, &urls(1)).is_ok());
+        p.title = "a".repeat(89) + "😀"; // 91 UTF-16 units, 90 characters
+        assert_eq!(ok(&p, &urls(1)).unwrap_err(), "The title is longer than 90 characters.");
+        p.title.clear();
+        p.description = "d".repeat(4000);
+        assert!(ok(&p, &urls(1)).is_ok());
+        p.description.push('d');
+        assert_eq!(ok(&p, &urls(1)).unwrap_err(), "The description is longer than 4000 characters.");
+        p.description.clear();
+        p.privacy_level = "MUTUAL_FOLLOW_FRIENDS".into();
+        assert!(ok(&p, &urls(1)).unwrap_err().contains("does not allow") && ok(&p, &urls(1)).unwrap_err().contains("SELF_ONLY, PUBLIC_TO_EVERYONE"));
+        p.privacy_level = "EVERYONE".into();
+        assert_eq!(ok(&p, &urls(1)).unwrap_err(), "Choose who can see the post.");
+        for bad in ["http://x.example/a.jpg", "https://u@x.example/a.jpg", "https:///a.jpg", "https://x.example/a b.jpg", "https://x.example/a.jpg#f", "ftp://x/a"] {
+            assert!(!photo_url_ok(bad), "{bad}");
+            assert!(ok(&photo_post(), &[bad.to_owned()]).unwrap_err().starts_with("Photo 1 does not have an https address"));
+        }
+    }
+
+    #[test]
+    fn photo_sizes_and_failures_are_explained() {
+        assert!(photo_size_ok(1080, 1920).is_ok() && photo_size_ok(1920, 1080).is_ok() && photo_size_ok(1, 1).is_ok());
+        assert!(photo_size_ok(1081, 1920).unwrap_err().contains("1081x1920") && photo_size_ok(1080, 1921).is_err() && photo_size_ok(0, 5).is_err());
+        assert_eq!(parse_photo_init(r#"{"data":{"publish_id":"p_pub_url~v2.1"},"error":{"code":"ok","message":""}}"#).unwrap(), "p_pub_url~v2.1");
+        assert!(matches!(parse_photo_init(r#"{"data":{},"error":{"code":"url_ownership_unverified","message":"m"}}"#), Err(ApiError::Api { code, .. }) if code == "url_ownership_unverified"));
+        assert!(matches!(parse_photo_init(r#"{"data":{}}"#), Err(ApiError::Malformed(_))));
+        for (code, word) in [("url_ownership_unverified", "URL properties"), ("unaudited_client_can_only_post_to_private_accounts", "private"), ("privacy_level_option_mismatch", "privacy level"), ("spam_risk_too_many_posts", "daily limit"), ("rate_limit_exceeded", "limiting requests"), ("photo_pull_failed", "download")] {
+            assert!(explain_photo_reason(code).contains(word), "{code}: {}", explain_photo_reason(code));
+        }
+        assert_eq!(explain_photo_reason("mystery"), "TikTok reported: mystery.");
+    }
+
+    #[test]
+    fn the_video_body_and_messages_are_unchanged_by_photo_support() {
+        let opts = PostOptions { privacy_level: "SELF_ONLY".into(), caption: "c".into(), disable_comment: false, disable_duet: true, disable_stitch: false, ai_label: true };
+        let v: Value = serde_json::from_str(&init_body(&opts, 10, 10, 1)).unwrap();
+        assert_eq!(v, serde_json::json!({
+            "post_info": {"title": "c", "privacy_level": "SELF_ONLY", "disable_duet": true, "disable_comment": false, "disable_stitch": false, "brand_content_toggle": false, "brand_organic_toggle": false, "is_aigc": true},
+            "source_info": {"source": "FILE_UPLOAD", "video_size": 10, "chunk_size": 10, "total_chunk_count": 1},
+        }));
+        assert_eq!(PUBLISH_INIT_URL, "https://open.tiktokapis.com/v2/post/publish/video/init/");
+        assert_eq!(explain_failure("spam_risk_too_many_posts").1, false);
     }
 }

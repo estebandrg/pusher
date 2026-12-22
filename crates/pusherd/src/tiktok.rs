@@ -39,6 +39,7 @@ pub struct Endpoints {
     pub userinfo: String,
     pub creator_info: String,
     pub publish_init: String,
+    pub publish_photo_init: String,
     pub publish_status: String,
     pub video_query: String,
     /// Plain http is allowed only for a loopback test server.
@@ -48,7 +49,7 @@ pub struct Endpoints {
 impl Endpoints {
     pub fn tiktok() -> Self {
         Self { auth: tt::AUTH_URL.into(), token: tt::TOKEN_URL.into(), revoke: tt::REVOKE_URL.into(), userinfo: tt::USERINFO_URL.into(),
-            creator_info: tt::CREATOR_INFO_URL.into(), publish_init: tt::PUBLISH_INIT_URL.into(), publish_status: tt::PUBLISH_STATUS_URL.into(), video_query: tt::VIDEO_QUERY_URL.into(), allow_http: false }
+            creator_info: tt::CREATOR_INFO_URL.into(), publish_init: tt::PUBLISH_INIT_URL.into(), publish_photo_init: tt::PHOTO_INIT_URL.into(), publish_status: tt::PUBLISH_STATUS_URL.into(), video_query: tt::VIDEO_QUERY_URL.into(), allow_http: false }
     }
 
     /// A stand-in server for tests, which must be on this machine.
@@ -65,6 +66,7 @@ impl Endpoints {
             userinfo: format!("{base}/v2/user/info/"),
             creator_info: format!("{base}/v2/post/publish/creator_info/query/"),
             publish_init: format!("{base}/v2/post/publish/video/init/"),
+            publish_photo_init: format!("{base}/v2/post/publish/content/init/"),
             publish_status: format!("{base}/v2/post/publish/status/fetch/"),
             video_query: format!("{base}/v2/video/query/"),
             allow_http: true,

@@ -233,8 +233,21 @@ pub fn readiness(a: &Account) -> Value {
             _ => missing.push(("link", format!("Link this account to {}.", n.label()))),
         }
     }
-    json!({"network": n.id(), "label": n.label(), "link_mode": n.link_mode(), "linked": linked, "can_link": can_link, "can_publish": can_publish, "can_measure": linked && can_measure(a),
-           "missing": missing.iter().map(|(c, m)| json!({"code": c, "message": m})).collect::<Vec<_>>(), "limits": n.limits()})
+    let mut r = json!({"network": n.id(), "label": n.label(), "link_mode": n.link_mode(), "linked": linked, "can_link": can_link, "can_publish": can_publish, "can_measure": linked && can_measure(a),
+           "missing": missing.iter().map(|(c, m)| json!({"code": c, "message": m})).collect::<Vec<_>>(), "limits": n.limits()});
+    if n.id() == "tiktok" {
+        r["photo"] = photo_readiness(a, has_scope(a.scopes.as_deref(), n.publish_scope()));
+    }
+    r
+}
+
+/// What a TikTok account still needs for photo posts (carousels), apart from `missing`: videos do not depend on it.
+fn photo_readiness(a: &Account, permission: bool) -> Value {
+    let mut missing = Vec::new();
+    if let Err(message) = crate::tiktok_photo::photo_source(a.id) {
+        missing.push(json!({"code": "photo_domain", "message": message}));
+    }
+    json!({"can_publish": a.auth_state == "linked" && permission && missing.is_empty(), "missing": missing})
 }
 
 // ------------------------------------------------------------- commands --
