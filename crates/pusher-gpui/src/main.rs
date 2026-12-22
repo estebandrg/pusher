@@ -79,7 +79,6 @@ pub enum Page {
     Posts,
     Metrics,
     Accounts,
-    Workspace,
     Decisions,
     Studio,
     Models,
@@ -87,7 +86,7 @@ pub enum Page {
 
 /// Sections on the right rail. Chat is not one of them: chats live in the
 /// left panel and there will be many.
-const RAIL: [Page; 8] = [Page::Calendar, Page::Posts, Page::Metrics, Page::Studio, Page::Models, Page::Accounts, Page::Workspace, Page::Decisions];
+const RAIL: [Page; 7] = [Page::Calendar, Page::Posts, Page::Metrics, Page::Studio, Page::Models, Page::Accounts, Page::Decisions];
 
 impl Page {
     fn label(self) -> &'static str {
@@ -97,7 +96,6 @@ impl Page {
             Page::Posts => "Posts",
             Page::Metrics => "Metrics",
             Page::Accounts => "Accounts",
-            Page::Workspace => "Workspace",
             Page::Decisions => "Decisions",
             Page::Studio => "Flow",
             Page::Models => "Models",
@@ -111,7 +109,6 @@ impl Page {
             Page::Posts => "clapperboard",
             Page::Metrics => "activity",
             Page::Accounts => "users",
-            Page::Workspace => "layers",
             Page::Decisions => "decisions",
             Page::Studio => "flow",
             Page::Models => "cpu",
@@ -432,7 +429,7 @@ impl PusherApp {
             .detach();
         }
         frame_log::watch(cx, |app: &PusherApp| app.page.label().to_owned());
-        // For checking a page without clicking: PUSHER_START_PAGE=flow|models|decisions|calendar|posts|accounts|workspace.
+        // For checking a page without clicking: PUSHER_START_PAGE=flow|models|decisions|calendar|posts|accounts|metrics.
         let start = match std::env::var("PUSHER_START_PAGE").ok().as_deref() {
             Some("flow") => Some(Page::Studio),
             Some("models") => Some(Page::Models),
@@ -441,7 +438,7 @@ impl PusherApp {
             Some("posts") => Some(Page::Posts),
             Some("metrics") => Some(Page::Metrics),
             Some("accounts") => Some(Page::Accounts),
-            Some("workspace") => Some(Page::Workspace),
+            Some("workspace") => Some(Page::Models),
             _ => None,
         };
         if let Some(page) = start {
@@ -581,30 +578,6 @@ impl PusherApp {
             || self.nav.active(now)
             || self.job_bar.active(now)
             || self.tweens.values().any(|t| t.active(now))
-    }
-
-    /// Turn `base` into a hoverable card whose lift, border and glow ease with the pointer.
-    pub(crate) fn lift_card(
-        &self,
-        base: Div,
-        id: String,
-        now: Instant,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let m = self.mix(&id, now);
-        let sid = SharedString::from(id);
-        base.id(sid.clone())
-            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                this.set_tween(&sid, if *hovered { 1.0 } else { 0.0 }, Instant::now());
-                cx.notify();
-            }))
-            .relative()
-            .top(px(-2.5 * m))
-            .border_color(tokens::mix_hex(0xffffff, tokens::ACCENT, m, 0.11 + 0.3 * m))
-            .shadow(vec![
-                ui::shadow(0.28 + 0.12 * m, 20.0 + 12.0 * m, 8.0 + 4.0 * m, -6.0),
-                ui::glow_shadow(tokens::ACCENT, 0.20 * m, 32.0),
-            ])
     }
 
     // --- actions ------------------------------------------------------------
@@ -1586,7 +1559,6 @@ impl Render for PusherApp {
             Page::Posts => self.posts_view(&frame, cx),
             Page::Metrics => self.metrics_view(cx),
             Page::Accounts => self.accounts_view(&frame, layout.composer < 700.0, cx),
-            Page::Workspace => self.workspace_view(&frame, cx),
             Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
             Page::Studio => self.studio_view(&frame, layout.composer < 700.0, cx),
             Page::Models => self.models_view(&frame, layout.composer < 700.0, cx),
@@ -1700,7 +1672,7 @@ mod navigation_tests {
     #[test]
     fn decisions_have_their_own_workspace_scoped_destination() {
         assert!(RAIL.contains(&Page::Decisions));
-        assert_ne!(Page::Decisions.rail_index(), Page::Workspace.rail_index());
+        assert!(!RAIL.iter().any(|page| page.label() == "Workspace"));
     }
 }
 

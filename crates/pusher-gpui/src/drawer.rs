@@ -638,12 +638,4 @@ impl PusherApp {
                     .child(format!("References: {}", self.media.references().replace('\n', ", ")))
             }))
     }
-
-    pub(crate) fn workspace_media_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        icon_action("workspace-media", "folder-open", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-            if !app.media.open {
-                app.toggle_media(cx);
-            }
-        }))
-    }
 }

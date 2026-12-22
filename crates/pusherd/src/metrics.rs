@@ -284,7 +284,7 @@ pub fn overview(store: &Store, workspace: i64, since: Option<i64>) -> Result<Val
     for a in store.linked_accounts(workspace).map_err(|e| e.to_string())? {
         let totals = by_account.get(&a.id).copied().unwrap_or_default();
         let state = store.metrics_state(a.id).map_err(|e| e.to_string())?;
-        let mut row = head(&[("account_id", a.id.into()), ("account", a.handle.clone().into()), ("metrics_scope", crate::net::can_measure(&a).into())]);
+        let mut row = head(&[("account_id", a.id.into()), ("account", a.handle.clone().into()), ("network", a.network.clone().into()), ("metrics_scope", crate::net::can_measure(&a).into())]);
         row.insert("growth".into(), growth(store, a.id, from)?);
         row.insert("last_refresh".into(), state.as_ref().and_then(|m| m.last_ok_at).into());
         row.insert("error".into(), state.and_then(|m| m.error).into());

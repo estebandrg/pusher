@@ -45,6 +45,7 @@ use serde_json::json;
 
 pub struct Dashboard {
     days: u64,
+    platform: Option<&'static str>,
     pub slot: Option<i64>,
     generation: u64,
     report: Option<Value>,
@@ -55,6 +56,7 @@ impl Dashboard {
     pub fn new() -> Self {
         Self {
             days: 30,
+            platform: None,
             slot: None,
             generation: 0,
             report: None,
@@ -232,11 +234,117 @@ fn bars<'a>(points: Vec<(String, &'a Value)>, history: bool) -> Div {
         }))
 }
 
-fn overview(data: &Value, days: u64) -> Div {
+const NETWORKS: [(&str, &str, u32); 3] = [
+    ("tiktok", "TikTok", tokens::SKY_BLUE),
+    ("instagram", "Instagram", tokens::LILAC),
+    ("youtube", "YouTube", tokens::ACCENT),
+];
+
+fn network_rows<'a>(data: &'a Value, network: &str) -> Vec<&'a Value> {
+    ranked(&data["accounts"]).into_iter().filter(|row| {
+        row["network"].as_str().unwrap_or("unknown") == network
+    }).collect()
+}
+
+fn platform_totals(accounts: &[&Value]) -> [u64; 5] {
+    ["posts", "views", "likes", "comments", "shares"].map(|key|
+        accounts.iter().filter_map(|row| row[key].as_u64()).sum())
+}
+
+#[test]
+fn platform_metrics_do_not_merge_handles_or_count_missing_data() {
+    let report = json!({"accounts":[
+        {"account":"@same","network":"youtube","posts":1,"views":0},
+        {"account":"@same","network":"tiktok","posts":2,"views":7,"likes":3},
+        {"account":"@two","network":"tiktok","posts":1,"views":12,"comments":1},
+        {"account":"@old","views":20}
+    ]});
+    assert_eq!(platform_totals(&network_rows(&report, "tiktok")), [3,19,3,1,0]);
+    assert_eq!(platform_totals(&network_rows(&report, "youtube")), [1,0,0,0,0]);
+    assert!(network_rows(&report, "instagram").is_empty());
+    assert_eq!(network_rows(&report, "unknown").len(), 1);
+}
+
+fn platforms(data: &Value, days: u64, selected: Option<&str>, cx: &mut Context<PusherApp>) -> Div {
+    let mut networks = NETWORKS.to_vec();
+    if rows(&data["accounts"]).any(|row| row["network"].as_str().is_none()) {
+        networks.push(("unknown", "Unspecified", tokens::LABEL));
+    }
+    let active = networks.iter().find(|(key,_,_)| Some(*key) == selected)
+        .or_else(|| networks.iter().find(|(key,_,_)| !network_rows(data,key).is_empty()))
+        .copied().unwrap_or(NETWORKS[0]);
+    let mut tabs = div().flex().flex_wrap().gap_3();
+    for (key, label, hue) in networks {
+        let accounts = network_rows(data, key);
+        let [posts,views,likes,comments,shares] = platform_totals(&accounts);
+        let chosen = active.0 == key;
+        let amount = |v: u64| if posts == 0 { "—".to_owned() } else { v.to_string() };
+        let note = match accounts.len() {
+            0 => "No accounts".into(),
+            1 => "1 account".into(),
+            n => format!("{n} accounts"),
+        };
+        let tab = div().id(SharedString::from(format!("platform-{key}"))).tab_index(0).aria_selected(chosen)
+            .aria_label(format!("Show {label} accounts")).cursor_pointer()
+            .min_w(px(226.)).flex_1().flex().flex_col().gap_3().p_4().rounded(px(17.))
+            .bg(ui::wash(if chosen {0x302332} else {0x211b25}, 0x100d14))
+            .border_1().border_color(hex_a(hue, if chosen {0xbb} else {0x32}))
+            .shadow(vec![ui::glow_shadow(hue, if chosen && !ui::reduced_motion() {0.12} else {0.}, 18.)])
+            .hover(move |d| d.border_color(rgb(hue)).bg(hex_a(hue,0x16)))
+            .focus(|d| d.border_color(rgb(tokens::TEXT)))
+            .child(div().flex().items_center().gap_2()
+                .child(crate::social::logo(label, 29.))
+                .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(ui::selection_mark(chosen)))
+            .child(div().flex().items_center().gap_2().flex_wrap()
+                .child(div().text_size(px(26.)).text_color(rgb(hue)).font_weight(FontWeight::SEMIBOLD).child(amount(views)))
+                .child(caption("views")).child(div().flex_1()).child(caption(format!("{posts} posts"))))
+            .child(div().flex().flex_wrap().gap_3()
+                .children([("heart",likes,"Likes"),("message-square",comments,"Comments"),("share",shares,"Shares")].map(|(icon,v,label)| {
+                    div().id(icon).flex().items_center().gap_1().text_size(px(13.)).aria_label(format!("{label}: {}",amount(v)))
+                        .child(if icon == "message-square" { ui::icon(icon, 14., rgb(hue)) } else { ui::mark(icon, 14., hue) }).child(amount(v))
+                })))
+            .child(div().flex().items_center().justify_between().pt_2().border_t_1()
+                .border_color(hex_a(hue,0x30)).child(caption(note))
+                .child(ui::icon(if chosen { "chevron-down" } else { "chevron-right" }, 15.,rgb(hue))))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.metrics.platform = Some(key);
+                cx.notify();
+            }));
+        tabs = tabs.child(ui::reveal_choice(format!("platform-in-{key}-{days}"), tab));
+    }
+    let (key, label, hue) = active;
+    let accounts = network_rows(data, key);
+    let peak = accounts.iter().filter_map(|a| a["views"].as_u64()).max().unwrap_or(0).max(1);
+    let panel = div().flex().flex_col().gap_3()
+        .child(div().flex().items_center().gap_2().child(crate::social::logo(label, 22.))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(format!("{label} accounts")))
+            .child(div().flex_1())
+            .child(button("metrics-accounts", "Manage accounts", false)
+                .on_click(cx.listener(|app, _, _, cx| app.go(Page::Accounts, cx)))))
+        .children(accounts.is_empty().then(|| caption(format!("Link a {label} account to see its performance here."))))
+        .children((key == "unknown").then(|| caption("Restart the updated local service to see platform names.")))
+        .children(accounts.into_iter().map(|row| {
+            let fraction = row["views"].as_u64().unwrap_or(0) as f32 / peak as f32;
+            div().flex().flex_wrap().items_center().gap_3().p_3().rounded(px(12.))
+                .bg(hex_a(hue,0x09)).hover(move |d| d.bg(hex_a(hue,0x13)))
+                .child(div().flex_1().min_w(px(185.)).flex().flex_col().gap_1()
+                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD)
+                        .child(row["account"].as_str().unwrap_or_default().to_owned()))
+                    .child(numbers(row))
+                    .children((fraction>0.).then(|| div().mt_1().h(px(4.)).rounded_full().bg(hex_a(hue,0x20))
+                        .child(div().h_full().rounded_full().w(gpui::relative(fraction)).bg(ui::wash(hue, tokens::ACCENT))))))
+                .child(growth(row,days).flex_1().min_w(px(180.)))
+        }))
+        .children((key=="tiktok").then(|| caption("Private posts have no video metrics until TikTok approves the app audit.")));
+    div().flex().flex_col().gap_4().pt_2().child(ui::section_label("layers", "By platform", tokens::LILAC))
+        .child(tabs).child(ui::reveal_choice(format!("platform-accounts-{key}-{days}"), panel))
+}
+
+fn overview(data: &Value, days: u64, selected: Option<&str>, cx: &mut Context<PusherApp>) -> Div {
     let hours = rows(&data["hours"])
         .filter_map(|r| Some((format!("{:02}:00", r["local_hour"].as_u64()?), r)))
         .collect::<Vec<_>>();
-    let accounts = ranked(&data["accounts"]);
     let total = |key: &str| {
         rows(&data["hours"])
             .filter_map(|h| h[key].as_u64())
@@ -263,19 +371,13 @@ fn overview(data: &Value, days: u64) -> Div {
                         .child(glyph))
                     .child(caption(label))
             })))
-        .child(div().flex().items_center().gap_2().px_1()
-            .child(crate::social::logo("TikTok", 22.))
-            .child(caption("Private posts have no video metrics until TikTok approves the app audit.").flex_1()))
-        .child(section("Accounts")
-            .children(accounts.is_empty().then(||caption("No linked accounts in this workspace.")))
-            .children(accounts.into_iter().map(|row|{
-                div().flex().flex_col().gap_1()
-                    .child(div().text_size(px(14.)).child(row["account"].as_str().unwrap_or_default().to_owned()))
-                    .child(numbers(row)).child(growth(row,days))
-            })))
-        .child(section("Views by posting hour · local time").child(bars(hours,false)))
-        .child(ranking(&data["templates"],"template","Top templates by views"))
-        .child(ranking(&data["variants"],"variant","Top variants by views"))
+        .child(platforms(data, days, selected, cx))
+        .children((!hours.is_empty()).then(|| div().flex().flex_col().gap_3().pt_3()
+            .child(ui::section_label("trending-up", "Across all platforms", tokens::MINT))
+            .child(section("Views by posting hour · local time").child(bars(hours,false)))
+            .child(div().flex().flex_wrap().gap_3()
+                .child(ranking(&data["templates"],"template","Top templates by views").flex_1().min_w(px(230.)))
+                .child(ranking(&data["variants"],"variant","Top variants by views").flex_1().min_w(px(230.))))))
 }
 
 fn history(data: &Value) -> Div {
@@ -379,7 +481,7 @@ impl PusherApp {
         }
         let content = match (&m.report, &m.error) {
             (Some(data), _) if m.slot.is_some() => history(data),
-            (Some(data), _) => overview(data, m.days),
+            (Some(data), _) => overview(data, m.days, m.platform, cx),
             (_, Some(error)) => caption(error.clone()).text_color(rgb(tokens::PEACH)),
             _ => caption("Loading workspace metrics…"),
         };

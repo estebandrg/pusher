@@ -1353,6 +1353,8 @@ fn metrics_overview_keeps_same_handle_accounts_of_different_networks_apart() {
     }
     let o = rpc(&e, "metrics.overview", json!({})).unwrap();
     let row = |id: i64| o["accounts"].as_array().unwrap().iter().find(|a| a["account_id"] == json!(id)).cloned().unwrap();
+    assert_eq!(row(tiktok)["network"], "tiktok");
+    assert_eq!(row(youtube)["network"], "youtube");
     assert_eq!((row(tiktok)["posts"].as_i64(), row(tiktok)["views"].as_i64()), (Some(1), Some(100)), "{o}");
     assert_eq!((row(youtube)["posts"].as_i64(), row(youtube)["views"].as_i64()), (Some(1), Some(7)), "{o}");
 }

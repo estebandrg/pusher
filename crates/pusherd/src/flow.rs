@@ -2451,9 +2451,9 @@ mod tests {
         };
         assert_eq!(all["since"], Value::Null);
         assert_eq!(all["accounts"], json!([
-            with(totals(2, 700, 70, 7, 3), json!({"account_id": a, "account": "@cuenta", "metrics_scope": true, "last_refresh": null, "error": null,
+            with(totals(2, 700, 70, 7, 3), json!({"account_id": a, "account": "@cuenta", "network": "tiktok", "metrics_scope": true, "last_refresh": null, "error": null,
                 "growth": {"from": t0 + 10, "to": t0 + 20, "samples": 2, "followers": {"start": 100, "end": 130, "delta": 30}, "likes": {"start": 5, "end": 9, "delta": 4}, "videos": {"start": 3, "end": 4, "delta": 1}}})),
-            with(totals(1, 1000, 100, 10, 3), json!({"account_id": o, "account": "@otra", "metrics_scope": false, "last_refresh": null, "error": null, "growth": null})),
+            with(totals(1, 1000, 100, 10, 3), json!({"account_id": o, "account": "@otra", "network": "tiktok", "metrics_scope": false, "last_refresh": null, "error": null, "growth": null})),
         ]));
         assert_eq!(all["templates"], json!([
             with(totals(2, 700, 70, 7, 3), json!({"template_id": t1, "template": "Night montage"})),

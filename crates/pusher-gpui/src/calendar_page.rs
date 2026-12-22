@@ -1,11 +1,11 @@
 //! The Calendar page: the week's real slots from the daemon (`slots.overview`),
 //! the missed-slot decisions (run now, reschedule, discard) and the shared
-//! overview state that the Posts and Workspace pages read too.
+//! overview state that the Posts page reads too.
 
 use crate::decisions::{button, icon_action};
 use crate::flow_model::{
     example_slot_now,
-    AssignmentView, fmt_local, parse_assignments, parse_local_datetime, parse_roles,
+    fmt_local, parse_assignments, parse_local_datetime,
 };
 use crate::overview_model::{self as om, Kind, OvPublish, OvSlot};
 use crate::posts_page::Thumb;
@@ -47,9 +47,6 @@ pub(crate) struct Overview {
     pub loaded: bool,
     tried_at: Option<Instant>,
     pub slots: Vec<OvSlot>,
-    pub roles: Vec<(String, String)>,
-    pub assignments: Vec<AssignmentView>,
-    pub models_known: bool,
     week: i32,
     account: Option<String>,
     show_cancelled: bool,
@@ -73,9 +70,6 @@ impl Overview {
             loaded: false,
             tried_at: None,
             slots: vec![],
-            roles: vec![],
-            assignments: vec![],
-            models_known: false,
             week: 0,
             account: None,
             show_cancelled: false,
@@ -133,7 +127,7 @@ impl PusherApp {
     // ------------------------------------------------------------- loading --
 
     pub(crate) fn overview_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
-        if !matches!(page, Page::Calendar | Page::Posts | Page::Workspace) {
+        if !matches!(page, Page::Calendar | Page::Posts) {
             return;
         }
         let o = &self.overview;
@@ -153,7 +147,7 @@ impl PusherApp {
                 if this
                     .update(cx, |app, cx| {
                         let watching =
-                            matches!(app.page, Page::Calendar | Page::Posts | Page::Workspace);
+                            matches!(app.page, Page::Calendar | Page::Posts);
                         let o = &app.overview;
                         let age = o.tried_at.map(|t| t.elapsed());
                         let due = match o.load {
@@ -207,10 +201,7 @@ impl PusherApp {
                         o.loaded = true;
                         o.load = Load::Ready;
                         if let Some(m) = models {
-                            o.roles = parse_roles(&m);
-                            o.assignments = parse_assignments(&m);
-                            o.models_known = true;
-                            crate::flow_model::set_agent_model(crate::flow_model::agent_model_from(&o.assignments));
+                            crate::flow_model::set_agent_model(crate::flow_model::agent_model_from(&parse_assignments(&m)));
                         }
                         if o.selected
                             .is_some_and(|id| !o.slots.iter().any(|s| s.id == id))

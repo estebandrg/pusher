@@ -1,31 +1,18 @@
-//! The five page views.
+//! Conversation stage and composer.
 
 #[path = "chat_stage.rs"]
 mod chat_stage;
 
 use crate::{chat_cards, logic};
 use crate::tokens::{self, hex_a, muted};
-use crate::ui::{self, glass_card, icon, icon_tile, section_header};
-use crate::{Frame, PusherApp, reveal};
+use crate::ui::{self, glass_card, icon};
+use crate::{Frame, PusherApp};
 use gpui::{
-    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight,
+    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div,
     MouseButton, div, prelude::*, px,
     rgb,
 };
 use std::time::Duration;
-
-/// Scrollable page body with standard padding.
-fn page_body(id: &'static str) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_1()
-        .min_h_0()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .overflow_y_scroll()
-}
 
 impl PusherApp {
     // ---------------------------------------------------------------- Chat --
@@ -224,80 +211,5 @@ impl PusherApp {
                     .rounded_bl(px(6.0))
                     .children(dots),
             )
-    }
-
-    // ----------------------------------------------------------- Workspace --
-
-    /// Only real things: the media library and what the daemon says each role uses.
-    pub(crate) fn workspace_view(&self, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
-        let o = &self.overview;
-        let roles: Vec<AnyElement> = o
-            .roles
-            .iter()
-            .enumerate()
-            .map(|(i, (role, label))| {
-                let assigned = o.assignments.iter().find(|a| &a.role == role);
-                let (text, hue) = match assigned {
-                    Some(a) => (format!("{} · {}", a.provider, a.model), tokens::MINT),
-                    None => ("No model assigned yet".to_string(), tokens::ACCENT),
-                };
-                let card = glass_card()
-                    .border_color(hex_a(hue, 0x38))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .p_4()
-                    .child(icon_tile("cpu", 38.0, hue))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(14.5)).font_weight(FontWeight::BOLD).child(label.clone()))
-                            .child(div().text_size(px(12.5)).text_color(if assigned.is_some() { muted(0.85) } else { muted(0.72) }).child(text)),
-                    );
-                reveal(div().child(self.lift_card(card, format!("role-{i}"), f.now, cx)), f.t(2 + i)).into_any_element()
-            })
-            .collect();
-        let models: AnyElement = if o.models_known {
-            div().flex().flex_col().gap_3().children(roles).into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_2()
-                .child(div().text_size(px(12.5)).text_color(muted(0.65)).child(match &o.load {
-                    crate::calendar_page::Load::Idle | crate::calendar_page::Load::Loading => "Asking pusherd which models each role uses…".to_string(),
-                    crate::calendar_page::Load::Offline => "pusherd is not running, so the model assignments are not known.".to_string(),
-                    crate::calendar_page::Load::Unsupported => "This pusherd is older than the app. Restart it with the current build.".to_string(),
-                    crate::calendar_page::Load::Failed(e) => format!("Could not read the model assignments: {e}"),
-                    crate::calendar_page::Load::Ready => "pusherd did not report any model assignments.".to_string(),
-                }))
-                .into_any_element()
-        };
-        let link = |id: &'static str, label: &'static str, page: crate::Page, cx: &mut Context<Self>| {
-            crate::decisions::button(id, label, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.go(page, cx)))
-        };
-        page_body("workspace-scroll")
-            .child(section_header("decisions", "Decisions", "kept in Engram, per workspace"))
-            .child(div().flex().items_center().gap_2()
-                .child(div().min_w_0().flex_1().text_size(px(13.0)).text_color(muted(0.75))
-                    .child("Keep audience notes, brand voice and campaign decisions here."))
-                .child(link("ws-memory", "Open decisions", crate::Page::Decisions, cx)))
-            .child(div().flex().flex_wrap().items_center().gap_2()
-                .child(section_header("folder", "Media library", "local files the renderer can pull from"))
-                .child(self.workspace_media_button(cx)))
-            .child(section_header("cpu", "Models by role", "what each stage uses right now"))
-            .child(models)
-            .child(section_header("layers", "Go to", "where the work happens"))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(link("ws-flow", "Flow", crate::Page::Studio, cx))
-                .child(link("ws-models", "Models", crate::Page::Models, cx))
-                .child(link("ws-calendar", "Calendar", crate::Page::Calendar, cx))
-                .child(link("ws-posts", "Posts", crate::Page::Posts, cx)))
-            .into_any_element()
     }
 }
