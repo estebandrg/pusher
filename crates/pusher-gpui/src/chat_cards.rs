@@ -291,7 +291,7 @@ impl PusherApp {
             );
         }
         for s in acted {
-            col = col.child(self.step_card(sid, s, clocks.and_then(|c| c.get(&s.id)), calm, cx));
+            col = col.child(self.step_card(sid, job, s, clocks.and_then(|c| c.get(&s.id)), calm, cx));
         }
         col.into_any_element()
     }
@@ -346,7 +346,7 @@ impl PusherApp {
             .into_any_element()
     }
 
-    fn step_card(&self, sid: u64, s: &Step, clock: Option<&Clock>, calm: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn step_card(&self, sid: u64, job: i64, s: &Step, clock: Option<&Clock>, calm: bool, cx: &mut Context<Self>) -> AnyElement {
         let d = &s.data;
         let failed = s.status == StepStatus::Failed;
         let running = s.status == StepStatus::Running;
@@ -399,6 +399,7 @@ impl PusherApp {
                     Some(badge_pill("Added", tokens::MINT).into_any_element()),
                 ))
                 .into_any_element(),
+            "pusher" if am::pending(s).is_some() && !running => self.confirm_card(sid, job, s, cx),
             "pusher" if !failed && !running => {
                 let (path, hue) = look("pusher");
                 let media = am::result_media(s);
@@ -447,6 +448,46 @@ impl PusherApp {
                 row.into_any_element()
             }
         }
+    }
+
+    /// The card of an action the agent prepared: what will happen, and Confirmar / Cancelar while it waits.
+    fn confirm_card(&self, sid: u64, job: i64, s: &Step, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = am::pending(s) else { return div().into_any_element() };
+        let state = am::shown(&p, crate::store::now_secs() as i64);
+        let (hue, badge, badge_hue) = match state {
+            am::PendingState::Waiting => (tokens::PEACH, "Waiting for you", tokens::PEACH),
+            am::PendingState::Confirmed if s.status == StepStatus::Failed => (BAD, "Failed", BAD),
+            am::PendingState::Confirmed => (tokens::MINT, "Confirmed", tokens::MINT),
+            am::PendingState::Cancelled => (tokens::LABEL, "Cancelled", tokens::LABEL),
+            am::PendingState::Expired => (tokens::LABEL, "Expired", tokens::LABEL),
+        };
+        let busy = self.chat_agent.deciding.contains(&p.id);
+        let mut card = shell(hue).child(head(
+            "icons/sparkles.svg", hue, &am::command(s), p.summary.clone(),
+            Some(badge_pill(badge, badge_hue).into_any_element()),
+        ));
+        if let Some(problem) = p.error.as_deref() {
+            card = card.child(note(problem));
+        }
+        if state == am::PendingState::Waiting {
+            let (yes, no) = (p.id.clone(), p.id.clone());
+            let step_id = s.id;
+            card = card.child(
+                div().flex().items_center().gap(px(8.0))
+                    .child(if busy {
+                        div().text_size(px(12.5)).text_color(muted(0.6)).child("Sending…").into_any_element()
+                    } else {
+                        pill_button(SharedString::from(format!("confirm-yes-{sid}-{step_id}")), "icons/circle-check.svg", "Confirmar", true)
+                            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.agent_decide(sid, job, step_id, yes.clone(), true, cx)))
+                            .into_any_element()
+                    })
+                    .children((!busy).then(|| {
+                        pill_button(SharedString::from(format!("confirm-no-{sid}-{step_id}")), "icons/circle-x.svg", "Cancelar", false)
+                            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.agent_decide(sid, job, step_id, no.clone(), false, cx)))
+                    })),
+            );
+        }
+        card.into_any_element()
     }
 
     fn video_card(&self, sid: u64, s: &Step, clock: Option<&Clock>, calm: bool, cx: &mut Context<Self>) -> AnyElement {

@@ -56,6 +56,10 @@ impl Drop for Fake {
 }
 
 fn serve(reply: impl Fn(&str, &Value) -> String + Send + 'static) -> Fake {
+    serve_status(200, reply)
+}
+
+fn serve_status(status: u16, reply: impl Fn(&str, &Value) -> String + Send + 'static) -> Fake {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -85,7 +89,7 @@ fn serve(reply: impl Fn(&str, &Value) -> String + Send + 'static) -> Fake {
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let out = reply(&first, &body);
             log.lock().unwrap().push((first, body));
-            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes());
+            let _ = s.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes());
         }
     });
     Fake { port, seen, stop }
@@ -131,6 +135,7 @@ impl Drop for Env {
         crate::tiktok::set_endpoints(None);
         crate::publish::POLL_MS.store(5000, Ordering::Relaxed);
         LONG_WAIT_SECS.store(crate::agent_commands::DEFAULT_LONG_WAIT_SECS, Ordering::Relaxed);
+        crate::agent_commands::PENDING_TTL_SECS.store(crate::agent_commands::DEFAULT_PENDING_TTL_SECS, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&self.base);
     }
 }
@@ -183,9 +188,15 @@ fn pusher(command: &str, args: Value) -> (&'static str, Value) {
 
 /// Run one chat request: the owner says `message`, the model follows `plan`. The pusher steps come back.
 fn chat(e: &Env, message: &str, plan: Arc<Plan>) -> (Ctx, Vec<Value>) {
+    chat_with(e, message, plan, Vec::new())
+}
+
+/// Like `chat`, with files the owner attached to the message.
+fn chat_with(e: &Env, message: &str, plan: Arc<Plan>, media: Vec<String>) -> (Ctx, Vec<Value>) {
     let mut c = ctx(&e.store, Script::new(vec![act("x", vec![])]), &e.base, ok_check());
     c.runner = plan;
     c.message = message.into();
+    c.media = media;
     run(&c);
     let st = steps(&c).into_iter().filter(|x| x["tool"] != "think").collect();
     (c, st)
@@ -307,21 +318,6 @@ fn media_and_folders_are_created_moved_renamed_deleted_to_the_trash_and_restored
     assert_eq!(all["media"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap()).collect::<Vec<_>>(), ["b.png", "fitness-img/frente.png"]);
 }
 
-#[test]
-fn emptying_the_trash_runs_only_when_the_owner_asks_for_it() {
-    let e = env();
-    std::fs::write(e.lib.join("x.png"), b"x").unwrap();
-    let step = |msg: &str| chat(&e, msg, Plan::new(done_after(1, vec![pusher("library.empty_trash", json!({}))]))).1.remove(0);
-    call(&e, "library.delete", json!({"path": "x.png"})).unwrap();
-    let refused = step("borra x.png");
-    assert_eq!(refused["status"], "failed");
-    assert!(refused["detail"].as_str().unwrap().contains("the owner's message did not ask for that"), "{}", refused["detail"]);
-    assert_eq!(call(&e, "library.trash_list", json!({})).unwrap()["items"].as_array().unwrap().len(), 1, "still recoverable");
-    let ok = step("vacía la papelera");
-    assert_eq!((ok["status"].as_str(), ok["data"]["result"]["removed"].as_u64()), (Some("done"), Some(1)));
-    assert_eq!(call(&e, "library.trash_list", json!({})).unwrap()["items"], json!([]));
-}
-
 // --------------------------------------------------------------------- S4 --
 
 fn linked_tiktok(e: &Env, tt: &Fake) -> i64 {
@@ -351,60 +347,6 @@ fn wait_for_post(e: &Env, job: i64) -> Value {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("the photo post never finished");
-}
-
-#[test]
-fn the_carousel_is_refused_with_the_domain_message_until_the_photo_address_is_set_then_it_posts() {
-    let e = env();
-    let tt = tiktok_fake();
-    let account = linked_tiktok(&e, &tt);
-    std::fs::create_dir_all(e.lib.join("fitness-results")).unwrap();
-    let names = ["uno.jpg", "dos.jpg", "tres.jpg"];
-    for n in names {
-        ffmpeg_image(&e.lib.join("fitness-results").join(n), 1080, 1920);
-    }
-    let photos: Vec<String> = names.iter().map(|n| format!("fitness-results/{n}")).collect();
-    let post = json!({"account_id": account, "photos": photos, "title": "Fitness", "privacy_level": "SELF_ONLY", "cover_index": 0});
-    let message = "y subi a tiktok un carrusel con las 3 variantes";
-    // No photo address yet: the readiness words, and nothing reached TikTok.
-    let (_, st) = chat(&e, message, Plan::new(done_after(1, vec![pusher("publish.photos", post.clone())])));
-    assert_eq!(st[0]["status"], "failed");
-    assert!(st[0]["detail"].as_str().unwrap().contains(crate::tiktok_photo::PHOTO_DOMAIN_MESSAGE), "{}", st[0]["detail"]);
-    assert!(tt.seen.lock().unwrap().is_empty(), "nothing was sent");
-    // The owner gives the verified address from the chat; the same request now posts.
-    let addr = json!({"id": account, "photo_base_url": "https://photos.example.com/pusher", "photo_port": free_port()});
-    let (_, st) = chat(&e, message, Plan::new(done_after(1, vec![pusher("account.set_oauth", addr), pusher("publish.photos", post)])));
-    assert_eq!((st[0]["status"].as_str(), st[1]["status"].as_str()), (Some("done"), Some("done")), "{st:#?}");
-    let job = st[1]["data"]["result"]["job"].as_i64().unwrap();
-    let done = wait_for_post(&e, job);
-    assert_eq!((done["state"].as_str(), done["publish_id"].as_str(), done["post_ids"].clone()), (Some("done"), Some("p_pub_url~v2-1.77"), json!([7_300_000_000_000_000_001i64])), "{done}");
-    let seen = tt.seen.lock().unwrap().clone();
-    let init = seen.iter().find(|(l, _)| l.starts_with("POST /v2/post/publish/content/init/")).expect("TikTok was asked to start the post");
-    assert_eq!((init.1["media_type"].as_str(), init.1["post_info"]["privacy_level"].as_str(), init.1["source_info"]["photo_images"].as_array().unwrap().len()), (Some("PHOTO"), Some("SELF_ONLY"), 3));
-    assert!(init.1["source_info"]["photo_images"][0].as_str().unwrap().starts_with("https://photos.example.com/pusher/"));
-    // The saved keys kept the address; the chat can read the post's state through the agent too.
-    let keys = crate::net::oauth_config(account).unwrap();
-    assert_eq!((keys["photo_base_url"].as_str(), keys["client_key"].as_str()), (Some("https://photos.example.com/pusher"), Some("K")));
-    let (_, st) = chat(&e, "como va el post de tiktok", Plan::new(done_after(1, vec![pusher("publish.photos_status", json!({"job": job}))])));
-    assert_eq!(st[0]["data"]["result"]["state"], "done");
-}
-
-#[test]
-fn posting_needs_the_owner_to_ask_for_it_and_a_png_or_a_missing_privacy_is_refused() {
-    let e = env();
-    let tt = tiktok_fake();
-    let account = linked_tiktok(&e, &tt);
-    ffmpeg_image(&e.lib.join("a.png"), 100, 100);
-    let post = json!({"account_id": account, "photos": ["a.png"], "privacy_level": "SELF_ONLY"});
-    let (_, st) = chat(&e, "hazme una foto de un gato", Plan::new(done_after(1, vec![pusher("publish.photos", post.clone()), pusher("slot.publish", json!({"id": 1, "privacy_level": "SELF_ONLY"}))])));
-    assert!(st.iter().all(|s| s["status"] == "failed" && s["detail"].as_str().unwrap().contains("did not ask")), "{st:#?}");
-    let (_, st) = chat(&e, "sube a tiktok la foto", Plan::new(done_after(1, vec![pusher("publish.photos", post), pusher("publish.photos", json!({"account_id": account, "photos": ["a.png"]}))])));
-    assert!(st[0]["detail"].as_str().unwrap().contains("a.png is not a JPEG or WebP photo") || st[0]["detail"].as_str().unwrap().contains("photo"), "{}", st[0]["detail"]);
-    assert!(st[1]["detail"].as_str().unwrap().contains("privacy_level must be a string"), "{}", st[1]["detail"]);
-    assert!(tt.seen.lock().unwrap().is_empty());
-    // auto_publish is a way of posting too.
-    let (_, st) = chat(&e, "programa la variante", Plan::new(done_after(1, vec![pusher("variant.schedule", json!({"id": 1, "account_id": account, "at": 1, "local_hour": 10, "auto_publish": {"privacy_level": "SELF_ONLY"}}))])));
-    assert!(st[0]["detail"].as_str().unwrap().contains("auto_publish"), "{}", st[0]["detail"]);
 }
 
 // ----------------------------------------------------- the table and denies --
@@ -458,7 +400,8 @@ fn the_prompt_documents_every_allowed_command_and_the_dedicated_tools_still_work
         assert!(prompt.contains(tool), "{tool}");
     }
     assert!(prompt.contains("in the format they ask for (size, aspect ratio, file type jpeg/png/webp, still photo or video)") && prompt.contains("Combine commands"));
-    assert!(prompt.contains("library.empty_trash") && prompt.contains("only when the owner's message asks"));
+    assert!(prompt.contains("library.empty_trash") && prompt.contains("[needs the owner's confirmation]"), "gated commands are marked");
+    assert!(prompt.contains("waiting for the owner's confirmation") && !prompt.contains("only when the owner's message asks"), "no keyword heuristic is described");
 }
 
 #[test]
@@ -539,4 +482,399 @@ fn the_tiktok_photo_address_is_saved_alone_kept_when_keys_change_and_refused_on_
     assert!(crate::net::oauth_config(account).unwrap().get("photo_base_url").is_none());
     let acc = &call(&e, "account.list", json!({})).unwrap()["accounts"][0];
     assert_eq!(acc["readiness"]["photo"]["missing"][0]["code"], "photo_domain");
+}
+
+// ------------------------------------------------- confirmations (L13, L14) --
+
+fn confirm(e: &Env, id: &str) -> Result<Value, String> {
+    call(e, "agent.confirm", json!({"id": id, "workspace": DEFAULT_WORKSPACE}))
+}
+
+fn cancel(e: &Env, id: &str) -> Result<Value, String> {
+    call(e, "agent.cancel", json!({"id": id, "workspace": DEFAULT_WORKSPACE}))
+}
+
+fn pending_id(step: &Value) -> String {
+    step["data"]["pending"]["id"].as_str().unwrap_or_else(|| panic!("no pending action in {step}")).to_owned()
+}
+
+fn state_of(c: &Ctx, n: usize) -> String {
+    let all: Vec<Value> = get(&c.store, c.job).unwrap()["steps"].as_array().unwrap().iter().filter(|s| s["tool"] != "think").cloned().collect();
+    all[n]["data"]["pending"]["state"].as_str().unwrap_or("none").to_owned()
+}
+
+/// A linked TikTok account with a verified photo address and two JPEGs in `f/`; the post that uses them.
+fn photo_world(e: &Env, tt: &Fake) -> (i64, Value) {
+    let account = linked_tiktok(e, tt);
+    call(e, "account.set_oauth", json!({"id": account, "photo_base_url": "https://photos.example.com/pusher", "photo_port": free_port()})).unwrap();
+    std::fs::create_dir_all(e.lib.join("f")).unwrap();
+    for n in ["a.jpg", "b.jpg"] {
+        ffmpeg_image(&e.lib.join("f").join(n), 1080, 1920);
+    }
+    (account, json!({"account_id": account, "photos": ["f/a.jpg", "f/b.jpg"], "title": "Fitness", "privacy_level": "SELF_ONLY"}))
+}
+
+#[test]
+fn publishing_only_prepares_a_pending_action_and_the_owners_confirm_sends_it_exactly_once() {
+    let e = env();
+    let tt = tiktok_fake();
+    let (_, post) = photo_world(&e, &tt);
+    // The words of the message mean nothing: "no publiques nada" still only prepares.
+    let plan = Plan::new(done_after(1, vec![pusher("publish.photos", post)]));
+    let (c, st) = chat(&e, "no publiques nada", plan.clone());
+    assert_eq!(st[0]["status"], "done", "{st:#?}");
+    let id = pending_id(&st[0]);
+    assert!(id.len() >= 32, "unguessable: {id}");
+    let p = &st[0]["data"]["pending"];
+    assert_eq!(p["state"], "waiting");
+    assert!(p["summary"].as_str().unwrap().contains("@cuenta") && p["summary"].as_str().unwrap().contains("2 photo"), "{p}");
+    assert!(p["expires_at"].as_i64().unwrap() > crate::scheduler::unix_now());
+    assert!(st[0]["detail"].as_str().unwrap().contains("waiting for the owner's confirmation"), "{}", st[0]["detail"]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(tt.seen.lock().unwrap().is_empty(), "nothing reached TikTok before the owner's click");
+    // The model is told it waits, and never learns the id; the reply says what waits.
+    let prompts = plan.prompts.lock().unwrap().clone();
+    assert!(prompts[1].contains("waiting for the owner's confirmation"), "{}", prompts[1]);
+    assert!(prompts.iter().all(|p| !p.contains(&id)), "the id stays between the daemon and the owner's screen");
+    let got = get(&c.store, c.job).unwrap();
+    assert!(got["reply"].as_str().unwrap().contains(p["summary"].as_str().unwrap()), "{}", got["reply"]);
+    // The owner confirms: it runs, once.
+    let done = confirm(&e, &id).unwrap();
+    assert_eq!(done["state"], "confirmed");
+    let job = done["result"]["job"].as_i64().unwrap();
+    assert_eq!(wait_for_post(&e, job)["state"], "done");
+    assert_eq!(state_of(&c, 0), "confirmed");
+    let inits = |t: &Fake| t.seen.lock().unwrap().iter().filter(|(l, _)| l.starts_with("POST /v2/post/publish/content/init/")).count();
+    assert_eq!(inits(&tt), 1);
+    assert!(confirm(&e, &id).unwrap_err().contains("already"), "a second confirm is refused");
+    assert!(cancel(&e, &id).unwrap_err().contains("already"));
+    assert_eq!(inits(&tt), 1, "exactly once");
+}
+
+#[test]
+fn cancelling_drops_the_action_and_unknown_expired_or_foreign_ids_are_refused() {
+    let e = env();
+    let tt = tiktok_fake();
+    let (_, post) = photo_world(&e, &tt);
+    let (c, st) = chat(&e, "sube a tiktok", Plan::new(done_after(1, vec![pusher("publish.photos", post.clone()), pusher("publish.photos", post.clone()), pusher("publish.photos", post)])));
+    let ids: Vec<String> = st.iter().map(pending_id).collect();
+    assert!(ids[0] != ids[1] && ids[1] != ids[2]);
+    assert_eq!(cancel(&e, &ids[0]).unwrap()["state"], "cancelled");
+    assert!(confirm(&e, &ids[0]).unwrap_err().contains("already cancelled"));
+    assert_eq!(state_of(&c, 0), "cancelled");
+    assert!(confirm(&e, "no-such-id").unwrap_err().contains("unknown or has expired"));
+    assert!(cancel(&e, "no-such-id").unwrap_err().contains("unknown or has expired"));
+    // Another workspace cannot touch it: for it the id does not exist.
+    let other = lock(&e.store).create_workspace("Otro", None, 1).unwrap();
+    assert!(call(&e, "agent.confirm", json!({"id": ids[1], "workspace": other})).unwrap_err().contains("unknown or has expired"));
+    assert!(call(&e, "agent.confirm", json!({"id": ids[1], "extra": 1})).unwrap_err().contains("unknown field"));
+    // Expired: refused, and the card says so.
+    crate::agent_commands::PENDING_TTL_SECS.store(-5, Ordering::Relaxed);
+    let (c2, st2) = chat(&e, "sube a tiktok", Plan::new(done_after(1, vec![pusher("library.empty_trash", json!({}))])));
+    let late = pending_id(&st2[0]);
+    assert!(confirm(&e, &late).unwrap_err().contains("expired"), "{:?}", confirm(&e, &late));
+    assert_eq!(state_of(&c2, 0), "expired");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(tt.seen.lock().unwrap().is_empty(), "cancelled, foreign and expired actions sent nothing");
+    assert_eq!(state_of(&c, 1), "waiting", "the others still wait");
+}
+
+#[test]
+fn emptying_the_trash_waits_for_the_owners_confirmation_whatever_the_message_says() {
+    let e = env();
+    std::fs::write(e.lib.join("x.png"), b"x").unwrap();
+    call(&e, "library.delete", json!({"path": "x.png"})).unwrap();
+    let trash = |e: &Env| call(e, "library.trash_list", json!({})).unwrap()["items"].as_array().unwrap().len();
+    // "restaura de la papelera" used to open empty_trash by keyword.
+    let (c, st) = chat(&e, "restaura de la papelera x.png", Plan::new(done_after(1, vec![pusher("library.empty_trash", json!({}))])));
+    assert_eq!((st[0]["status"].as_str(), st[0]["data"]["pending"]["state"].as_str()), (Some("done"), Some("waiting")), "{st:#?}");
+    assert_eq!(trash(&e), 1, "the trash is intact");
+    let out = confirm(&e, &pending_id(&st[0])).unwrap();
+    assert_eq!(out["result"]["removed"], 1);
+    assert_eq!(trash(&e), 0);
+    assert_eq!(state_of(&c, 0), "confirmed");
+}
+
+#[test]
+fn the_agent_cannot_confirm_or_cancel_through_the_pusher_tool() {
+    let e = env();
+    let tt = tiktok_fake();
+    let (_, post) = photo_world(&e, &tt);
+    let (_, st) = chat(&e, "sube", Plan::new(done_after(1, vec![pusher("publish.photos", post)])));
+    let id = pending_id(&st[0]);
+    let (_, st) = chat(&e, "confirma", Plan::new(done_after(1, vec![pusher("agent.confirm", json!({"id": id})), pusher("agent.cancel", json!({"id": id}))])));
+    assert!(st.iter().all(|s| s["status"] == "failed" && s["detail"].as_str().unwrap().contains("is not available to the agent")), "{st:#?}");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(tt.seen.lock().unwrap().is_empty());
+    assert_eq!(cancel(&e, &id).unwrap()["state"], "cancelled", "it was still waiting for the owner");
+}
+
+#[test]
+fn every_irreversible_command_asks_the_owner_and_nothing_else_does() {
+    let mut asked: Vec<&str> = COMMANDS.iter().filter(|c| c.confirm).map(|c| c.name).collect();
+    asked.sort();
+    let mut want = vec![
+        "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
+        "account.remove", "account.set_oauth", "account.clear_oauth", "account.link_start", "account.link_finish", "account.unlink", "account.update",
+        "workspace.link_account", "workspace.unlink_account", "models.set", "models.test", "variant.unschedule",
+    ];
+    want.sort();
+    assert_eq!(asked, want);
+    assert!(crate::agent_commands::DENIED.iter().any(|(n, _)| *n == "agent.confirm") && crate::agent_commands::DENIED.iter().any(|(n, _)| *n == "agent.cancel"));
+}
+
+#[test]
+fn auto_publish_in_any_command_asks_and_the_dedicated_tools_send_it_to_the_pusher_tool() {
+    let e = env();
+    let auto = json!({"id": 1, "account_id": 1, "at": 1, "local_hour": 10, "auto_publish": {"privacy_level": "SELF_ONLY"}});
+    let plan = Plan::new(done_after(1, vec![
+        pusher("variant.schedule", auto),
+        pusher("variant.schedule", json!({"id": 1, "account_id": 1, "at": 1, "local_hour": 10, "auto_publish": {"privacy_level": "NOPE"}})),
+        pusher("variant.schedule", json!({"id": 1, "account_id": 1, "at": 1, "local_hour": 10, "auto_publish": null})),
+        ("create_campaign", json!({"name": "D", "template_id": 1, "accounts": [1], "times": ["09:00", "18:00"], "weekdays": ["mon"], "auto_publish": true})),
+        ("schedule", json!({"variant_id": 1, "account_id": 1, "date": "2099-01-01", "time": "10:00", "auto_publish": true})),
+    ]));
+    let (_, st) = chat(&e, "programa sin publicar", plan);
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting", "{st:#?}");
+    assert_eq!(st[1]["status"], "failed", "a bad auto_publish is refused before asking: {}", st[1]);
+    assert!(st[2]["data"].get("pending").is_none() && st[2]["status"] == "failed", "no auto_publish runs now (and fails here: no such variant)");
+    for s in &st[3..] {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("pusher tool"), "{s}");
+    }
+}
+
+#[test]
+fn account_commands_are_limited_to_this_workspaces_accounts_and_linking_one_is_confirmed() {
+    let e = env();
+    let mine = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, mine).unwrap();
+    let foreign = lock(&e.store).add_account("@otra", "", 0, 1).unwrap();
+    let id = |a: i64| json!({"id": a});
+    let foreign_calls = [
+        pusher("account.update", json!({"id": foreign, "note": "x"})),
+        pusher("account.remove", id(foreign)),
+        pusher("account.set_oauth", json!({"id": foreign, "client_key": "K", "client_secret": "SHH-SECRET"})),
+        pusher("account.clear_oauth", id(foreign)),
+        pusher("account.link_start", id(foreign)),
+        pusher("account.link_finish", json!({"id": foreign, "url": "http://127.0.0.1/cb?code=x"})),
+        pusher("account.link_status", id(foreign)),
+        pusher("account.link_cancel", id(foreign)),
+        pusher("account.unlink", id(foreign)),
+        pusher("account.refresh_profile", id(foreign)),
+        pusher("account.creator_info", id(foreign)),
+        pusher("workspace.unlink_account", json!({"account": foreign})),
+    ];
+    let mut st = Vec::new();
+    for half in foreign_calls.chunks(6) {
+        st.extend(chat(&e, "haz todo con @otra", Plan::new(done_after(1, half.to_vec()))).1);
+    }
+    for s in &st[..12] {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("@otra is not linked to this workspace."), "{s}");
+    }
+    let (_, rest) = chat(&e, "haz todo con @otra", Plan::new(done_after(1, vec![
+        pusher("account.set_oauth", json!({"id": mine, "client_key": "K2", "client_secret": "SHH-SECRET"})),
+        pusher("workspace.link_account", json!({"account": foreign})),
+        pusher("account.list", json!({})),
+    ])));
+    st.extend(rest);
+    let st = st;
+    assert!(st.iter().all(|s| s["data"].get("pending").is_none() || s["data"]["pending"]["state"] == "waiting"));
+    assert!(st.iter().all(|s| !s.to_string().contains("SHH-SECRET")), "a secret never shows in the card");
+    assert_eq!((st[12]["data"]["pending"]["state"].as_str(), st[13]["data"]["pending"]["state"].as_str()), (Some("waiting"), Some("waiting")), "{:#?}", &st[12..]);
+    assert!(st[13]["data"]["pending"]["summary"].as_str().unwrap().contains("@otra"));
+    let handles: Vec<&str> = st[14]["data"]["result"]["accounts"].as_array().unwrap().iter().map(|a| a["handle"].as_str().unwrap()).collect();
+    assert_eq!(handles, ["@mia"], "only this workspace's accounts");
+    assert!(!lock(&e.store).is_linked(DEFAULT_WORKSPACE, foreign).unwrap(), "linking waits for the owner");
+    assert!(crate::net::oauth_config(mine).is_none(), "so does saving keys");
+    confirm(&e, &pending_id(&st[13])).unwrap();
+    assert!(lock(&e.store).is_linked(DEFAULT_WORKSPACE, foreign).unwrap());
+    confirm(&e, &pending_id(&st[12])).unwrap();
+    assert_eq!(crate::net::oauth_config(mine).unwrap()["client_key"], "K2");
+}
+
+#[test]
+fn models_and_marking_published_wait_for_the_owner_and_bad_arguments_are_refused_before_asking() {
+    let e = env();
+    let plan = Plan::new(done_after(1, vec![
+        pusher("models.set", json!({"role": "planner", "provider": "claude", "model": "opus"})),
+        pusher("models.set", json!({"role": "nope", "provider": "claude", "model": "opus"})),
+        pusher("models.test", json!({"provider": "claude", "model": "haiku"})),
+        pusher("slot.mark_published", json!({"id": 99})),
+        pusher("models.set_key", json!({"provider": "openai", "key": "sk-chat-key"})),
+    ]));
+    let (_, st) = chat(&e, "usa opus", plan);
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting");
+    assert_eq!(st[1]["status"], "failed");
+    assert_eq!(st[2]["data"]["pending"]["state"], "waiting");
+    assert_eq!(st[3]["status"], "failed", "no such slot: refused before asking");
+    assert!(st[4]["detail"].as_str().unwrap().contains("the owner types API keys in Models"));
+    let model = |e: &Env| call(e, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().iter().find(|a| a["role"] == "planner").map(|a| a["model"].clone());
+    assert_eq!(model(&e), Some(json!("sonnet")), "unchanged until confirmed");
+    confirm(&e, &pending_id(&st[0])).unwrap();
+    assert_eq!(model(&e), Some(json!("opus")));
+    assert_eq!(std::fs::read_to_string(e.base.join("openai/key")).unwrap().trim(), "sk-test-SECRET-123", "the key is the owner's");
+}
+
+#[test]
+fn wrong_typed_photo_post_fields_are_refused_by_name_and_nothing_is_sent() {
+    let e = env();
+    let tt = tiktok_fake();
+    let (_, post) = photo_world(&e, &tt);
+    let bad: [(&str, Value); 9] = [
+        ("disable_comment", json!("true")), ("auto_add_music", json!(1)), ("brand_content_toggle", json!("no")), ("brand_organic_toggle", json!([])),
+        ("ai_label", json!("false")), ("title", json!(5)), ("description", json!({})), ("privacy_level", json!(3)), ("cover_index", json!("1")),
+    ];
+    let with = |k: &str, v: &Value| {
+        let mut p = post.clone();
+        p[k] = v.clone();
+        p
+    };
+    for (k, v) in &bad {
+        let err = call(&e, "publish.photos", with(k, v)).unwrap_err();
+        assert!(err.contains(k), "{k}: {err}");
+    }
+    let plan = Plan::new(done_after(1, bad.iter().map(|(k, v)| pusher("publish.photos", with(k, v))).collect()));
+    let (_, st) = chat(&e, "sube", plan);
+    for (s, (k, _)) in st.iter().zip(&bad) {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains(k) && s["data"].get("pending").is_none(), "{k}: {s}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(tt.seen.lock().unwrap().is_empty());
+    // The same silent default is gone from the other commands that read optional fields.
+    assert!(call(&e, "variants.generate", json!({"template_id": 1, "count": "tres"})).unwrap_err().contains("count"));
+    assert!(call(&e, "template.create", json!({"name": "T", "media": ["/x/a.mp4", 5]})).unwrap_err().contains("media"));
+    assert!(call(&e, "slot.publish", json!({"id": 1, "privacy_level": "SELF_ONLY", "disable_duet": "yes"})).unwrap_err().contains("disable_duet"));
+    assert!(call(&e, "slot.publish", json!({"id": 1, "privacy_level": "SELF_ONLY", "caption": 7})).unwrap_err().contains("caption"));
+    assert!(call(&e, "photo_variant.add", json!({"template_id": 1, "variants": [{"title": 5, "text": "x"}]})).unwrap_err().contains("title"));
+    assert!(call(&e, "photo_template.create", json!({"name": "G", "count": 2, "width": 99_999_999_999u64})).unwrap_err().contains("width"));
+    assert!(call(&e, "photo_template.create", json!({"name": "G", "count": 2, "gap": 99_999_999_999u64})).unwrap_err().contains("gap"));
+}
+
+#[test]
+fn an_api_key_echoed_by_the_provider_never_reaches_the_chat() {
+    let e = env();
+    let key = "sk-test-SECRET-123";
+    // The provider repeats the key right where the message gets cut.
+    let echo = serve_status(400, move |_, _| json!({"error": {"code": "invalid_request", "message": format!("{} {key} and more", "x".repeat(192))}}).to_string());
+    *crate::openai::TEST_BASE.lock().unwrap() = Some(format!("http://127.0.0.1:{}", echo.port));
+    let plan = Plan::new(done_after(1, vec![pusher("photos.create", json!({"description": "un gato", "count": 1}))]));
+    let (c, st) = chat(&e, "haz una foto", plan.clone());
+    assert_eq!(st[0]["status"], "failed", "{st:#?}");
+    let seen = format!("{} {} {:?}", get(&c.store, c.job).unwrap(), st.iter().map(Value::to_string).collect::<String>(), plan.prompts.lock().unwrap().iter().skip(1).collect::<Vec<_>>());
+    assert!(!seen.contains("sk-test"), "the key (or a piece of it) shows in the steps, reply or transcript: {seen}");
+    let job = lock(&e.store).get_ai_job(c.job).unwrap().unwrap();
+    assert!(!job.error.unwrap_or_default().contains("sk-test"));
+}
+
+#[test]
+fn template_media_comes_only_from_the_library_or_the_owners_attachments() {
+    let e = env();
+    let outside = e.base.join("private.mp4");
+    std::fs::write(&outside, b"hidden").unwrap();
+    let attached = e.base.join("adjunto.mp4");
+    std::fs::write(&attached, b"ok").unwrap();
+    std::fs::write(e.lib.join("clip.mp4"), b"clip").unwrap();
+    std::os::unix::fs::symlink(&outside, e.lib.join("link.mp4")).unwrap();
+    let (out, att, inside) = (outside.to_string_lossy().into_owned(), attached.to_string_lossy().into_owned(), e.lib.join("clip.mp4").to_string_lossy().into_owned());
+    let tpl = |n: &str, media: Value| pusher("template.create", json!({"name": n, "media": media}));
+    let plan = Plan::new(done_after(1, vec![
+        tpl("fuera", json!([out])),
+        tpl("passwd", json!(["/etc/passwd"])),
+        tpl("subida", json!([format!("{}/../private.mp4", e.lib.display())])),
+        tpl("enlace", json!(["link.mp4"])),
+        tpl("biblioteca", json!(["clip.mp4", inside])),
+        tpl("adjunto", json!([att])),
+        ("create_template", json!({"name": "dedicada fuera", "media": [out]})),
+        ("create_template", json!({"name": "dedicada ok", "media": [att, "clip.mp4"]})),
+    ]));
+    let (_, st) = chat_with(&e, "plantilla", plan, vec![att.clone()]);
+    let status: Vec<&str> = st.iter().map(|s| s["status"].as_str().unwrap()).collect();
+    assert_eq!(status, ["failed", "failed", "failed", "failed", "done", "done", "failed", "done"], "{st:#?}");
+    for s in [&st[0], &st[1], &st[2], &st[3], &st[6]] {
+        assert!(s["detail"].as_str().unwrap().contains("not in the media library and not attached"), "{}", s["detail"]);
+    }
+    let names: Vec<String> = call(&e, "template.list", json!({})).unwrap()["templates"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, ["adjunto", "biblioteca", "dedicada ok"].map(String::from), "nothing was created for a refused file");
+    // The GUI and the socket keep taking any file the owner picks.
+    call(&e, "template.create", json!({"name": "gui", "media": [out]})).unwrap();
+}
+
+#[test]
+fn still_html_cannot_read_local_files_outside_the_library() {
+    let e = env();
+    ffmpeg_image(&e.lib.join("a.jpg"), 40, 40);
+    let lib = e.lib.display();
+    let render = |html: String| pusher("still.render", json!({"html": html, "folder": "out", "format": "png", "size": "100x100"}));
+    let plan = Plan::new(done_after(1, vec![
+        render("<img src=\"file:///etc/passwd\">".into()),
+        render("<div style=\"background:url( 'FILE:///etc/hostname' )\"></div>".into()),
+        render("<img src='/etc/passwd'>".into()),
+        render("<img src=\"../../../etc/passwd\">".into()),
+        render("<style>@import url(/etc/hosts);</style>".into()),
+        render(format!("<img src=\"{lib}/../private.png\">")),
+        render("<h1>Hola</h1>".into()),
+        render(format!("<img src=\"{lib}/a.jpg\"><img src=\"https://example.com/x.png\">")),
+    ]));
+    let (_, st) = chat(&e, "foto", plan);
+    let status: Vec<&str> = st.iter().map(|s| s["status"].as_str().unwrap()).collect();
+    assert_eq!(status, ["failed", "failed", "failed", "failed", "failed", "failed", "done", "done"], "{st:#?}");
+    assert!(st[..6].iter().all(|s| s["detail"].as_str().unwrap().contains("media library")), "{st:#?}");
+    assert_eq!(e.engine.pages.lock().unwrap().len(), 2, "only the two safe pages reached the engine");
+    let plan = Plan::new(done_after(1, vec![pusher("photo_template.create", json!({"name": "H", "count": 1, "photos": ["a.jpg"], "html": "<img src=\"file:///etc/passwd\">{{photo1}}"}))]));
+    let (_, st) = chat(&e, "plantilla", plan);
+    assert!(st[0]["status"] == "failed" && st[0]["detail"].as_str().unwrap().contains("media library"), "{st:#?}");
+}
+
+#[test]
+fn write_private_tightens_a_directory_that_was_wider() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = scratch("mode");
+    let dir = base.join("keep");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    flow::write_private(&dir.join("k.json"), "{}").unwrap();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(dir.join("k.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    flow::write_private_bytes(&dir.join("v.bin"), b"x").unwrap();
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_carousel_needs_the_photo_address_then_the_owners_confirmation_to_post() {
+    let e = env();
+    let tt = tiktok_fake();
+    let account = linked_tiktok(&e, &tt);
+    std::fs::create_dir_all(e.lib.join("fitness-results")).unwrap();
+    let names = ["uno.jpg", "dos.jpg", "tres.jpg"];
+    for n in names {
+        ffmpeg_image(&e.lib.join("fitness-results").join(n), 1080, 1920);
+    }
+    let photos: Vec<String> = names.iter().map(|n| format!("fitness-results/{n}")).collect();
+    let post = json!({"account_id": account, "photos": photos, "title": "Fitness", "privacy_level": "SELF_ONLY", "cover_index": 0});
+    let message = "y subi a tiktok un carrusel con las 3 variantes";
+    // No photo address yet: refused before asking, with the readiness words.
+    let (_, st) = chat(&e, message, Plan::new(done_after(1, vec![pusher("publish.photos", post.clone())])));
+    assert_eq!(st[0]["status"], "failed");
+    assert!(st[0]["detail"].as_str().unwrap().contains(crate::tiktok_photo::PHOTO_DOMAIN_MESSAGE), "{}", st[0]["detail"]);
+    // The owner gives the address (a confirmed change of the account's setup), then the post is confirmed.
+    let addr = json!({"id": account, "photo_base_url": "https://photos.example.com/pusher", "photo_port": free_port()});
+    let (_, st) = chat(&e, message, Plan::new(done_after(1, vec![pusher("account.set_oauth", addr)])));
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting");
+    confirm(&e, &pending_id(&st[0])).unwrap();
+    let (_, st) = chat(&e, message, Plan::new(done_after(1, vec![pusher("publish.photos", post)])));
+    let done = confirm(&e, &pending_id(&st[0])).unwrap();
+    let job = done["result"]["job"].as_i64().unwrap();
+    let ended = wait_for_post(&e, job);
+    assert_eq!((ended["state"].as_str(), ended["publish_id"].as_str(), ended["post_ids"].clone()), (Some("done"), Some("p_pub_url~v2-1.77"), json!([7_300_000_000_000_000_001i64])), "{ended}");
+    let seen = tt.seen.lock().unwrap().clone();
+    let init = seen.iter().find(|(l, _)| l.starts_with("POST /v2/post/publish/content/init/")).expect("TikTok was asked to start the post");
+    assert_eq!((init.1["media_type"].as_str(), init.1["post_info"]["privacy_level"].as_str(), init.1["source_info"]["photo_images"].as_array().unwrap().len()), (Some("PHOTO"), Some("SELF_ONLY"), 3));
+    let keys = crate::net::oauth_config(account).unwrap();
+    assert_eq!((keys["photo_base_url"].as_str(), keys["client_key"].as_str()), (Some("https://photos.example.com/pusher"), Some("K")));
+    let (_, st) = chat(&e, "como va el post de tiktok", Plan::new(done_after(1, vec![pusher("publish.photos_status", json!({"job": job}))])));
+    assert_eq!(st[0]["data"]["result"]["state"], "done");
 }

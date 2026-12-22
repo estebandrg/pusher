@@ -18,6 +18,8 @@ const POLL: Duration = Duration::from_millis(700);
 /// 700 ms × 3000 ≈ 35 minutes: a long loop plus a long render, then give up.
 const POLL_CAP: usize = 3000;
 const TOLERATED_ERRORS: usize = 5;
+/// Confirming runs the action (it may talk to a network): longer than a poll.
+const DECIDE: Duration = Duration::from_secs(60);
 
 /// Time a video step has spent in its current render stage.
 pub(crate) struct Clock {
@@ -76,6 +78,8 @@ pub(crate) struct AgentState {
     /// Preview frame per rendered file; `None` when ffmpeg could not make one.
     pub thumbs: HashMap<String, Option<PathBuf>>,
     thumbing: HashSet<String>,
+    /// Pending actions whose Confirmar / Cancelar was clicked and the daemon has not answered yet.
+    pub deciding: HashSet<String>,
 }
 
 impl PusherApp {
@@ -248,6 +252,47 @@ impl PusherApp {
         self.agent_make_thumbs(cx);
         cx.notify();
         pending
+    }
+
+    /// The owner's click on a pending action's card: the daemon runs it (`agent.confirm`) or drops it
+    /// (`agent.cancel`), once; the card then shows what became of it.
+    pub(crate) fn agent_decide(&mut self, sid: u64, job: i64, step_id: i64, id: String, confirm: bool, cx: &mut Context<Self>) {
+        if !self.chat_agent.deciding.insert(id.clone()) {
+            return; // a second click while the first is on its way
+        }
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let body = json!({ "id": id });
+            let command = if confirm { "agent.confirm" } else { "agent.cancel" };
+            let reply = cx.background_executor().spawn(async move { client.call(command, &body, DECIDE) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.chat_agent.deciding.remove(&id);
+                let (state, note) = am::outcome(confirm, &reply);
+                app.agent_decided(sid, job, step_id, state, note, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Write a decision into the live run, the open conversation and the saved card.
+    fn agent_decided(&mut self, sid: u64, job: i64, step_id: i64, state: am::PendingState, note: Option<String>, cx: &mut Context<Self>) {
+        if let Some(live) = self.chat_agent.runs.get_mut(&sid).filter(|r| r.job == Some(job)) {
+            if let Some(step) = live.run.steps.iter_mut().find(|s| s.id == step_id) {
+                am::decide(step, state, note.clone());
+            }
+        }
+        let saved = self.store.get(sid).and_then(|s| s.messages.iter().rev().find_map(|m| m.card.clone().filter(|c| c["job"] == job)));
+        if let Some(card) = saved {
+            self.store.set_card(sid, job, am::decide_card(&card, step_id, state, note.clone()));
+        }
+        for m in self.messages.iter_mut().filter(|_| self.current == sid) {
+            if let Some(card) = m.card.as_ref().filter(|c| c["job"] == job) {
+                m.card = Some(am::decide_card(card, step_id, state, note.clone()));
+                m.parsed = Default::default();
+            }
+        }
+        cx.notify();
     }
 
     /// Frames for every finished video of the live runs and of the open chat.

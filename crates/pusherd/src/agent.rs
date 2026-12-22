@@ -98,9 +98,23 @@ pub(crate) struct Ctx {
     pub now: fn() -> i64,
 }
 
+/// The key of a store in the registries of runs and pending actions (tests use several stores at once).
+pub(crate) fn store_key(store: &Shared) -> usize {
+    Arc::as_ptr(store) as *const () as usize
+}
+
+/// Change one step of a run from outside its loop (the owner's decision on a pending action). Nothing when the run is gone.
+pub(crate) fn patch_step(store: usize, job: i64, step: i64, f: impl FnOnce(&mut Value)) {
+    with_run((store, job), |r| {
+        if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
+            f(s);
+        }
+    });
+}
+
 impl Ctx {
     fn key(&self) -> (usize, i64) {
-        (Arc::as_ptr(&self.store) as *const () as usize, self.job)
+        (store_key(&self.store), self.job)
     }
 
     fn begin(&self, tool: &str, title: &str, detail: Option<&str>, data: Value) -> i64 {
@@ -340,10 +354,16 @@ fn create_template(ctx: &Ctx, a: &Value) -> Out {
     if notes.chars().count() > MAX_NOTES {
         return Err(format!("notes must be at most {MAX_NOTES} characters.").into());
     }
-    let media: Vec<String> = a.get("media").and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-    if media.len() > MAX_MEDIA || media.iter().any(|m| !m.starts_with('/') || m.len() > 1024 || m.chars().any(char::is_control)) {
-        return Err(format!("media must be at most {MAX_MEDIA} absolute paths.").into());
+    let listed: Vec<String> = match a.get("media") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(m)) => m.iter().map(|v| v.as_str().map(str::to_owned).ok_or("media must be a list of text paths.")).collect::<Result<_, _>>()?,
+        Some(_) => return Err("media must be a list of paths.".into()),
+    };
+    if listed.len() > MAX_MEDIA || listed.iter().any(|m| m.len() > 1024 || m.chars().any(char::is_control)) {
+        return Err(format!("media must be at most {MAX_MEDIA} paths.").into());
     }
+    // Only the workspace library, the owner's attachments and this run's renders: never another file of the computer.
+    let media = crate::agent_commands::check_media(ctx, &listed)?;
     let id = lock(&ctx.store).create_template(ctx.ws, &name, &notes, &media, (ctx.now)()).map_err(|e| e.to_string())?;
     Ok((Some(format!("Template {id} created")), json!({"template_id": id, "name": name})))
 }
@@ -414,7 +434,16 @@ fn set_variant_status(ctx: &Ctx, a: &Value) -> Out {
     Ok((Some(format!("Variant {id} is now {status}")), json!({"variant_id": id, "status": status})))
 }
 
+/// The dedicated tools do not post by themselves: `auto_publish` goes through the `pusher` tool, where it waits for the owner.
+fn no_auto_publish(a: &Value, command: &str) -> Result<(), String> {
+    if a.get("auto_publish").is_some_and(|v| !v.is_null() && *v != json!(false)) {
+        return Err(format!("auto_publish means posting without the owner pressing a button, so it needs the owner's confirmation: use the pusher tool with {command} and auto_publish; the owner confirms it on a card."));
+    }
+    Ok(())
+}
+
 fn schedule(ctx: &Ctx, a: &Value) -> Out {
+    no_auto_publish(a, "variant.schedule")?;
     let (variant, account) = (arg_int(a, "variant_id")?, arg_int(a, "account_id")?);
     let (date, time) = (arg_str(a, "date")?.trim().to_owned(), arg_str(a, "time")?.trim().to_owned());
     let auto = match a.get("auto_publish") {
@@ -508,6 +537,7 @@ fn campaign_card(ctx: &Ctx, c: &Value, badge: &str) -> Value {
 }
 
 fn create_campaign(ctx: &Ctx, a: &Value) -> Out {
+    no_auto_publish(a, "campaign.create")?;
     let now = (ctx.now)();
     let made = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.create", &plan_args(ctx, a), now)?;
     let id = made["id"].as_i64().ok_or("The daemon did not return the campaign.")?;
@@ -527,6 +557,7 @@ fn set_campaign_state(ctx: &Ctx, a: &Value, command: &str) -> Out {
 }
 
 fn create_experiment(ctx: &Ctx, a: &Value) -> Out {
+    no_auto_publish(a, "experiment.create")?;
     let now = (ctx.now)();
     let body = plan_args(ctx, a);
     // Preview first: one refused post refuses the whole experiment, and nothing is stored.
@@ -684,19 +715,19 @@ element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) a
 RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…); \
 give elements ids and position them absolutely inside the 1080x1920 canvas; use only CSS and inline SVG (no external images, fonts or scripts); animate with tl.fromTo/tl.to on \
 those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). The result of the check is returned to you: if it fails, fix the markup and call create_video again.\n\
-- create_template {{name, notes, media?: [absolute paths]}}: a reusable template; to make a rendered video a template, pass its \"output\" path from create_video as media.\n\
+- create_template {{name, notes, media?: [paths]}}: a reusable template; media are files of the media library, files the owner attached to this message, or the \"output\" path of a create_video of this run.\n\
 - analyze_template {{template_id}}: analyse a template (needed before variants).\n\
 - generate_variants {{template_id, count (1-10)}}: write variants of an analysed template.\n\
 - set_variant_status {{variant_id, status: draft|approved|discarded}}: only approved variants can be scheduled.\n\
-- schedule {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM), auto_publish?: boolean}}: plan an approved variant on a linked account in the future; auto_publish only if the owner asked for it.\n\
+- schedule {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM)}}: plan an approved variant on a linked account in the future. To post by itself use the pusher tool with variant.schedule and auto_publish: the owner confirms it.\n\
 - unschedule {{variant_id}}\n\
 - add_account {{handle, note?}}: register an account.\n\
-- create_campaign {{name, template_id, accounts: [account ids], times: [\"HH:MM\"] (at least two different hours), every_days (1-30) or weekdays: [\"mon\"..\"sun\"], time_zone?, time_mode?: each|rotate, starts_on?, ends_on?, horizon_days?, auto_publish?: boolean, auto_generate?: boolean, auto_approve?: boolean}}: a standing instruction; the daemon keeps scheduling a new approved variant of the template at those times. Create it only when the owner asks for something recurring.\n\
+- create_campaign {{name, template_id, accounts: [account ids], times: [\"HH:MM\"] (at least two different hours), every_days (1-30) or weekdays: [\"mon\"..\"sun\"], time_zone?, time_mode?: each|rotate, starts_on?, ends_on?, horizon_days?, auto_generate?: boolean, auto_approve?: boolean}}: a standing instruction; the daemon keeps scheduling a new approved variant of the template at those times. Create it only when the owner asks for something recurring.\n\
 - pause_campaign {{campaign_id}} / resume_campaign {{campaign_id}}\n\
-- create_experiment {{name, arms: [{{label, variant_ids: [1-6 approved, unscheduled variant ids]}}] (2-4 arms), accounts: [1-6 account ids], times: [\"HH:MM\"] (2-6, each in a different hour), time_zone?, starts_on?, metric?: views|engagement, auto_publish?: boolean}}: compares groups of variants under balanced conditions; it is planned first and created only if every post passes the rules.\n\
+- create_experiment {{name, arms: [{{label, variant_ids: [1-6 approved, unscheduled variant ids]}}] (2-4 arms), accounts: [1-6 account ids], times: [\"HH:MM\"] (2-6, each in a different hour), time_zone?, starts_on?, metric?: views|engagement}}: compares groups of variants under balanced conditions; it is planned first and created only if every post passes the rules.\n\
 - experiment_status {{experiment_id?}}: how an experiment is going (every experiment when no id is given). Report numbers as they are; a post that is not measured yet has no number.\n\
 {generic}\
-Posting happens only through the commands marked as posting, and only when the owner's message asks for it.",
+Posting, auto_publish and the other irreversible actions only happen through the pusher commands marked [needs the owner's confirmation]: they wait for the owner's click and you say what is waiting.",
         generic = crate::agent_commands::prompt_section(),
         tz = ctx.tz_name,
         now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),
@@ -747,7 +778,7 @@ pub(crate) fn run(ctx: &Ctx) {
                     Ok((detail, data)) => {
                         ctx.update(step, "done", detail.as_deref(), Some(data.clone()));
                         let limit = if tool == "pusher" { MAX_RESULT * 3 } else { MAX_RESULT };
-                        transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&data.to_string(), limit)));
+                        transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&crate::agent_commands::for_the_model(&data).to_string(), limit)));
                     }
                     Err(f) => {
                         ctx.update(step, "failed", Some(&f.msg), f.data);
@@ -762,6 +793,15 @@ pub(crate) fn run(ctx: &Ctx) {
         }
         Ok(reply)
     })();
+    // Whatever the model said, the reply names what is waiting for the owner's click.
+    let outcome = outcome.map(|reply| {
+        let waiting = with_run(ctx.key(), |r| crate::agent_commands::waiting_summaries(&r.steps)).unwrap_or_default();
+        if waiting.is_empty() {
+            reply
+        } else {
+            format!("{}\n\nWaiting for your confirmation:\n{}", reply.trim_end(), waiting.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n"))
+        }
+    });
     match outcome {
         Ok(reply) => ctx.end(Some(reply), None),
         Err(e) => ctx.end(None, Some(e)),
@@ -923,7 +963,7 @@ pub fn hf_check(dir: &Path) -> Result<(), Vec<String>> {
 
 /// `agent.get`: the steps so far; render states are read fresh from the jobs table.
 pub fn get(store: &Shared, job: i64) -> Result<Value, String> {
-    let key = (Arc::as_ptr(store) as *const () as usize, job);
+    let key = (store_key(store), job);
     let run = RUNS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
     let Some(mut run) = run else {
         let j = lock(store).get_ai_job(job).map_err(|e| e.to_string())?.filter(|j| j.kind == "chat_agent").ok_or("There is no such agent run.")?;
@@ -941,6 +981,12 @@ pub fn get(store: &Shared, job: i64) -> Result<Value, String> {
         if let Ok(Some((state, error))) = s.state(id) {
             step["data"]["render_state"] = json!(state.as_str());
             step["data"]["render_error"] = json!(error);
+        }
+    }
+    drop(s);
+    for step in run.steps.iter_mut().filter(|s| s["data"]["pending"]["state"] == "waiting") {
+        if let Some(id) = step["data"]["pending"]["id"].as_str() {
+            step["data"]["pending"]["state"] = json!(crate::agent_commands::pending_state(key.0, id));
         }
     }
     Ok(json!({"state": run.state, "reply": run.reply, "error": run.error, "steps": run.steps}))

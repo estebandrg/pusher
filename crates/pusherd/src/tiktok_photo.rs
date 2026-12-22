@@ -224,6 +224,12 @@ fn prepare(store: &Shared, account_id: i64, photos: &[PathBuf], title: &str, des
     Ok((post, base, port))
 }
 
+/// What `start` refuses at once, without starting: for a confirmation card that must not offer what cannot work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check(store: &Shared, account_id: i64, photos: &[PathBuf], title: &str, description: &str, privacy: &str, cover: usize, consent: &Consent) -> Result<(), String> {
+    prepare(store, account_id, photos, title, description, privacy, cover, consent).map(|_| ())
+}
+
 /// Post `photos` (in order) as one carousel on `account_id`: serve them, initialise, follow the status.
 /// `cover` is the 0-based index of the cover photo.
 #[allow(clippy::too_many_arguments)]

@@ -548,6 +548,74 @@ pub(crate) fn render_variants(store: &Shared, engine: &dyn Engine, library: &Pat
     Ok(json!({"photos": photos}))
 }
 
+// -------------------------------------------------------- page references --
+
+/// What a page may read from this computer: its own library photos, and nothing else. The owner's
+/// files are reached through the `{{photoN}}` placeholders; a model's page cannot name `file:` URLs,
+/// absolute paths outside the library, or climb out of its folder with `..`.
+pub(crate) fn check_page_references(html: &str, library: &Path) -> Result<(), String> {
+    let refuse = |what: &str| Err(format!("The page reads {what}, which is not in the media library. Use library photos through the {{{{photo1}}}} placeholders, or https addresses."));
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("file:") || lower.contains("file&") {
+        return refuse("a local file (file:)");
+    }
+    let lib = fs::canonicalize(library).unwrap_or_else(|_| library.to_path_buf());
+    let mut found: Vec<&str> = Vec::new();
+    // url( … ) and @import
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("url(") {
+        let start = from + at + 4;
+        let end = lower[start..].find(')').map_or(lower.len(), |e| start + e);
+        found.push(&html[start..end]);
+        from = end.max(start);
+    }
+    // attributes that name a file or an address
+    for attr in ["src", "href", "srcset", "poster", "data", "action", "formaction", "background", "xlink:href"] {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(attr) {
+            let (start, mut i) = (from + at, from + at + attr.len());
+            from = i;
+            if lower[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = lower[i..].trim_start();
+            if !rest.starts_with('=') {
+                continue;
+            }
+            i = lower.len() - rest.len() + 1;
+            let tail = lower[i..].trim_start();
+            i = lower.len() - tail.len();
+            let value = match tail.chars().next() {
+                Some(q @ ('"' | '\'')) => {
+                    let end = tail[1..].find(q).map_or(lower.len(), |e| i + 1 + e);
+                    &html[i + 1..end]
+                }
+                Some(_) => {
+                    let end = tail.find(|c: char| c.is_whitespace() || c == '>').map_or(lower.len(), |e| i + e);
+                    &html[i..end]
+                }
+                None => "",
+            };
+            found.push(value);
+        }
+    }
+    for raw in found {
+        for token in raw.split(|c: char| c == ',' || c.is_whitespace()).map(|t| t.trim_matches(|c| c == '"' || c == '\'' || c == ';')).filter(|t| !t.is_empty()) {
+            let web = token.starts_with("https://") || token.starts_with("http://") || token.starts_with("data:") || token.starts_with("//") || token.starts_with('#');
+            if token.starts_with('\\') || (!web && token.contains("..")) {
+                return refuse(&format!("{token:?}"));
+            }
+            if token.starts_with('/') && !token.starts_with("//") {
+                let inside = !token.contains('%') && !token.contains("..") && fs::canonicalize(token).is_ok_and(|p| p.starts_with(&lib));
+                if !inside {
+                    return refuse(&format!("{token:?}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- commands --
 
 /// The media library of a workspace, and where its render scratch files go.
@@ -564,6 +632,13 @@ fn get_u64(o: &Map<String, Value>, k: &str) -> Result<Option<u64>, String> {
     match o.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{k} must be an integer")),
+    }
+}
+
+fn get_u32(o: &Map<String, Value>, k: &str) -> Result<Option<u32>, String> {
+    match get_u64(o, k)? {
+        None => Ok(None),
+        Some(n) => u32::try_from(n).map(Some).map_err(|_| format!("{k} is too large (at most {}).", u32::MAX)),
     }
 }
 
@@ -630,7 +705,7 @@ fn parse_render(o: &Map<String, Value>) -> Result<StillRequest, String> {
 fn parse_template(o: &Map<String, Value>) -> Result<PhotoTemplateSpec, String> {
     flow::only(o, &["name", "notes", "folder", "photos", "count", "html", "gap", "background", "text_position", "width", "height"])?;
     let style = GridStyle {
-        gap: get_u64(o, "gap")?.map(|g| g.min(u32::MAX as u64) as u32).unwrap_or(GridStyle::default().gap),
+        gap: get_u32(o, "gap")?.unwrap_or(GridStyle::default().gap),
         background: get_str(o, "background")?.map(str::to_owned).unwrap_or_else(|| GridStyle::default().background),
         text: get_str(o, "text_position")?.map(str::to_owned).unwrap_or_else(|| GridStyle::default().text),
     };
@@ -647,8 +722,8 @@ fn parse_template(o: &Map<String, Value>) -> Result<PhotoTemplateSpec, String> {
         count,
         html: get_str(o, "html")?.map(str::to_owned),
         style,
-        width: get_u64(o, "width")?.unwrap_or(still::DEFAULT_WIDTH as u64).min(u32::MAX as u64) as u32,
-        height: get_u64(o, "height")?.unwrap_or(still::DEFAULT_HEIGHT as u64).min(u32::MAX as u64) as u32,
+        width: get_u32(o, "width")?.unwrap_or(still::DEFAULT_WIDTH),
+        height: get_u32(o, "height")?.unwrap_or(still::DEFAULT_HEIGHT),
     })
 }
 
@@ -684,6 +759,9 @@ pub(crate) fn command_with(engine: &dyn Engine, store: &Shared, runner: &Runner,
                     Source::Html(_) => {}
                 }
                 let (library, scratch) = workspace_dirs(store, ws)?;
+                if let Source::Html(h) = &req.source {
+                    check_page_references(h, &library)?;
+                }
                 render_still(store, engine, &library, &scratch, ws, &req)
             }
             "still.render_variants" => {
@@ -703,13 +781,22 @@ pub(crate) fn command_with(engine: &dyn Engine, store: &Shared, runner: &Runner,
             "photo_template.create" => {
                 let spec = parse_template(o)?;
                 let (library, _) = workspace_dirs(store, ws)?;
+                if let Some(h) = &spec.html {
+                    check_page_references(h, &library)?;
+                }
                 create_photo_template(store, &library, ws, &spec, now)
             }
             "photo_variant.add" => {
                 flow::only(o, &["template_id", "title", "text", "variants"])?;
                 let template_id = need_id(o, "template_id")?;
                 let items: Vec<(String, String)> = match o.get("variants") {
-                    Some(Value::Array(a)) => a.iter().map(|v| Ok((v["title"].as_str().unwrap_or("").to_owned(), v["text"].as_str().ok_or("each variant needs text")?.to_owned()))).collect::<Result<_, &str>>()?,
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            let item = v.as_object().ok_or("each variant needs text")?;
+                            Ok((get_str(item, "title")?.unwrap_or("").to_owned(), item.get("text").and_then(Value::as_str).ok_or("each variant needs text")?.to_owned()))
+                        })
+                        .collect::<Result<_, String>>()?,
                     Some(_) => return Err("variants must be a list".into()),
                     None => vec![(get_str(o, "title")?.unwrap_or("").to_owned(), need_str(o, "text")?.to_owned())],
                 };

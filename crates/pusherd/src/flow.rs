@@ -44,12 +44,23 @@ pub(crate) fn oauth_file(id: i64) -> Result<std::path::PathBuf, String> {
     Ok(dir.join("oauth").join(format!("{id}.json")))
 }
 
+/// The folder of a private file: created owner-only, and tightened to owner-only when it already existed wider.
+fn private_dir(dir: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
+    let mode = std::fs::metadata(dir).map_err(|e| e.to_string())?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("Could not make {} owner-only: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 /// Write credentials with owner-only permissions, never world-readable even briefly.
 pub(crate) fn write_private(path: &std::path::Path, body: &str) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or("bad path")?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
+    private_dir(dir)?;
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(body.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
@@ -91,7 +102,7 @@ const SCOPED: [&str; 47] = [
     "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
     "photos.create", "publish.photos", "publish.photos_status",
 ];
-const SCOPED_PLANS: [&str; 3] = ["plan.get", "plan.accept", "agent.get"];
+const SCOPED_PLANS: [&str; 5] = ["plan.get", "plan.accept", "agent.get", "agent.confirm", "agent.cancel"];
 
 /// Take `workspace` out of a request, checking it exists.
 pub(crate) fn take_workspace(store: &Mutex<Store>, o: &mut serde_json::Map<String, Value>) -> Result<Option<i64>, String> {
@@ -126,9 +137,9 @@ fn account_json(a: &crate::store::Account) -> Value {
 /// Like `write_private`, for raw bytes (a video chunk on its way out).
 pub(crate) fn write_private_bytes(path: &std::path::Path, body: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or("bad path")?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())?;
+    private_dir(dir)?;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
     f.write_all(body).and_then(|()| f.sync_all()).map_err(|e| e.to_string())
 }
@@ -394,8 +405,34 @@ pub fn run_model_test(store: &Mutex<Store>, runner: &dyn ModelRunner, a: &Assign
 
 // --------------------------------------------------------------- commands --
 
-fn text<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str, String> {
+pub(crate) fn text<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str, String> {
     o.get(k).and_then(Value::as_str).ok_or_else(|| format!("{k} must be a string"))
+}
+/// An optional true/false: absent or null is `default`, any other type is an error naming the field.
+pub(crate) fn opt_flag(o: &serde_json::Map<String, Value>, k: &str, default: bool) -> Result<bool, String> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| format!("{k} must be true or false")),
+    }
+}
+/// An optional text: absent or null is empty, any other type is an error naming the field.
+pub(crate) fn opt_text<'a>(o: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str, String> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(""),
+        Some(v) => v.as_str().ok_or_else(|| format!("{k} must be a string")),
+    }
+}
+/// A list of absolute media paths, each a string (none dropped silently).
+fn media_paths(o: &serde_json::Map<String, Value>) -> Result<Vec<String>, String> {
+    let list: Vec<String> = match o.get("media") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_owned).ok_or("media must be a list of absolute paths (text).")).collect::<Result<_, _>>()?,
+        Some(_) => return Err("media must be a list of absolute paths.".into()),
+    };
+    if list.len() > MAX_MEDIA || list.iter().any(|m| !m.starts_with('/') || m.len() > 1024 || m.chars().any(char::is_control)) {
+        return Err(format!("Media must be at most {MAX_MEDIA} absolute paths."));
+    }
+    Ok(list)
 }
 fn int(o: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
     o.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
@@ -562,7 +599,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 74] = [
+pub(crate) const OURS: [&str; 76] = [
     "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
     "models.get", "models.set", "models.set_key", "models.clear_key", "models.test", "models.suggest", "template.create", "template.list", "template.get",
     "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
@@ -573,8 +610,58 @@ pub(crate) const OURS: [&str; 74] = [
     "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
-"photos.create", "publish.photos", "publish.photos_status",
+"photos.create", "publish.photos", "publish.photos_status", "agent.confirm", "agent.cancel",
 ];
+
+/// A `publish.photos` request, every field read with its type checked (a wrong one is an error naming it).
+pub(crate) struct PhotoRequest {
+    pub account: i64,
+    pub paths: Vec<std::path::PathBuf>,
+    pub title: String,
+    pub description: String,
+    pub privacy: String,
+    pub cover: usize,
+    pub consent: crate::tiktok_photo::Consent,
+}
+
+pub(crate) fn photo_request(store: &Shared, ws: i64, o: &serde_json::Map<String, Value>) -> Result<PhotoRequest, String> {
+    only(o, &["account_id", "photos", "title", "description", "privacy_level", "cover_index", "disable_comment", "auto_add_music", "brand_content_toggle", "brand_organic_toggle", "ai_label"])?;
+    let account = int(o, "account_id")?;
+    if !lock(store).is_linked(ws, account).map_err(|e| e.to_string())? {
+        return Err("There is no such account.".into());
+    }
+    let rels: Vec<&str> = o.get("photos").and_then(Value::as_array).ok_or("photos must be a list of library photo paths")?
+        .iter().map(|v| v.as_str().ok_or("photos must be a list of library photo paths")).collect::<Result<_, _>>()?;
+    let (library, _) = crate::still::workspace_dirs(store, ws)?;
+    let paths = rels.iter().map(|r| crate::still::library_photo(&library, r)).collect::<Result<Vec<_>, _>>()?;
+    let consent = crate::tiktok_photo::Consent {
+        disable_comment: opt_flag(o, "disable_comment", false)?,
+        auto_add_music: opt_flag(o, "auto_add_music", false)?,
+        brand_content_toggle: opt_flag(o, "brand_content_toggle", false)?,
+        brand_organic_toggle: opt_flag(o, "brand_organic_toggle", false)?,
+        // Like videos: AI-generated content is labelled unless the owner turns it off.
+        ai_label: opt_flag(o, "ai_label", true)?,
+    };
+    let cover = o.get("cover_index").map_or(Ok(0), |v| v.as_u64().map(|n| n as usize).ok_or("cover_index must be a non-negative integer"))?;
+    Ok(PhotoRequest {
+        account,
+        paths,
+        title: opt_text(o, "title")?.to_owned(),
+        description: opt_text(o, "description")?.to_owned(),
+        privacy: text(o, "privacy_level")?.to_owned(),
+        cover,
+        consent,
+    })
+}
+
+/// Everything `publish.photos` refuses before it sends anything, without sending: `(account id, photos, privacy)`.
+pub(crate) fn check_publish_photos(store: &Shared, ws: i64, o: &serde_json::Map<String, Value>) -> Result<(i64, usize, String), String> {
+    let mut o = o.clone();
+    o.remove("workspace"); // the chat's workspace is `ws`
+    let r = photo_request(store, ws, &o)?;
+    crate::tiktok_photo::check(store, r.account, &r.paths, &r.title, &r.description, &r.privacy, r.cover, &r.consent)?;
+    Ok((r.account, r.paths.len(), r.privacy))
+}
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
@@ -732,10 +819,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 if notes.chars().count() > MAX_NOTES {
                     return Err(format!("The notes must be at most {MAX_NOTES} characters."));
                 }
-                let media: Vec<String> = o.get("media").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-                if media.len() > MAX_MEDIA || media.iter().any(|m| !m.starts_with('/') || m.len() > 1024 || m.chars().any(char::is_control)) {
-                    return Err(format!("Media must be at most {MAX_MEDIA} absolute paths."));
-                }
+                let media = media_paths(o)?;
                 let id = lock(store).create_template(ws, name, notes, &media, clock()).map_err(|e| e.to_string())?;
                 Ok(json!({"id": id}))
             }
@@ -775,7 +859,10 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "variants.generate" => {
                 only(o, &["template_id", "count"])?;
                 let id = int(o, "template_id")?;
-                let count = o.get("count").and_then(Value::as_u64).unwrap_or(3);
+                let count = match o.get("count") {
+                    None | Some(Value::Null) => 3,
+                    Some(v) => v.as_u64().ok_or("count must be an integer")?,
+                };
                 if !(1..=MAX_VARIANTS).contains(&count) {
                     return Err(format!("count must be 1-{MAX_VARIANTS}."));
                 }
@@ -1110,15 +1197,14 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             }
             "slot.publish" => {
                 only(o, &["id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"])?;
-                let flag = |k: &str, d: bool| o.get(k).and_then(Value::as_bool).unwrap_or(d);
                 let opts = pusher_core::tiktok::PostOptions {
                     privacy_level: text(o, "privacy_level")?.to_owned(),
-                    caption: o.get("caption").and_then(Value::as_str).unwrap_or("").to_owned(),
-                    disable_comment: flag("disable_comment", false),
-                    disable_duet: flag("disable_duet", false),
-                    disable_stitch: flag("disable_stitch", false),
+                    caption: opt_text(o, "caption")?.to_owned(),
+                    disable_comment: opt_flag(o, "disable_comment", false)?,
+                    disable_duet: opt_flag(o, "disable_duet", false)?,
+                    disable_stitch: opt_flag(o, "disable_stitch", false)?,
                     // The definition requires AI-generated content to be labelled; the owner may turn it off.
-                    ai_label: flag("ai_label", true),
+                    ai_label: opt_flag(o, "ai_label", true)?,
                 };
                 mine(store, ws, Owned::Slot, int(o, "id")?, "There is no such slot.")?;
                 Ok(json!({"publish": crate::publish::start(store, int(o, "id")?, opts, clock())?}))
@@ -1186,27 +1272,16 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({"photos": rel, "paths": files, "folder": folder, "model": a.model, "size": size, "format": format}))
             }
             "publish.photos" => {
-                only(o, &["account_id", "photos", "title", "description", "privacy_level", "cover_index", "disable_comment", "auto_add_music", "brand_content_toggle", "brand_organic_toggle", "ai_label"])?;
-                let account = int(o, "account_id")?;
-                if !lock(store).is_linked(ws, account).map_err(|e| e.to_string())? {
-                    return Err("There is no such account.".into());
-                }
-                let rels: Vec<&str> = o.get("photos").and_then(Value::as_array).ok_or("photos must be a list of library photo paths")?
-                    .iter().map(|v| v.as_str().ok_or("photos must be a list of library photo paths")).collect::<Result<_, _>>()?;
-                let (library, _) = crate::still::workspace_dirs(store, ws)?;
-                let paths = rels.iter().map(|r| crate::still::library_photo(&library, r)).collect::<Result<Vec<_>, _>>()?;
-                let opt = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
-                let flag = |k: &str, d: bool| o.get(k).and_then(Value::as_bool).unwrap_or(d);
-                let consent = crate::tiktok_photo::Consent {
-                    disable_comment: flag("disable_comment", false),
-                    auto_add_music: flag("auto_add_music", false),
-                    brand_content_toggle: flag("brand_content_toggle", false),
-                    brand_organic_toggle: flag("brand_organic_toggle", false),
-                    // Like videos: AI-generated content is labelled unless the owner turns it off.
-                    ai_label: flag("ai_label", true),
-                };
-                let cover = o.get("cover_index").map_or(Ok(0), |v| v.as_u64().map(|n| n as usize).ok_or("cover_index must be a non-negative integer"))?;
-                crate::tiktok_photo::start(store, ws, account, paths, opt("title"), opt("description"), text(o, "privacy_level")?, cover, consent)
+                let req = photo_request(store, ws, o)?;
+                crate::tiktok_photo::start(store, ws, req.account, req.paths, &req.title, &req.description, &req.privacy, req.cover, req.consent)
+            }
+            "agent.confirm" => {
+                only(o, &["id"])?;
+                crate::agent_commands::confirm(store, runner, ws, text(o, "id")?)
+            }
+            "agent.cancel" => {
+                only(o, &["id"])?;
+                crate::agent_commands::cancel(store, ws, text(o, "id")?)
             }
             "publish.photos_status" => {
                 only(o, &["job"])?;

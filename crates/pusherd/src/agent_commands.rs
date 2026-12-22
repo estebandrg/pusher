@@ -3,20 +3,26 @@
 //! `control::handle`), with the chat's workspace forced.
 //!
 //! One table, [`COMMANDS`], says what is allowed, how the workspace is forced, which commands
-//! only run when the owner's message asks for them, which are long, and how the prompt documents
-//! them. A new daemon command is added here and nowhere else; `every_daemon_command_is_allowed_or_denied`
+//! only prepare an action the owner confirms with a button (never the model), which are long, and
+//! how the prompt documents them. A new daemon command is added here and nowhere else; `every_daemon_command_is_allowed_or_denied`
 //! fails until it is. What is not allowed is in [`DENIED`], each with its reason.
 
 use crate::agent::{Ctx, Fail, Out};
 use crate::flow;
+use crate::store::Owned;
+use pusher_core::models::{Provider, Role};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long the loop waits for one long command before it reports the step as still going.
 pub(crate) const DEFAULT_LONG_WAIT_SECS: u64 = 900;
 pub(crate) static LONG_WAIT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_LONG_WAIT_SECS);
+/// How long a pending confirmation waits for the owner.
+pub(crate) const DEFAULT_PENDING_TTL_SECS: i64 = 30 * 60;
+pub(crate) static PENDING_TTL_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(DEFAULT_PENDING_TTL_SECS);
 const MAX_PATHS: usize = 50;
 
 /// How the chat's workspace reaches the command.
@@ -32,123 +38,115 @@ pub(crate) enum Scope {
     OwnWorkspace,
 }
 
-/// What the owner's message must ask for before the command runs.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Gate {
-    Open,
-    /// Emptying the trash for good.
-    Trash,
-    /// Anything that posts outside Pusher.
-    Publish,
-    /// Removing, cancelling or unlinking something.
-    Remove,
-}
-
 pub(crate) struct Cmd {
     pub name: &'static str,
     pub scope: Scope,
-    pub gate: Gate,
+    /// Only prepared by the agent: the owner's click on a card in the chat runs it.
+    pub confirm: bool,
     /// Runs for minutes: the loop waits on a thread and shows progress.
     pub long: bool,
     pub args: &'static str,
     pub result: &'static str,
 }
 
-const fn c(name: &'static str, scope: Scope, gate: Gate, long: bool, args: &'static str, result: &'static str) -> Cmd {
-    Cmd { name, scope, gate, long, args, result }
+const fn c(name: &'static str, scope: Scope, confirm: bool, long: bool, args: &'static str, result: &'static str) -> Cmd {
+    Cmd { name, scope, confirm, long, args, result }
 }
 
-use Gate::{Open, Publish, Remove, Trash};
+/// Runs when the model calls it.
+const NOW: bool = false;
+/// Waits for the owner's confirmation.
+const ASK: bool = true;
 use Scope::{Global, OwnId, OwnWorkspace, Ws};
 
 /// Every command the agent may run.
 pub(crate) const COMMANDS: &[Cmd] = &[
     // --- the media library: folders, rename, move, trash ---
-    c("library.list", Ws, Open, false, "{}", "{folders:[{path,name}], media:[{path,name,kind:image|video|audio,size}]} (paths relative to the library)"),
-    c("library.create_folder", Ws, Open, false, "{parent?: \"\" or a folder path, name}", "{path}"),
-    c("library.rename", Ws, Open, false, "{path, name}", "{path, renamed}"),
-    c("library.move", Ws, Open, false, "{path, to: destination folder path, \"\" is the library root}", "{path}"),
-    c("library.delete", Ws, Open, false, "{path}: a file or a folder goes to the trash, recoverable", "{trashed:{id,original,deleted_at,kind}}"),
-    c("library.trash_list", Ws, Open, false, "{}", "{items:[{id,original,deleted_at,kind}]}"),
-    c("library.restore", Ws, Open, false, "{id: a trash id}", "{path}"),
-    c("library.empty_trash", Ws, Trash, false, "{}: deletes the trash for good", "{removed}"),
+    c("library.list", Ws, NOW, false, "{}", "{folders:[{path,name}], media:[{path,name,kind:image|video|audio,size}]} (paths relative to the library)"),
+    c("library.create_folder", Ws, NOW, false, "{parent?: \"\" or a folder path, name}", "{path}"),
+    c("library.rename", Ws, NOW, false, "{path, name}", "{path, renamed}"),
+    c("library.move", Ws, NOW, false, "{path, to: destination folder path, \"\" is the library root}", "{path}"),
+    c("library.delete", Ws, NOW, false, "{path}: a file or a folder goes to the trash, recoverable", "{trashed:{id,original,deleted_at,kind}}"),
+    c("library.trash_list", Ws, NOW, false, "{}", "{items:[{id,original,deleted_at,kind}]}"),
+    c("library.restore", Ws, NOW, false, "{id: a trash id}", "{path}"),
+    c("library.empty_trash", Ws, ASK, false, "{}: deletes the trash for good", "{removed}"),
     // --- photos and stills ---
-    c("photos.create", Ws, Open, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, multiples of 16), quality?: low|medium|high|auto, format?: png|jpeg|webp (png)}: OpenAI image model of the Photos creator role", "{photos:[library paths], paths:[files], folder, model, size, format}"),
-    c("still.render", Ws, Open, true, "{html | template_id | variant_id (one of them), text?, photos?: [library photo paths], size?: \"1080x1920\" | width+height, format?: jpeg|png|webp (jpeg), folder: library folder, name?}", "{path, width, height, format}"),
-    c("still.render_variants", Ws, Open, true, "{template_id, variant_ids?: [ids] (all not discarded), size?|width+height, format?, folder}", "{photos:[{variant_id,path,width,height,format}]}"),
-    c("photo_template.create", Ws, Open, false, "{name, notes?, folder?: library folder | photos?: [library photo paths], count, html?: page with {{photo1}}…, gap?, background?, text_position?, width?, height?}", "{id, photos, count}"),
-    c("photo_variant.add", Ws, Open, false, "{template_id, variants:[{title?, text}] | title?, text}", "{ids}"),
-    c("photo_variants.generate", Ws, Open, false, "{template_id, count (1-10), guidance?}: the Variant writer writes the texts", "{job}: follow with ai.job"),
+    c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, multiples of 16), quality?: low|medium|high|auto, format?: png|jpeg|webp (png)}: OpenAI image model of the Photos creator role", "{photos:[library paths], paths:[files], folder, model, size, format}"),
+    c("still.render", Ws, NOW, true, "{html | template_id | variant_id (one of them), text?, photos?: [library photo paths], size?: \"1080x1920\" | width+height, format?: jpeg|png|webp (jpeg), folder: library folder, name?}", "{path, width, height, format}"),
+    c("still.render_variants", Ws, NOW, true, "{template_id, variant_ids?: [ids] (all not discarded), size?|width+height, format?, folder}", "{photos:[{variant_id,path,width,height,format}]}"),
+    c("photo_template.create", Ws, NOW, false, "{name, notes?, folder?: library folder | photos?: [library photo paths], count, html?: page with {{photo1}}…, gap?, background?, text_position?, width?, height?}", "{id, photos, count}"),
+    c("photo_variant.add", Ws, NOW, false, "{template_id, variants:[{title?, text}] | title?, text}", "{ids}"),
+    c("photo_variants.generate", Ws, NOW, false, "{template_id, count (1-10), guidance?}: the Variant writer writes the texts", "{job}: follow with ai.job"),
     // --- TikTok photo posts ---
-    c("publish.photos", Ws, Publish, false, "{account_id, photos:[library JPEG/WebP paths, 1-35, in order], title?, description?, privacy_level (e.g. SELF_ONLY, PUBLIC_TO_EVERYONE), cover_index?, disable_comment?, auto_add_music?, brand_content_toggle?, brand_organic_toggle?, ai_label? (true)}: refused with what is missing when the account has no verified photo address", "{job}: follow with publish.photos_status"),
-    c("publish.photos_status", Ws, Open, false, "{job}", "{job, state: running|done|failed, error, publish_id, post_ids}"),
+    c("publish.photos", Ws, ASK, false, "{account_id, photos:[library JPEG/WebP paths, 1-35, in order], title?, description?, privacy_level (e.g. SELF_ONLY, PUBLIC_TO_EVERYONE), cover_index?, disable_comment?, auto_add_music?, brand_content_toggle?, brand_organic_toggle?, ai_label? (true)}: refused with what is missing when the account has no verified photo address", "{job}: follow with publish.photos_status"),
+    c("publish.photos_status", Ws, NOW, false, "{job}", "{job, state: running|done|failed, error, publish_id, post_ids}"),
     // --- templates, variants, schedule ---
-    c("template.create", Ws, Open, false, "{name, notes?, media?: [absolute paths]}", "{id}"),
-    c("template.list", Ws, Open, false, "{}", "{templates:[{id,name,notes,media,status,kind,analysis,photo}]}"),
-    c("template.get", Ws, Open, false, "{id}", "template"),
-    c("template.analyze", Ws, Open, false, "{id}", "{job}: follow with ai.job"),
-    c("variants.generate", Ws, Open, false, "{template_id, count (1-10)}", "{job}: follow with ai.job"),
-    c("variants.list", Ws, Open, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish,metrics}]}"),
-    c("variant.set_status", Ws, Open, false, "{id, status: draft|approved|discarded}", "{}"),
-    c("variant.schedule", Ws, Open, false, "{id, account_id, at: unix seconds, local_hour: 0-23, auto_publish?}", "{slot_id,…}"),
-    c("variant.unschedule", Ws, Open, false, "{id}", "{}"),
-    c("slots.overview", Ws, Open, false, "{from?, to?: unix seconds}", "{slots:[…]}"),
-    c("slot.set_auto_publish", Ws, Publish, false, "{id, auto_publish: {privacy_level, caption?, …} | null}", "{}"),
-    c("slot.publish", Ws, Publish, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?}: posts a rendered slot now", "{publish}"),
-    c("publish.status", Ws, Open, false, "{slot_id}", "{status,publish_id,privacy,error,retry}"),
-    c("slot.list", Ws, Open, false, "{from?, to?}", "{slots}"),
-    c("slot.get", Ws, Open, false, "{id}", "slot"),
-    c("slot.cancel", Ws, Remove, false, "{id}", "{}"),
-    c("slot.reschedule", Ws, Open, false, "{id, at, local_hour}", "{}"),
-    c("slot.mark_published", Ws, Open, false, "{id}: the owner confirms it was posted", "{}"),
+    c("template.create", Ws, NOW, false, "{name, notes?, media?: [absolute paths]}", "{id}"),
+    c("template.list", Ws, NOW, false, "{}", "{templates:[{id,name,notes,media,status,kind,analysis,photo}]}"),
+    c("template.get", Ws, NOW, false, "{id}", "template"),
+    c("template.analyze", Ws, NOW, false, "{id}", "{job}: follow with ai.job"),
+    c("variants.generate", Ws, NOW, false, "{template_id, count (1-10)}", "{job}: follow with ai.job"),
+    c("variants.list", Ws, NOW, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish,metrics}]}"),
+    c("variant.set_status", Ws, NOW, false, "{id, status: draft|approved|discarded}", "{}"),
+    c("variant.schedule", Ws, NOW, false, "{id, account_id, at: unix seconds, local_hour: 0-23, auto_publish?}", "{slot_id,…}"),
+    c("variant.unschedule", Ws, ASK, false, "{id}", "{}"),
+    c("slots.overview", Ws, NOW, false, "{from?, to?: unix seconds}", "{slots:[…]}"),
+    c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, …} | null}", "{}"),
+    c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?}: posts a rendered slot now", "{publish}"),
+    c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry}"),
+    c("slot.list", Ws, NOW, false, "{from?, to?}", "{slots}"),
+    c("slot.get", Ws, NOW, false, "{id}", "slot"),
+    c("slot.cancel", Ws, ASK, false, "{id}", "{}"),
+    c("slot.reschedule", Ws, NOW, false, "{id, at, local_hour}", "{}"),
+    c("slot.mark_published", Ws, ASK, false, "{id}: the owner confirms it was posted", "{}"),
     // --- campaigns and experiments ---
-    c("campaign.create", Ws, Open, false, "{name, template_id, accounts, times, every_days|weekdays, …} as the create_campaign tool", "{id}"),
-    c("campaign.list", Ws, Open, false, "{}", "{campaigns}"),
-    c("campaign.get", Ws, Open, false, "{id, limit?}", "campaign"),
-    c("campaign.update", Ws, Open, false, "{id, …fields to change}", "{}"),
-    c("campaign.pause", Ws, Open, false, "{id}", "{}"),
-    c("campaign.resume", Ws, Open, false, "{id}", "{}"),
-    c("campaign.remove", Ws, Remove, false, "{id}", "{}"),
-    c("campaign.preview", Ws, Open, false, "as campaign.create", "{plan}"),
-    c("experiment.create", Ws, Open, false, "as the create_experiment tool", "{id,posts}"),
-    c("experiment.preview", Ws, Open, false, "as the create_experiment tool", "{ok,posts,arms}"),
-    c("experiment.list", Ws, Open, false, "{}", "{experiments}"),
-    c("experiment.get", Ws, Open, false, "{id}", "experiment"),
-    c("experiment.cancel", Ws, Remove, false, "{id}", "{}"),
-    c("experiment.promote", Ws, Open, false, "{id, count?}", "{…}"),
+    c("campaign.create", Ws, NOW, false, "{name, template_id, accounts, times, every_days|weekdays, …} as the create_campaign tool", "{id}"),
+    c("campaign.list", Ws, NOW, false, "{}", "{campaigns}"),
+    c("campaign.get", Ws, NOW, false, "{id, limit?}", "campaign"),
+    c("campaign.update", Ws, NOW, false, "{id, …fields to change}", "{}"),
+    c("campaign.pause", Ws, NOW, false, "{id}", "{}"),
+    c("campaign.resume", Ws, NOW, false, "{id}", "{}"),
+    c("campaign.remove", Ws, ASK, false, "{id}", "{}"),
+    c("campaign.preview", Ws, NOW, false, "as campaign.create", "{plan}"),
+    c("experiment.create", Ws, NOW, false, "as the create_experiment tool", "{id,posts}"),
+    c("experiment.preview", Ws, NOW, false, "as the create_experiment tool", "{ok,posts,arms}"),
+    c("experiment.list", Ws, NOW, false, "{}", "{experiments}"),
+    c("experiment.get", Ws, NOW, false, "{id}", "experiment"),
+    c("experiment.cancel", Ws, ASK, false, "{id}", "{}"),
+    c("experiment.promote", Ws, NOW, false, "{id, count?}", "{…}"),
     // --- metrics, usage, board ---
-    c("metrics.post", Ws, Open, false, "{slot_id}", "report"),
-    c("metrics.overview", Ws, Open, false, "{since?: unix seconds}", "overview"),
-    c("usage.summary", Global, Open, false, "{since?}", "{rows}"),
-    c("usage.daily", Global, Open, false, "{since?, offset?}", "{rows}"),
-    c("board.get", Ws, Open, false, "{}", "{columns}"),
-    c("ai.job", Ws, Open, false, "{id}", "{id,kind,ref_id,state: queued|running|done|failed,error}"),
+    c("metrics.post", Ws, NOW, false, "{slot_id}", "report"),
+    c("metrics.overview", Ws, NOW, false, "{since?: unix seconds}", "overview"),
+    c("usage.summary", Global, NOW, false, "{since?}", "{rows}"),
+    c("usage.daily", Global, NOW, false, "{since?, offset?}", "{rows}"),
+    c("board.get", Ws, NOW, false, "{}", "{columns}"),
+    c("ai.job", Ws, NOW, false, "{id}", "{id,kind,ref_id,state: queued|running|done|failed,error}"),
     // --- accounts ---
-    c("account.add", Ws, Open, false, "{handle, note?, hue?, network?: tiktok|instagram|youtube}", "{id}"),
-    c("account.list", Ws, Open, false, "{}", "{accounts:[{id,handle,network,auth_state,readiness,…}]} (this workspace's)"),
-    c("account.update", Global, Open, false, "{id, note?, hue?}", "{}"),
-    c("account.remove", Global, Remove, false, "{id}", "{warning}"),
-    c("account.set_oauth", Global, Open, false, "{id, client_key, client_secret, redirect_uri? (Instagram), public_base_url?/public_port? (Instagram), photo_base_url?/photo_port? (TikTok photo posts: the https address verified in TikTok for Developers and the local port it forwards to; alone it changes only the address)}", "{}"),
-    c("account.clear_oauth", Global, Remove, false, "{id}", "{}"),
-    c("account.link_start", Global, Open, false, "{id, scopes?}", "{url,…}: the owner opens it"),
-    c("account.link_finish", Global, Open, false, "{id, url}", "{…}"),
-    c("account.link_status", Global, Open, false, "{id}", "{state,…}"),
-    c("account.link_cancel", Global, Open, false, "{id}", "{}"),
-    c("account.unlink", Global, Remove, false, "{id}", "{warning}"),
-    c("account.refresh_profile", Global, Open, false, "{id}", "{}"),
-    c("account.creator_info", Global, Open, false, "{id}", "{username,privacy_options,…}"),
-    c("network.list", Global, Open, false, "{}", "{networks}"),
+    c("account.add", Ws, NOW, false, "{handle, note?, hue?, network?: tiktok|instagram|youtube}", "{id}"),
+    c("account.list", Ws, NOW, false, "{}", "{accounts:[{id,handle,network,auth_state,readiness,…}]} (this workspace's)"),
+    c("account.update", Global, ASK, false, "{id, note?, hue?}", "{}"),
+    c("account.remove", Global, ASK, false, "{id}", "{warning}"),
+    c("account.set_oauth", Global, ASK, false, "{id, client_key, client_secret, redirect_uri? (Instagram), public_base_url?/public_port? (Instagram), photo_base_url?/photo_port? (TikTok photo posts: the https address verified in TikTok for Developers and the local port it forwards to; alone it changes only the address)}", "{}"),
+    c("account.clear_oauth", Global, ASK, false, "{id}", "{}"),
+    c("account.link_start", Global, ASK, false, "{id, scopes?}", "{url,…}: the owner opens it"),
+    c("account.link_finish", Global, ASK, false, "{id, url}", "{…}"),
+    c("account.link_status", Global, NOW, false, "{id}", "{state,…}"),
+    c("account.link_cancel", Global, NOW, false, "{id}", "{}"),
+    c("account.unlink", Global, ASK, false, "{id}", "{warning}"),
+    c("account.refresh_profile", Global, NOW, false, "{id}", "{}"),
+    c("account.creator_info", Global, NOW, false, "{id}", "{username,privacy_options,…}"),
+    c("network.list", Global, NOW, false, "{}", "{networks}"),
     // --- workspaces (this one) ---
-    c("workspace.list", Global, Open, false, "{}", "{workspaces}"),
-    c("workspace.get", OwnId, Open, false, "{}: this workspace", "workspace"),
-    c("workspace.rename", OwnId, Open, false, "{name}: this workspace", "{}"),
-    c("workspace.link_account", OwnWorkspace, Open, false, "{account}: to this workspace", "{}"),
-    c("workspace.unlink_account", OwnWorkspace, Remove, false, "{account}: from this workspace", "{}"),
+    c("workspace.list", Global, NOW, false, "{}", "{workspaces}"),
+    c("workspace.get", OwnId, NOW, false, "{}: this workspace", "workspace"),
+    c("workspace.rename", OwnId, NOW, false, "{name}: this workspace", "{}"),
+    c("workspace.link_account", OwnWorkspace, ASK, false, "{account}: to this workspace", "{}"),
+    c("workspace.unlink_account", OwnWorkspace, ASK, false, "{account}: from this workspace", "{}"),
     // --- models ---
-    c("models.get", Global, Open, false, "{}", "{assignments:[{role,provider,model}], has_key:{openai}, image_models}"),
-    c("models.set", Global, Open, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode|openai, model}", "{}"),
-    c("models.suggest", Global, Open, false, "{provider}", "{models}"),
-    c("models.test", Ws, Open, false, "{provider, model}", "{job}"),
+    c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], has_key:{openai}, image_models}"),
+    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode|openai, model}", "{}"),
+    c("models.suggest", Global, NOW, false, "{provider}", "{models}"),
+    c("models.test", Ws, ASK, false, "{provider, model}", "{job}"),
 ];
 
 /// What the agent cannot run, and why. Said to the model when it tries.
@@ -166,6 +164,8 @@ pub(crate) const DENIED: &[(&str, &str)] = &[
     ("slot.discard", "use slot.cancel"),
     ("slot.run_now", "use slot.reschedule"),
     ("rules.check", "variant.schedule applies the rules itself"),
+    ("agent.confirm", "only the owner confirms an action, with the button on its card"),
+    ("agent.cancel", "only the owner cancels an action, with the button on its card"),
     ("ping", "daemon control"),
     ("enqueue", "daemon control"),
     ("status", "daemon control"),
@@ -186,50 +186,340 @@ Combine commands, in as many rounds as you need, to do whatever the owner asks, 
 make photos, put them in a folder, build a template from a folder, write variants with their own text, render them as photos, post them, rename, move or delete media. \
 Paths in the library are relative to it (\"fitness-img/photo.png\"); results list real files that the owner sees as media in the card. \
 A command that fails returns its reason: fix it and try again, never give up on a request that some combination of commands can do. \
-Rules: delete always goes to the trash (library.delete) and can be restored (library.restore); library.empty_trash runs only when the owner's message asks to empty the trash; \
-publishing (publish.photos, slot.publish, auto_publish) runs only when the owner's message asks to post, and you say in your reply exactly what you posted and where; \
-removing or cancelling something (marked remove) runs only when the owner asks for it; TikTok posts need an explicit privacy_level, and only SELF_ONLY for an app that is not audited. \
+Rules: delete always goes to the trash (library.delete) and can be restored (library.restore). \
+Commands marked [needs the owner's confirmation] (publishing and auto_publish, emptying the trash, removing or cancelling, changing an account's keys or links, marking a post as published, changing models) do NOT run when you call them: \
+the daemon checks the arguments, shows the owner a card with what will happen and a Confirmar/Cancelar pair, and answers waiting for the owner's confirmation. Only the owner's click runs it; you cannot confirm or cancel, and it expires in 30 minutes. \
+Do not call it again: say in your reply exactly what is waiting and that the owner confirms it on the card. TikTok posts need an explicit privacy_level, and only SELF_ONLY for an app that is not audited. \
 If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. Not allowed: ",
     );
     out.push_str(&DENIED.iter().take(2).map(|(n, why)| format!("{n} ({why})")).collect::<Vec<_>>().join("; "));
     out.push_str(" and daemon control.\nCommands (args → result):\n");
     for cmd in COMMANDS {
-        let mark = match cmd.gate {
-            Gate::Open => "",
-            Gate::Trash => " [only when the owner asks to empty the trash]",
-            Gate::Publish => " [only when the owner asks to post]",
-            Gate::Remove => " [remove: only when the owner asks]",
-        };
+        let mark = if cmd.confirm { " [needs the owner's confirmation]" } else { "" };
         let long = if cmd.long { " [takes a while]" } else { "" };
         out.push_str(&format!("  · {} {} → {}{mark}{long}\n", cmd.name, cmd.args, cmd.result));
     }
     out
 }
 
-// ------------------------------------------------------------------ gates --
+// ---------------------------------------------------------------- pending --
 
-fn contains_any(message: &str, words: &[&str]) -> bool {
-    let m = message.to_lowercase();
-    words.iter().any(|w| m.contains(w))
+/// An action the model prepared and the owner has not decided on yet.
+struct Pending {
+    id: String,
+    store: usize,
+    ws: i64,
+    job: i64,
+    step: i64,
+    command: String,
+    body: String,
+    summary: String,
+    expires_at: i64,
+    /// waiting, confirmed, cancelled or expired.
+    state: &'static str,
 }
 
-/// Whether the owner's own message asks for what `gate` guards.
-pub(crate) fn asks(message: &str, gate: Gate) -> bool {
-    match gate {
-        Gate::Open => true,
-        Gate::Trash => contains_any(message, &["trash", "papelera", "vaci", "empty", "basura"]),
-        Gate::Publish => contains_any(message, &["tiktok", "publi", "sube", "subi", "subí", "upload", "post", "carrusel", "carousel", "instagram", "youtube", "envía", "envia", "send"]),
-        Gate::Remove => contains_any(message, &["delete", "remove", "elimin", "borr", "quita", "cancel", "unlink", "desvincul", "desconect", "disconnect"]),
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+const MAX_PENDING: usize = 200;
+const UNKNOWN: &str = "That confirmation is unknown or has expired. Ask the agent to prepare it again.";
+
+fn pending_list() -> std::sync::MutexGuard<'static, Vec<Pending>> {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn new_id() -> Result<String, String> {
+    Ok(crate::tiktok::random_bytes(16)?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether the arguments ask to post by themselves (`auto_publish` anything but absent, null or false).
+fn wants_auto_publish(args: &serde_json::Map<String, Value>) -> bool {
+    args.get("auto_publish").is_some_and(|v| !v.is_null() && *v != json!(false))
+}
+
+/// Keep what the owner still has to decide, and the last few decided ones (so a double click is told why).
+fn prune(list: &mut Vec<Pending>) {
+    if list.len() > MAX_PENDING {
+        let mut over = list.len() - MAX_PENDING;
+        list.retain(|p| {
+            let drop = over > 0 && p.state != "waiting";
+            if drop {
+                over -= 1;
+            }
+            !drop
+        });
     }
 }
 
-fn gate_text(gate: Gate) -> &'static str {
-    match gate {
-        Gate::Open => "",
-        Gate::Trash => "emptying the trash for good",
-        Gate::Publish => "posting",
-        Gate::Remove => "removing or cancelling",
+/// What the owner's card shows for step `step` of job `job`: waiting until it is decided or time runs out.
+pub(crate) fn pending_state(store: usize, id: &str) -> &'static str {
+    let mut list = pending_list();
+    match list.iter_mut().find(|p| p.id == id && p.store == store) {
+        None => "expired",
+        Some(p) => {
+            if p.state == "waiting" && crate::scheduler::unix_now() > p.expires_at {
+                p.state = "expired";
+            }
+            p.state
+        }
     }
+}
+
+/// Take a waiting action of this workspace for deciding. Expired, unknown, foreign and already decided ones are refused.
+fn take(store: &flow::Shared, ws: i64, id: &str, to: &'static str) -> Result<Pending, String> {
+    let key = crate::agent::store_key(store);
+    let mut list = pending_list();
+    let p = list.iter_mut().find(|p| p.id == id && p.store == key && p.ws == ws).ok_or(UNKNOWN)?;
+    if p.state == "waiting" && crate::scheduler::unix_now() > p.expires_at {
+        p.state = "expired";
+        let (job, step) = (p.job, p.step);
+        drop(list);
+        crate::agent::patch_step(key, job, step, |s| s["data"]["pending"]["state"] = json!("expired"));
+        return Err("That confirmation expired. Ask the agent to prepare it again.".into());
+    }
+    if p.state != "waiting" {
+        return Err(format!("That action was already {}.", p.state));
+    }
+    p.state = to;
+    let taken = Pending { id: p.id.clone(), store: p.store, ws: p.ws, job: p.job, step: p.step, command: p.command.clone(), body: std::mem::take(&mut p.body), summary: p.summary.clone(), expires_at: p.expires_at, state: to };
+    Ok(taken)
+}
+
+/// `agent.confirm`: the owner's click. Runs the action once.
+pub(crate) fn confirm(store: &flow::Shared, runner: &flow::Runner, ws: i64, id: &str) -> Result<Value, String> {
+    let p = take(store, ws, id, "confirmed")?;
+    let outcome = call_once(store, runner, &p.command, &p.body).map_err(|e| redact(&e));
+    let key = crate::agent::store_key(store);
+    match &outcome {
+        Ok(result) => {
+            let library = crate::still::workspace_dirs(store, ws).ok().map(|d| d.0);
+            let mut paths = Vec::new();
+            collect_paths(result, library.as_deref(), &mut paths);
+            let (result, detail) = (result.clone(), format!("Confirmed: {}", p.summary));
+            crate::agent::patch_step(key, p.job, p.step, move |s| {
+                s["data"]["pending"]["state"] = json!("confirmed");
+                s["data"]["result"] = result;
+                s["data"]["paths"] = json!(paths);
+                s["status"] = json!("done");
+                s["detail"] = json!(detail);
+            });
+        }
+        Err(e) => {
+            let (e, detail) = (e.clone(), format!("Confirmed, but it failed: {e}"));
+            crate::agent::patch_step(key, p.job, p.step, move |s| {
+                s["data"]["pending"]["state"] = json!("confirmed");
+                s["data"]["pending"]["error"] = json!(e);
+                s["status"] = json!("failed");
+                s["detail"] = json!(detail);
+            });
+        }
+    }
+    outcome.map(|result| json!({"state": "confirmed", "result": result}))
+}
+
+/// `agent.cancel`: the owner drops the action; nothing runs.
+pub(crate) fn cancel(store: &flow::Shared, ws: i64, id: &str) -> Result<Value, String> {
+    let p = take(store, ws, id, "cancelled")?;
+    let detail = format!("Cancelled: {}", p.summary);
+    crate::agent::patch_step(crate::agent::store_key(store), p.job, p.step, move |s| {
+        s["data"]["pending"]["state"] = json!("cancelled");
+        s["detail"] = json!(detail);
+    });
+    Ok(json!({"state": "cancelled"}))
+}
+
+/// The saved OpenAI key never leaves in a message.
+fn redact(text: &str) -> String {
+    flow::data_dir().map_or_else(|_| text.to_owned(), |d| crate::openai::redact(&d, text))
+}
+
+/// Keep an action for the owner: the card shows `summary`, the click runs `command` with `body`.
+fn prepare_pending(ctx: &Ctx, step: i64, command: &str, body: String, summary: String) -> Out {
+    let now = crate::scheduler::unix_now();
+    let expires_at = now.saturating_add(PENDING_TTL_SECS.load(Ordering::Relaxed));
+    let id = new_id()?;
+    {
+        let mut list = pending_list();
+        list.push(Pending { id: id.clone(), store: crate::agent::store_key(&ctx.store), ws: ctx.ws, job: ctx.job, step, command: command.to_owned(), body, summary: summary.clone(), expires_at, state: "waiting" });
+        prune(&mut list);
+    }
+    Ok((
+        Some(format!("{summary}: waiting for the owner's confirmation")),
+        json!({
+            "command": command, "paths": [],
+            "pending": {"id": id, "summary": summary, "state": "waiting", "expires_at": expires_at},
+            "result": {"status": "waiting for the owner's confirmation", "summary": summary, "note": "Nothing was done. The owner confirms or cancels on the card in the chat; you cannot. Say in your reply what is waiting."},
+        }),
+    ))
+}
+
+/// What the model is told about a step: the same data without the id the owner's click carries.
+pub(crate) fn for_the_model(data: &Value) -> Value {
+    let mut shown = data.clone();
+    if let Some(p) = shown.get_mut("pending").and_then(Value::as_object_mut) {
+        p.remove("id");
+    }
+    shown
+}
+
+/// The summaries of what is still waiting for the owner in a run.
+pub(crate) fn waiting_summaries(steps: &[Value]) -> Vec<String> {
+    steps.iter().filter(|s| s["data"]["pending"]["state"] == "waiting").filter_map(|s| s["data"]["pending"]["summary"].as_str().map(str::to_owned)).collect()
+}
+
+// -------------------------------------------------------------- validation --
+
+fn as_i64(args: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
+    args.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
+}
+
+/// The fields each gated command takes (besides the workspace the daemon puts), so a typo is refused before the owner is asked.
+fn fields(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "library.empty_trash" => &["workspace"],
+        "models.test" => &["workspace", "provider", "model"],
+        "slot.cancel" | "slot.mark_published" | "campaign.remove" | "experiment.cancel" | "variant.unschedule" => &["workspace", "id"],
+        "slot.set_auto_publish" => &["workspace", "id", "auto_publish"],
+        "slot.publish" => &["workspace", "id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"],
+        "account.remove" | "account.clear_oauth" | "account.unlink" => &["id"],
+        "account.update" => &["id", "note", "hue"],
+        "account.link_start" => &["id", "scopes"],
+        "account.link_finish" => &["id", "url"],
+        "account.set_oauth" => &["id", "client_key", "client_secret", "redirect_uri", "public_base_url", "public_port", "photo_base_url", "photo_port"],
+        "workspace.link_account" | "workspace.unlink_account" => &["workspace", "account"],
+        "models.set" => &["role", "provider", "model"],
+        _ => return None,
+    })
+}
+
+fn account_of(ctx: &Ctx, id: i64) -> Result<crate::store::Account, String> {
+    lock_store(ctx).get_account(id).map_err(|e| e.to_string())?.ok_or_else(|| "There is no such account.".to_owned())
+}
+
+fn lock_store(ctx: &Ctx) -> std::sync::MutexGuard<'_, crate::store::Store> {
+    flow::lock(&ctx.store)
+}
+
+/// An account command only touches this chat's workspace's accounts.
+fn check_account(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let key = match name {
+        "account.add" | "account.list" => return Ok(()),
+        n if n.starts_with("account.") => "id",
+        "workspace.unlink_account" => "account",
+        _ => return Ok(()),
+    };
+    let account = account_of(ctx, as_i64(args, key)?)?;
+    if lock_store(ctx).is_linked(ctx.ws, account.id).map_err(|e| e.to_string())? {
+        Ok(())
+    } else {
+        Err(format!("{} is not linked to this workspace.", account.handle))
+    }
+}
+
+/// Validate a gated action as far as it can be without running it, and say in human words what it will do.
+fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+    if let Some(allowed) = fields(name) {
+        if let Some(k) = args.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(format!("unknown field {k:?}"));
+        }
+    }
+    let handle = |key: &str| -> Result<String, String> { Ok(account_of(ctx, as_i64(args, key)?)?.handle) };
+    let owned = |kind: Owned, key: &str, missing: &str| -> Result<i64, String> {
+        let id = as_i64(args, key)?;
+        flow::mine(&ctx.store, ctx.ws, kind, id, missing)?;
+        Ok(id)
+    };
+    let auto = |v: &Value| -> Result<(), String> {
+        if v.is_object() { flow::parse_auto_publish(v).map(|_| ()) } else if v.is_boolean() { Ok(()) } else { Err("auto_publish must be an object or true/false".into()) }
+    };
+    if let Some(v) = args.get("auto_publish").filter(|v| !v.is_null()) {
+        auto(v)?;
+    }
+    Ok(match name {
+        "library.empty_trash" => {
+            let (library, _) = crate::still::workspace_dirs(&ctx.store, ctx.ws)?;
+            let n = crate::library::handle(&library, "trash_list", &json!({}))?["items"].as_array().map_or(0, Vec::len);
+            format!("Delete the {n} item(s) in the library trash for good; they cannot be restored afterwards")
+        }
+        "publish.photos" => {
+            let (account, photos, privacy) = flow::check_publish_photos(&ctx.store, ctx.ws, args)?;
+            let title = args.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(|t| format!(" titled “{}”", t.chars().take(60).collect::<String>())).unwrap_or_default();
+            format!("Post {photos} photo(s) as a TikTok carousel{title} on {} with privacy {privacy}", account_of(ctx, account)?.handle)
+        }
+        "slot.publish" => {
+            let id = owned(Owned::Slot, "id", "There is no such slot.")?;
+            let privacy = flow::text(args, "privacy_level")?;
+            for k in ["disable_comment", "disable_duet", "disable_stitch", "ai_label"] {
+                flow::opt_flag(args, k, false)?;
+            }
+            flow::opt_text(args, "caption")?;
+            format!("Post slot #{id} on its account now with privacy {privacy}")
+        }
+        "slot.set_auto_publish" => {
+            let id = owned(Owned::Slot, "id", "There is no such slot.")?;
+            match args.get("auto_publish") {
+                None => return Err("auto_publish must be an object or null".into()),
+                Some(Value::Null) => format!("Stop slot #{id} from posting by itself"),
+                Some(_) => format!("Let slot #{id} post by itself when it is due"),
+            }
+        }
+        "slot.cancel" => format!("Cancel slot #{}", owned(Owned::Slot, "id", "There is no such slot.")?),
+        "slot.mark_published" => format!("Mark slot #{} as already posted", owned(Owned::Slot, "id", "There is no such slot.")?),
+        "variant.unschedule" => format!("Unschedule variant #{} and cancel its slot", owned(Owned::Variant, "id", "There is no such variant.")?),
+        "campaign.remove" => format!("Remove campaign #{}", owned(Owned::Campaign, "id", "There is no such campaign.")?),
+        "experiment.cancel" => format!("Cancel experiment #{}", owned(Owned::Experiment, "id", "There is no such experiment.")?),
+        "account.remove" => format!("Remove account {} and its saved keys", handle("id")?),
+        "account.clear_oauth" => format!("Delete the saved app keys of {}", handle("id")?),
+        "account.unlink" => format!("Unlink {} from its network", handle("id")?),
+        "account.update" => format!("Change the note or colour of {}", handle("id")?),
+        "account.link_start" => format!("Start linking {} to its network (it gives the owner a web address to open)", handle("id")?),
+        "account.link_finish" => {
+            flow::text(args, "url")?;
+            format!("Finish linking {} with the address the owner pasted", handle("id")?)
+        }
+        "account.set_oauth" => format!("Save new app keys (and addresses) for {}", handle("id")?),
+        "workspace.link_account" => format!("Link {} to this workspace", handle("account")?),
+        "workspace.unlink_account" => format!("Unlink {} from this workspace", handle("account")?),
+        "models.set" => {
+            let role = Role::parse(flow::text(args, "role")?).ok_or("unknown role")?;
+            let provider = Provider::parse(flow::text(args, "provider")?).ok_or("unknown provider")?;
+            let model = flow::text(args, "model")?.trim().to_owned();
+            pusher_core::models::valid_assignment(role, provider, &model)?;
+            format!("Assign {model} ({}) to the {} role", provider.as_str(), role.label())
+        }
+        "models.test" => {
+            let provider = Provider::parse(flow::text(args, "provider")?).ok_or("unknown provider")?;
+            let model = flow::text(args, "model")?.trim().to_owned();
+            if !provider.is_cli() {
+                return Err("OpenAI is not a model CLI; the Photos creator is checked when it makes photos.".into());
+            }
+            pusher_core::models::valid_model(&model)?;
+            format!("Run a connection test of {model} ({})", provider.as_str())
+        }
+        other => format!("Run {other}{}", if wants_auto_publish(args) { " with automatic posting on, so it posts by itself" } else { "" }),
+    })
+}
+
+// ------------------------------------------------------------------ media --
+
+/// The files a template may take: inside this workspace's library, or attached by the owner to this message
+/// (or made by this run's video renders). Anything else on the computer is refused, links included.
+pub(crate) fn check_media(ctx: &Ctx, media: &[String]) -> Result<Vec<String>, String> {
+    let (library, _) = crate::still::workspace_dirs(&ctx.store, ctx.ws)?;
+    let library = std::fs::canonicalize(&library).unwrap_or(library);
+    let attached: Vec<PathBuf> = ctx.media.iter().filter_map(|m| std::fs::canonicalize(m).ok()).collect();
+    let renders = std::fs::canonicalize(&ctx.renders_dir).ok();
+    let mut out = Vec::new();
+    for m in media {
+        let outside = || format!("{m} is not in the media library and not attached to this message by the owner.");
+        let path = if m.starts_with('/') { PathBuf::from(m) } else { library.join(m) };
+        let real = std::fs::canonicalize(&path).map_err(|_| format!("{m} was not found."))?;
+        let made_here = renders.as_ref().is_some_and(|r| real.parent() == Some(r.as_path()) && real.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("agent-{}-", ctx.job))));
+        if !(real.starts_with(&library) || attached.contains(&real) || made_here) || !real.is_file() {
+            return Err(outside());
+        }
+        out.push(real.to_string_lossy().into_owned());
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------- call --
@@ -323,16 +613,6 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     let Some(cmd) = find(&name) else {
         return Err(format!("Unknown command {name:?}. Use one of the commands listed under the pusher tool in the prompt (for example library.list, photos.create, still.render, publish.photos).").into());
     };
-    if cmd.gate != Gate::Open && !asks(&ctx.message, cmd.gate) {
-        return Err(format!(
-            "{name} is not run now: it means {} and the owner's message did not ask for that. Say in your reply what you would do and ask the owner to confirm.",
-            gate_text(cmd.gate)
-        )
-        .into());
-    }
-    if args.get("auto_publish").is_some_and(|v| !v.is_null() && *v != json!(false)) && !asks(&ctx.message, Gate::Publish) {
-        return Err("auto_publish means posting without the owner pressing a button, and the owner's message did not ask to post. Leave it out and say what you would do.".into());
-    }
     match cmd.scope {
         Ws => {
             args.insert("workspace".into(), json!(ctx.ws));
@@ -347,9 +627,23 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
             args.insert("workspace".into(), json!(ctx.ws));
         }
     }
+    check_account(ctx, &name, &args)?;
+    if name == "template.create" {
+        if let Some(media) = args.get("media").filter(|m| !m.is_null()) {
+            let list: Vec<String> = media.as_array().ok_or("media must be a list of files")?.iter().map(|v| v.as_str().map(str::to_owned).ok_or("media must be a list of text paths")).collect::<Result<_, _>>()?;
+            args.insert("media".into(), json!(check_media(ctx, &list)?));
+        }
+    }
+    if cmd.confirm || wants_auto_publish(&args) {
+        let summary = summarize(ctx, &name, &args)?;
+        return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
+    }
     let body = Value::Object(args).to_string();
     let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner, &name, &body) };
-    let result = done.map_err(|e| Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) })?;
+    let result = done.map_err(|e| {
+        let e = redact(&e);
+        Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) }
+    })?;
     let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).ok().map(|d| d.0);
     let mut paths = Vec::new();
     collect_paths(&result, library.as_deref(), &mut paths);
@@ -380,12 +674,5 @@ mod tests {
             let slot = c.name.starts_with("slot.") && !flow::OURS.contains(&c.name);
             assert!(slot || flow::OURS.contains(&c.name) || crate::still::OURS.contains(&c.name) || net.contains(&c.name), "{} is not a daemon command", c.name);
         }
-    }
-
-    #[test]
-    fn intent_words_are_read_from_the_owners_message() {
-        assert!(asks("vacía la papelera", Gate::Trash) && !asks("borra la foto uno", Gate::Trash));
-        assert!(asks("sube a tiktok el carrusel", Gate::Publish) && !asks("creame 3 imagenes", Gate::Publish));
-        assert!(asks("elimina la cuenta", Gate::Remove) && !asks("hola", Gate::Remove));
     }
 }

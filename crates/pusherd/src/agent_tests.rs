@@ -78,13 +78,18 @@ fn pause_and_resume_change_the_campaigns_state() {
     let s = store();
     let base = scratch("pause");
     let (t, _, accs) = world(&s, &base, 1, 1);
-    let args = json!({"name": "Daily", "template_id": t, "accounts": accs, "times": ["09:00", "18:00"], "weekdays": ["mon", "wed"], "auto_publish": true});
-    let (c, st, _) = run_one(&s, &base, vec![("create_campaign", args), ("pause_campaign", json!({"campaign_id": 1}))]);
+    let args = json!({"name": "Daily", "template_id": t, "accounts": accs, "times": ["09:00", "18:00"], "weekdays": ["mon", "wed"]});
+    let (c, st, _) = run_one(&s, &base, vec![("create_campaign", args.clone()), ("pause_campaign", json!({"campaign_id": 1}))]);
     assert_eq!(st[0]["data"]["facts"][0], "Mon, Wed at 09:00, 18:00");
-    assert!(st[0]["data"]["facts"].as_array().unwrap().iter().any(|f| f == "Posts automatically"), "auto_publish: true is the private consent");
+    assert!(!st[0]["data"]["facts"].as_array().unwrap().iter().any(|f| f == "Posts automatically"), "a campaign made by the agent does not post by itself");
     assert_eq!((st[1]["status"].as_str(), st[1]["data"]["state"].as_str(), st[1]["data"]["badge"].as_str()), (Some("done"), Some("paused"), Some("Paused")));
     let get = |s: &Shared| crate::campaigns::command(s, DEFAULT_WORKSPACE, "campaign.get", json!({"id": 1}).as_object().unwrap(), (c.now)()).unwrap();
-    assert_eq!((get(&s)["state"].as_str(), get(&s)["auto_publish"]["privacy_level"].as_str()), (Some("paused"), Some("SELF_ONLY")));
+    assert_eq!((get(&s)["state"].as_str(), get(&s)["auto_publish"].is_null()), (Some("paused"), true));
+    // auto_publish is a way of posting: the dedicated tool sends it to the pusher tool, where the owner confirms it.
+    let mut auto = args;
+    auto["auto_publish"] = json!(true);
+    let (_, st, _) = run_one(&s, &base, vec![("create_campaign", auto)]);
+    assert!(st[0]["status"] == "failed" && st[0]["detail"].as_str().unwrap().contains("pusher tool"), "{}", st[0]);
     let (_, st, _) = run_one(&s, &base, vec![("resume_campaign", json!({"campaign_id": 1})), ("resume_campaign", json!({"campaign_id": 1}))]);
     assert_eq!((st[0]["data"]["state"].as_str(), st[1]["status"].as_str()), (Some("active"), Some("done")), "idempotent");
     assert_eq!(get(&s)["state"], "active");

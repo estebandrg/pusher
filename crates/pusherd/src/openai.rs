@@ -44,6 +44,14 @@ pub fn has_key(data_dir: &Path) -> bool {
     std::fs::read_to_string(key_file(data_dir)).is_ok_and(|k| !k.trim().is_empty())
 }
 
+/// `text` without the saved key, wherever it appears: a message that may reach the chat goes through here.
+pub fn redact(data_dir: &Path, text: &str) -> String {
+    match read_key(data_dir) {
+        Ok(key) => text.replace(&key, "[key]"),
+        Err(_) => text.to_owned(),
+    }
+}
+
 fn read_key(data_dir: &Path) -> Result<String, String> {
     std::fs::read_to_string(key_file(data_dir))
         .ok()
@@ -188,7 +196,9 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// What went wrong, in plain English; never contains `key`.
 fn explain(status: u16, body: &str, key: &str) -> String {
-    let detail = serde_json::from_str::<Value>(body).ok().and_then(|v| {
+    // The key goes before anything is cut or quoted: a half-cut key would no longer match.
+    let body = if key.is_empty() { body.to_owned() } else { body.replace(key, "[key]") };
+    let detail = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
         let e = v.get("error")?;
         Some((e.get("code").and_then(Value::as_str).unwrap_or("").to_owned(), e.get("message").and_then(Value::as_str).unwrap_or("").to_owned()))
     });
