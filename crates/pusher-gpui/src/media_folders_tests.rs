@@ -161,3 +161,36 @@ fn recursive_list_returns_real_paths_and_skips_dot_dirs() {
     assert!(media::list(&root.join("missing")).unwrap().is_empty());
     assert!(media::matches_query(&a.join("B/deep.mp4"), "video deep"));
 }
+
+#[test]
+fn symlinked_folders_are_refused_so_nothing_leaves_or_enters_the_library_through_them() {
+    let s = Scratch::new();
+    let root = s.root();
+    let outside = s.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("private.txt"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("sym")).unwrap();
+    fs::write(root.join("clip.mp4"), b"clip").unwrap();
+    // A move into the link would put the file outside the library.
+    assert_eq!(kind(move_to(&root, &root.join("clip.mp4"), &root.join("sym"))), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(root.join("clip.mp4")).unwrap(), b"clip");
+    // Deleting the link would pull the outside folder's contents in.
+    assert_eq!(kind(delete(&root, &root.join("sym"))), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(outside.join("private.txt")).unwrap(), b"keep");
+    assert!(!root.join("private.txt").exists());
+    // Nothing is created, renamed or moved from beneath it either.
+    assert_eq!(kind(create(&root, &root.join("sym"), "New")), io::ErrorKind::InvalidInput);
+    assert_eq!(kind(move_to(&root, &root.join("sym").join("private.txt"), &root)), io::ErrorKind::InvalidInput);
+    assert!(!outside.join("New").exists() && outside.join("private.txt").exists());
+}
+
+#[test]
+fn deleting_a_folder_that_holds_a_file_of_its_own_name_keeps_both_bytes() {
+    let s = Scratch::new();
+    let root = s.root();
+    fs::create_dir(root.join("b")).unwrap();
+    fs::write(root.join("b").join("b"), b"inner").unwrap();
+    assert_eq!(delete(&root, &root.join("b")).unwrap(), 1);
+    assert_eq!(fs::read(root.join("b-2")).unwrap(), b"inner");
+    assert!(!root.join("b").exists());
+}

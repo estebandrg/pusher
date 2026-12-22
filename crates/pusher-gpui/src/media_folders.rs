@@ -38,6 +38,19 @@ fn inside(root: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Every folder from `root` down to `path` (inclusive) is a real directory, not a symlink,
+/// so no operation can reach outside the library or pull outside files in through a link.
+fn no_links(root: &Path, path: &Path) -> io::Result<()> {
+    let mut at = root.to_path_buf();
+    for part in path.strip_prefix(root).map_err(|_| invalid("outside the media library"))?.components() {
+        at.push(part);
+        if fs::symlink_metadata(&at).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return Err(invalid(format!("{} is a link, not a library folder", at.display())));
+        }
+    }
+    Ok(())
+}
+
 /// Like `inside`, but the library root itself is not a valid target.
 fn strictly_inside(root: &Path, path: &Path) -> io::Result<()> {
     inside(root, path)?;
@@ -82,6 +95,7 @@ fn visible(entry: &fs::DirEntry) -> bool {
 pub fn create(root: &Path, parent: &Path, name: &str) -> io::Result<PathBuf> {
     let name = validate_name(name)?;
     inside(root, parent)?;
+    no_links(root, parent)?;
     let path = parent.join(name);
     fs::create_dir(&path)?;
     Ok(path)
@@ -92,6 +106,7 @@ pub fn rename(root: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
     let name = validate_name(name)?;
     strictly_inside(root, folder)?;
     let parent = folder.parent().ok_or_else(|| invalid("folder has no parent"))?;
+    no_links(root, parent)?;
     if folder.file_name() == Some(OsStr::new(&name)) {
         return Ok(folder.to_path_buf());
     }
@@ -105,6 +120,8 @@ pub fn rename(root: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
 pub fn move_to(root: &Path, item: &Path, dest: &Path) -> io::Result<PathBuf> {
     strictly_inside(root, item)?;
     inside(root, dest)?;
+    no_links(root, item.parent().unwrap_or(root))?;
+    no_links(root, dest)?;
     fs::symlink_metadata(item)?;
     if dest.starts_with(item) {
         return Err(invalid("a folder cannot be moved into itself"));
@@ -134,6 +151,7 @@ pub fn count(folder: &Path) -> io::Result<usize> {
 /// anything but hidden files cannot be moved the folder stays.
 pub fn delete(root: &Path, folder: &Path) -> io::Result<usize> {
     strictly_inside(root, folder)?;
+    no_links(root, folder)?;
     let parent = folder.parent().ok_or_else(|| invalid("folder has no parent"))?;
     let mut moved = 0;
     for entry in fs::read_dir(folder)? {
