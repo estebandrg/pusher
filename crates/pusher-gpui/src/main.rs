@@ -1609,11 +1609,11 @@ impl Render for PusherApp {
                             .overflow_hidden()
                             .child(content),
                     ))
-                    .children((layout.compact == Some(Panel::Media)).then(|| self.media_drawer(cx).flex_1()))
+                    .children((layout.compact == Some(Panel::Media)).then(|| self.media_drawer((vw - tokens::RAIL_W - 18.).max(0.), cx).flex_1()))
                     .child(self.rail(now, cx))
                     .children(layout.media.map(|width| div().flex().flex_none()
                         .child(self.splitter(Panel::Media, width, cx))
-                        .child(self.media_drawer(cx).flex_none().w(px(width))))),
+                        .child(self.media_drawer(width, cx).flex_none().w(px(width))))),
             )
             .children(
                 (self.notif_open || notif_m > 0.01).then(|| self.notifications(notif_m, now, cx)),

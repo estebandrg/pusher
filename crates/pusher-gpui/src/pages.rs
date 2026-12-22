@@ -111,6 +111,11 @@ impl PusherApp {
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
             .bg(ui::wash(0x2b1b28, 0x17131c))
             .shadow(vec![ui::shadow(0.36, 28., 10., -4.), ui::glow_shadow(tokens::ACCENT, if focused { 0.14 } else { 0.04 }, 32.)])
+            .drag_over::<crate::drawer::DraggedMedia>(|d,_,_,_| d.border_color(rgb(tokens::MINT)).bg(hex_a(tokens::MINT,0x22)))
+            .on_drop(cx.listener(|app, drag: &crate::drawer::DraggedMedia, window, cx| {
+                app.attach_drop(drag, None, cx);
+                window.focus(&app.input_focus, cx);
+            }))
             .children((!self.media.selected.is_empty()).then(|| {
                 div().flex().flex_wrap().items_center().gap_2().text_size(px(12.0))
                     .children(self.media.selected.iter().enumerate()
