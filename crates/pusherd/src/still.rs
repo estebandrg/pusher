@@ -101,8 +101,16 @@ impl Engine for HyperFramesEngine {
 /// Finds the CLI only when a render is asked for.
 struct LazyEngine;
 
+/// Tests that drive `flow::command` put a fake page-capturer here (holding `tiktok::SERIAL`).
+#[cfg(test)]
+pub(crate) static TEST_ENGINE: Mutex<Option<std::sync::Arc<dyn Engine + Send + Sync>>> = Mutex::new(None);
+
 impl Engine for LazyEngine {
     fn capture(&self, project: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Some(fake) = TEST_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return fake.capture(project, out_dir);
+        }
         HyperFramesEngine::new(flow::hyperframes_cli()?).capture(project, out_dir)
     }
 }
@@ -547,6 +555,7 @@ pub(crate) fn workspace_dirs(store: &Shared, ws: i64) -> Result<(PathBuf, PathBu
     let w = lock(store).get_workspace(ws).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
     let root = flow::workspace_root(&w)?;
     let scratch = root.join("renders").join("stills");
+    fs::create_dir_all(root.join("media")).map_err(|e| format!("Could not prepare {}: {e}", root.join("media").display()))?;
     fs::create_dir_all(&scratch).map_err(|e| format!("Could not prepare {}: {e}", scratch.display()))?;
     Ok((root.join("media"), scratch))
 }
@@ -643,13 +652,15 @@ fn parse_template(o: &Map<String, Value>) -> Result<PhotoTemplateSpec, String> {
     })
 }
 
+/// The commands of this module.
+pub(crate) const OURS: [&str; 5] = ["still.render", "still.render_variants", "photo_template.create", "photo_variant.add", "photo_variants.generate"];
+
 /// The daemon commands of this module; `None` when `name` is not one of them.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
     command_with(&LazyEngine, store, runner, name, body)
 }
 
 pub(crate) fn command_with(engine: &dyn Engine, store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 5] = ["still.render", "still.render_variants", "photo_template.create", "photo_variant.add", "photo_variants.generate"];
     if !OURS.contains(&name) {
         return None;
     }

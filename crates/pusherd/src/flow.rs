@@ -82,12 +82,14 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 36] = [
+const SCOPED: [&str; 47] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
     "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
     "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
+    "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
+    "photos.create", "publish.photos", "publish.photos_status",
 ];
 const SCOPED_PLANS: [&str; 3] = ["plan.get", "plan.accept", "agent.get"];
 
@@ -559,19 +561,23 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
     std::thread::spawn(f);
 }
 
+/// Every command this module answers (the still and network modules list their own).
+pub(crate) const OURS: [&str; 74] = [
+    "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
+    "models.get", "models.set", "models.set_key", "models.clear_key", "models.test", "models.suggest", "template.create", "template.list", "template.get",
+    "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
+    "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
+    "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
+    "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
+    "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
+    "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
+    "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
+"library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
+"photos.create", "publish.photos", "publish.photos_status",
+];
+
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 63] = [
-        "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
-        "models.get", "models.set", "models.set_key", "models.clear_key", "models.test", "models.suggest", "template.create", "template.list", "template.get",
-        "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
-        "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
-        "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
-        "account.creator_info", "variant.schedule", "variant.unschedule", "slot.publish", "publish.status",
-        "slots.overview", "slot.set_auto_publish", "chat.plan", "plan.get", "plan.accept", "chat.agent", "agent.get", "metrics.post", "metrics.overview",
-        "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
-        "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
-    ];
     if let Some(done) = crate::net::command(store, name, body) {
         return Some(done); // account.link_finish, network.list
     }
@@ -884,12 +890,23 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({"warning": warning}))
             }
             "account.set_oauth" => {
-                only(o, &["id", "client_key", "client_secret", "redirect_uri", "public_base_url", "public_port"])?;
+                only(o, &["id", "client_key", "client_secret", "redirect_uri", "public_base_url", "public_port", "photo_base_url", "photo_port"])?;
                 let id = int(o, "id")?;
                 let acc = lock(store).get_account(id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
                 let has_public = o.contains_key("public_base_url") || o.contains_key("public_port");
                 if has_public && acc.network != "instagram" {
                     return Err(format!("public_base_url and public_port are only used by Instagram, which needs a public address to download videos from; {} uploads the file itself.", crate::net::of(&acc.network).label()));
+                }
+                let has_photo = o.contains_key("photo_base_url") || o.contains_key("photo_port");
+                if has_photo && acc.network != "tiktok" {
+                    return Err(format!("photo_base_url and photo_port are only used by TikTok photo posts; {} does not post photos by address.", crate::net::of(&acc.network).label()));
+                }
+                // The photo address is not a key either: it can change while linked, and alone.
+                if has_photo && !o.contains_key("client_key") && !o.contains_key("client_secret") {
+                    let mut saved = crate::net::oauth_config(id).filter(|v| v.get("client_key").is_some()).ok_or("Save this account's keys first.")?;
+                    crate::tiktok_photo::set_photo_address(&mut saved, o)?;
+                    write_private(&oauth_file(id)?, &saved.to_string())?;
+                    return Ok(json!({}));
                 }
                 // The public address can be changed while linked: it is not a key. Without keys in the request only it changes.
                 if has_public && !o.contains_key("client_key") && !o.contains_key("client_secret") {
@@ -919,6 +936,17 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                         }
                     }
                     set_public(&mut keys, o)?;
+                }
+                if acc.network == "tiktok" {
+                    // Saving the keys again keeps the photo address unless the request gives a new one.
+                    if let Some(old) = crate::net::oauth_config(id) {
+                        for k in ["photo_base_url", "photo_port"] {
+                            if let Some(v) = old.get(k) {
+                                keys[k] = v.clone();
+                            }
+                        }
+                    }
+                    crate::tiktok_photo::set_photo_address(&mut keys, o)?;
                 }
                 write_private(&oauth_file(id)?, &keys.to_string())?;
                 lock(store).set_auth_state(id, "configured").map(|()| json!({}))
@@ -1119,6 +1147,71 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 // Jobs from before roles were recorded belong to no column; do not invent one.
                 columns.retain(|c| c["role"] != "connection_test" || !c["active"].as_array().unwrap().is_empty() || !c["recent"].as_array().unwrap().is_empty());
                 Ok(json!({"now": clock(), "columns": columns}))
+            }
+            n if n.starts_with("library.") => {
+                let cmd = &n["library.".len()..];
+                let allowed: &[&str] = match cmd {
+                    "create_folder" => &["parent", "name"],
+                    "rename" => &["path", "name"],
+                    "move" => &["path", "to"],
+                    "delete" => &["path"],
+                    "restore" => &["id"],
+                    _ => &[],
+                };
+                only(o, allowed)?;
+                let (library, _) = crate::still::workspace_dirs(store, ws)?;
+                crate::library::handle(&library, cmd, &Value::Object(o.clone()))
+            }
+            "photos.create" => {
+                only(o, &["description", "count", "folder", "size", "quality", "format"])?;
+                let a = assignment_for(store, Role::PhotosCreator)?;
+                let data = data_dir()?;
+                if !crate::openai::has_key(&data) {
+                    return Err("No OpenAI API key is saved. Add it in Models, on the Photos creator row.".into());
+                }
+                let count = match o.get("count") {
+                    None | Some(Value::Null) => 1,
+                    Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("count must be an integer")?,
+                };
+                let opt = |k: &str, d: &str| -> Result<String, String> {
+                    match o.get(k) {
+                        None | Some(Value::Null) => Ok(d.to_owned()),
+                        Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| format!("{k} must be a string")),
+                    }
+                };
+                let (size, quality, format, folder) = (opt("size", crate::openai::DEFAULT_SIZE)?, opt("quality", "auto")?, opt("format", "png")?, opt("folder", "")?);
+                let (library, _) = crate::still::workspace_dirs(store, ws)?;
+                let files = crate::openai::generate_photos(&data, &a.model, text(o, "description")?, count, &size, &quality, &format, &library, &folder)?;
+                let rel: Vec<String> = files.iter().map(|f| f.strip_prefix(&library).unwrap_or(f).to_string_lossy().into_owned()).collect();
+                Ok(json!({"photos": rel, "paths": files, "folder": folder, "model": a.model, "size": size, "format": format}))
+            }
+            "publish.photos" => {
+                only(o, &["account_id", "photos", "title", "description", "privacy_level", "cover_index", "disable_comment", "auto_add_music", "brand_content_toggle", "brand_organic_toggle", "ai_label"])?;
+                let account = int(o, "account_id")?;
+                if !lock(store).is_linked(ws, account).map_err(|e| e.to_string())? {
+                    return Err("There is no such account.".into());
+                }
+                let rels: Vec<&str> = o.get("photos").and_then(Value::as_array).ok_or("photos must be a list of library photo paths")?
+                    .iter().map(|v| v.as_str().ok_or("photos must be a list of library photo paths")).collect::<Result<_, _>>()?;
+                let (library, _) = crate::still::workspace_dirs(store, ws)?;
+                let paths = rels.iter().map(|r| crate::still::library_photo(&library, r)).collect::<Result<Vec<_>, _>>()?;
+                let opt = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+                let flag = |k: &str, d: bool| o.get(k).and_then(Value::as_bool).unwrap_or(d);
+                let consent = crate::tiktok_photo::Consent {
+                    disable_comment: flag("disable_comment", false),
+                    auto_add_music: flag("auto_add_music", false),
+                    brand_content_toggle: flag("brand_content_toggle", false),
+                    brand_organic_toggle: flag("brand_organic_toggle", false),
+                    // Like videos: AI-generated content is labelled unless the owner turns it off.
+                    ai_label: flag("ai_label", true),
+                };
+                let cover = o.get("cover_index").map_or(Ok(0), |v| v.as_u64().map(|n| n as usize).ok_or("cover_index must be a non-negative integer"))?;
+                crate::tiktok_photo::start(store, ws, account, paths, opt("title"), opt("description"), text(o, "privacy_level")?, cover, consent)
+            }
+            "publish.photos_status" => {
+                only(o, &["job"])?;
+                mine(store, ws, Owned::AiJob, int(o, "job")?, "There is no such photo post.")?;
+                crate::tiktok_photo::status(store, int(o, "job")?)
             }
             n if n.starts_with("campaign.") => crate::campaigns::command(store, ws, n, o, clock()),
             n if n.starts_with("experiment.") => crate::experiments::command(store, runner, ws, n, o, clock()),

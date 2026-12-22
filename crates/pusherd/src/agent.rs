@@ -25,9 +25,9 @@ const MAX_ATTACHED: usize = 20;
 const MAX_CODE: usize = 60_000;
 
 const GSAP_CDN: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
-const TOOLS: [&str; 14] = [
+const TOOLS: [&str; 15] = [
     "create_video", "create_template", "analyze_template", "generate_variants", "set_variant_status", "schedule", "unschedule",
-    "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "think",
+    "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "pusher", "think",
 ];
 
 /// What the model must answer with each round. Only the schema subset `check_shape` understands.
@@ -112,7 +112,7 @@ impl Ctx {
         .unwrap_or(0)
     }
 
-    fn update(&self, step: i64, status: &str, detail: Option<&str>, data: Option<Value>) {
+    pub(crate) fn update(&self, step: i64, status: &str, detail: Option<&str>, data: Option<Value>) {
         with_run(self.key(), |r| {
             if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
                 s["status"] = json!(status);
@@ -152,9 +152,9 @@ impl Ctx {
 
 // ------------------------------------------------------------------ tools --
 
-struct Fail {
-    msg: String,
-    data: Option<Value>,
+pub(crate) struct Fail {
+    pub msg: String,
+    pub data: Option<Value>,
 }
 impl From<String> for Fail {
     fn from(msg: String) -> Self {
@@ -166,7 +166,7 @@ impl From<&str> for Fail {
         Fail { msg: msg.into(), data: None }
     }
 }
-type Out = Result<(Option<String>, Value), Fail>;
+pub(crate) type Out = Result<(Option<String>, Value), Fail>;
 
 fn arg_str<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
     a.get(k).and_then(Value::as_str).ok_or_else(|| format!("{k} must be a string"))
@@ -194,6 +194,7 @@ fn step_title(tool: &str, a: &Value) -> String {
         "resume_campaign" => "Resuming a campaign".into(),
         "create_experiment" => format!("Creating experiment “{}”", name("name")),
         "experiment_status" => "Checking an experiment".into(),
+        "pusher" => format!("Running {}", name("command")),
         other => format!("Running {}", other.chars().take(40).collect::<String>()),
     }
 }
@@ -219,6 +220,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> 
         "resume_campaign" => set_campaign_state(ctx, a, "campaign.resume"),
         "create_experiment" => create_experiment(ctx, a),
         "experiment_status" => experiment_status(ctx, a),
+        "pusher" => crate::agent_commands::run(ctx, step, a),
         other => Err(format!(
             "Unknown tool {other:?}. The tools are: {}.",
             TOOLS.iter().filter(|t| **t != "think").copied().collect::<Vec<_>>().join(", ")
@@ -693,7 +695,9 @@ those ids and make the animation fill the duration; the first frame (0 s) is the
 - pause_campaign {{campaign_id}} / resume_campaign {{campaign_id}}\n\
 - create_experiment {{name, arms: [{{label, variant_ids: [1-6 approved, unscheduled variant ids]}}] (2-4 arms), accounts: [1-6 account ids], times: [\"HH:MM\"] (2-6, each in a different hour), time_zone?, starts_on?, metric?: views|engagement, auto_publish?: boolean}}: compares groups of variants under balanced conditions; it is planned first and created only if every post passes the rules.\n\
 - experiment_status {{experiment_id?}}: how an experiment is going (every experiment when no id is given). Report numbers as they are; a post that is not measured yet has no number.\n\
-Posting to TikTok right now is a button the owner presses; you cannot do it.",
+{generic}\
+Posting happens only through the commands marked as posting, and only when the owner's message asks for it.",
+        generic = crate::agent_commands::prompt_section(),
         tz = ctx.tz_name,
         now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),
         context = format!("{}\n\n{}", workspace_context(ctx)?, plans_context(ctx)),
@@ -742,7 +746,8 @@ pub(crate) fn run(ctx: &Ctx) {
                 match dispatch(ctx, step, &tool, &args, &mut videos) {
                     Ok((detail, data)) => {
                         ctx.update(step, "done", detail.as_deref(), Some(data.clone()));
-                        transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&data.to_string(), MAX_RESULT)));
+                        let limit = if tool == "pusher" { MAX_RESULT * 3 } else { MAX_RESULT };
+                        transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&data.to_string(), limit)));
                     }
                     Err(f) => {
                         ctx.update(step, "failed", Some(&f.msg), f.data);
@@ -944,6 +949,10 @@ pub fn get(store: &Shared, job: i64) -> Result<Value, String> {
 #[cfg(test)]
 #[path = "agent_tests.rs"]
 mod plan_tests;
+
+#[cfg(test)]
+#[path = "agent_commands_tests.rs"]
+mod command_tests;
 
 #[cfg(test)]
 pub(super) mod tests {

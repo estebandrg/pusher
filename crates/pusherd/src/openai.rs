@@ -54,10 +54,19 @@ fn read_key(data_dir: &Path) -> Result<String, String> {
 
 // --------------------------------------------------------------- endpoint --
 
+/// Tests that drive the daemon's commands point the client at their fake here (same loopback rule),
+/// without touching the process environment the Images tests share.
+#[cfg(test)]
+pub(crate) static TEST_BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// OpenAI's address, unless `PUSHER_OPENAI_TEST_BASE` points at a loopback
 /// stand-in (`http://127.0.0.1:<port>` or `http://localhost:<port>`).
 fn base() -> (String, bool) {
-    match std::env::var("PUSHER_OPENAI_TEST_BASE") {
+    #[cfg(test)]
+    let from_env = TEST_BASE.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(()).or_else(|()| std::env::var("PUSHER_OPENAI_TEST_BASE").map_err(|_| ()));
+    #[cfg(not(test))]
+    let from_env = std::env::var("PUSHER_OPENAI_TEST_BASE");
+    match from_env {
         Ok(b) => {
             let ok = ["http://127.0.0.1:", "http://localhost:"].iter().any(|p| b.starts_with(p)) && !b.contains('@');
             if ok {

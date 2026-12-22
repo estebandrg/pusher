@@ -187,11 +187,10 @@ fn describe(e: &ApiError) -> String {
     }
 }
 
-/// Post `photos` (in order) as one carousel on `account_id`: serve them, initialise, follow the status.
-/// `cover` is the 0-based index of the cover photo.
+/// Everything that can be refused without TikTok: the account, its permission, the post's own rules,
+/// every photo and the verified photo address. Returns the post and where TikTok will pull from.
 #[allow(clippy::too_many_arguments)]
-pub fn publish_photos(store: &Shared, account_id: i64, photos: &[PathBuf], title: &str, description: &str, privacy: &str, cover: usize, consent: &Consent) -> Result<Published, String> {
-    // 1. The account, and everything that can be refused without TikTok.
+fn prepare(store: &Shared, account_id: i64, photos: &[PathBuf], title: &str, description: &str, privacy: &str, cover: usize, consent: &Consent) -> Result<(PhotoPost, String, u16), String> {
     let account = lock(store).get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
     if account.network != "tiktok" {
         return Err(format!("Photo posts are only made on TikTok; {} is on {}.", account.handle, crate::net::of(&account.network).label()));
@@ -222,6 +221,15 @@ pub fn publish_photos(store: &Shared, account_id: i64, photos: &[PathBuf], title
         check_photo(photo)?;
     }
     let (base, port) = photo_source(account_id)?;
+    Ok((post, base, port))
+}
+
+/// Post `photos` (in order) as one carousel on `account_id`: serve them, initialise, follow the status.
+/// `cover` is the 0-based index of the cover photo.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_photos(store: &Shared, account_id: i64, photos: &[PathBuf], title: &str, description: &str, privacy: &str, cover: usize, consent: &Consent) -> Result<Published, String> {
+    // 1. The account, and everything that can be refused without TikTok.
+    let (post, base, port) = prepare(store, account_id, photos, title, description, privacy, cover, consent)?;
     // 2. What this creator may do.
     let info = crate::publish::creator_info(store, account_id, crate::scheduler::unix_now())?;
     // 3. Serve the photos, then ask TikTok to pull them.
@@ -267,6 +275,52 @@ fn follow(store: &Shared, account_id: i64, publish_id: &str) -> Result<Published
             Err(e) => return Err(e),
         }
     }
+}
+
+// ------------------------------------------------------- in the background --
+
+/// What a background post ended with, by (store, job).
+static POSTS: Mutex<Option<std::collections::HashMap<(usize, i64), Result<Published, String>>>> = Mutex::new(None);
+
+fn post_key(store: &Shared, job: i64) -> (usize, i64) {
+    (Arc::as_ptr(store) as *const () as usize, job)
+}
+
+/// `publish.photos`: refuse at once what can be refused (no photo address, a bad photo, an account that
+/// is not ready), then post on a thread. Returns `{job}`; `status` follows it.
+#[allow(clippy::too_many_arguments)]
+pub fn start(store: &Shared, ws: i64, account_id: i64, photos: Vec<PathBuf>, title: &str, description: &str, privacy: &str, cover: usize, consent: Consent) -> Result<Value, String> {
+    prepare(store, account_id, &photos, title, description, privacy, cover, &consent)?;
+    let now = crate::scheduler::unix_now();
+    let job = {
+        let s = lock(store);
+        let job = s.create_ai_job(ws, "publish_photos", Some(account_id), now).map_err(|e| e.to_string())?;
+        let _ = s.describe_ai_job(job, "publish_photos", "tiktok", "", &format!("Posting {} photo(s) as a carousel", photos.len()));
+        s.set_ai_job(job, "running", None, now).map_err(|e| e.to_string())?;
+        job
+    };
+    let (store2, title, description, privacy) = (store.clone(), title.to_owned(), description.to_owned(), privacy.to_owned());
+    std::thread::spawn(move || {
+        let result = publish_photos(&store2, account_id, &photos, &title, &description, &privacy, cover, &consent);
+        let now = crate::scheduler::unix_now();
+        let _ = match &result {
+            Ok(_) => lock(&store2).set_ai_job(job, "done", None, now),
+            Err(e) => lock(&store2).set_ai_job(job, "failed", Some(e), now),
+        };
+        POSTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(post_key(&store2, job), result);
+    });
+    Ok(json!({"job": job}))
+}
+
+/// `publish.photos_status`: running, or how the post ended.
+pub fn status(store: &Shared, job: i64) -> Result<Value, String> {
+    let j = lock(store).get_ai_job(job).map_err(|e| e.to_string())?.filter(|j| j.kind == "publish_photos").ok_or("There is no such photo post.")?;
+    let done = POSTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&post_key(store, job)).cloned());
+    let (publish_id, post_ids) = match done {
+        Some(Ok(p)) => (json!(p.publish_id), json!(p.post_ids)),
+        _ => (Value::Null, json!([])),
+    };
+    Ok(json!({"job": job, "state": j.state, "error": j.error, "publish_id": publish_id, "post_ids": post_ids}))
 }
 
 #[cfg(test)]

@@ -171,8 +171,27 @@ fn phrase(tool: &str, n: usize) -> Option<String> {
         "analyze_template" => format!("Analyzed {}", plural(n, "template", "templates")),
         "set_variant_status" => format!("Updated {}", plural(n, "variant", "variants")),
         "add_account" => format!("Added {}", plural(n, "account", "accounts")),
+        "pusher" => format!("Ran {}", plural(n, "command", "commands")),
         _ => return None,
     })
+}
+
+/// The daemon command of a generic `pusher` step ("photos.create"); empty for any other step.
+pub fn command(s: &Step) -> String {
+    if s.tool == "pusher" { s.data["command"].as_str().unwrap_or("").to_owned() } else { String::new() }
+}
+
+/// The media files a generic step produced (absolute paths, at most 50), in the order the daemon listed them.
+pub fn result_media(s: &Step) -> Vec<String> {
+    if s.tool != "pusher" {
+        return Vec::new();
+    }
+    s.data["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).filter(|p| p.starts_with('/')).take(50).map(str::to_owned).collect()
+}
+
+/// Whether a result file is a picture the card can show as a thumbnail (a video gets a play tile).
+pub fn is_image(path: &str) -> bool {
+    path.rsplit('.').next().is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
 }
 
 fn units(s: &Step) -> usize {
@@ -416,6 +435,16 @@ mod tests {
         assert_eq!((bare.state, bare.steps.len(), bare.reply), (RunState::Running, 0, None));
         assert_eq!(parse_run(&json!({"state": "failed", "error": "boom"})).error.as_deref(), Some("boom"));
         assert_eq!(parse_step(&json!({"data": 5})).data, json!({}));
+    }
+
+    #[test]
+    fn a_generic_command_step_names_its_command_and_its_result_media() {
+        let s = step("pusher", "done", json!({"command": "photos.create", "paths": ["/m/a.png", "rel.png", "/m/b.mp4"], "result": {}}));
+        assert_eq!((command(&s).as_str(), result_media(&s)), ("photos.create", vec!["/m/a.png".to_owned(), "/m/b.mp4".to_owned()]));
+        assert!(is_image("/m/a.PNG") && is_image("/m/a.jpeg") && !is_image("/m/b.mp4"));
+        let other = step("schedule", "done", json!({"command": "x", "paths": ["/m/a.png"]}));
+        assert_eq!((command(&other).as_str(), result_media(&other).len()), ("", 0));
+        assert_eq!(summary(&[s.clone(), s, step("create_video", "done", json!({}))]), "Ran 2 commands · Rendered 1 video");
     }
 
     #[test]

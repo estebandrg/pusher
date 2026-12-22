@@ -62,6 +62,7 @@ fn look(tool: &str) -> (&'static str, u32) {
         "add_account" => ("agent/user-plus.svg", tokens::PEACH),
         "create_campaign" | "pause_campaign" | "resume_campaign" => ("icons/refresh-cw.svg", tokens::PEACH),
         "create_experiment" | "experiment_status" => ("icons/lightbulb.svg", tokens::LILAC),
+        "pusher" => ("icons/sparkles.svg", tokens::SKY_BLUE),
         _ => ("agent/wrench.svg", 0xd9b3c6),
     }
 }
@@ -398,6 +399,28 @@ impl PusherApp {
                     Some(badge_pill("Added", tokens::MINT).into_any_element()),
                 ))
                 .into_any_element(),
+            "pusher" if !failed && !running => {
+                let (path, hue) = look("pusher");
+                let media = am::result_media(s);
+                let mut card = shell(hue).child(head(path, hue, &am::command(s), s.detail.clone().unwrap_or_default(), Some(badge_pill("Done", tokens::MINT).into_any_element())));
+                if !media.is_empty() {
+                    // Every file the command made or named, a click opens it.
+                    let tiles: Vec<AnyElement> = media.iter().take(12).enumerate().map(|(i, p)| {
+                        let target = PathBuf::from(p);
+                        let tile = div().id(SharedString::from(format!("pusher-media-{sid}-{}-{i}", s.id)))
+                            .w(px(72.0)).h(px(96.0)).flex_none().rounded(px(9.0)).overflow_hidden().cursor_pointer()
+                            .bg(rgb(0x160b1f)).border_1().border_color(hex_a(hue, 0x50))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, _| open_path(&target)));
+                        if am::is_image(p) {
+                            tile.child(img(PathBuf::from(p)).w_full().h_full().object_fit(ObjectFit::Cover)).into_any_element()
+                        } else {
+                            tile.flex().items_center().justify_center().child(glyph("icons/play.svg", 18.0, rgb(0xffffff))).into_any_element()
+                        }
+                    }).collect();
+                    card = card.child(div().flex().flex_wrap().gap(px(8.0)).children(tiles));
+                }
+                card.into_any_element()
+            }
             "create_campaign" | "pause_campaign" | "resume_campaign" | "create_experiment" | "experiment_status" if !failed && !running => {
                 let (path, hue) = look(&s.tool);
                 let facts: Vec<String> = d["facts"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect();
@@ -524,7 +547,7 @@ mod tests {
 
     #[test]
     fn every_tool_icon_is_embedded() {
-        for tool in ["think", "create_video", "schedule", "unschedule", "generate_variants", "set_variant_status", "create_template", "analyze_template", "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "other"] {
+        for tool in ["think", "create_video", "schedule", "unschedule", "generate_variants", "set_variant_status", "create_template", "analyze_template", "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "pusher", "other"] {
             let (path, _) = look(tool);
             assert!(crate::assets::Assets.load(path).unwrap().is_some(), "{path}");
         }

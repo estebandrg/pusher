@@ -1,4 +1,5 @@
 mod agent;
+mod agent_commands;
 mod campaigns;
 mod experiments;
 mod compose;
