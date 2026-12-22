@@ -201,6 +201,9 @@ impl PusherApp {
                         }));
                     }
                 }
+                // gpui 0.3 scrolls every hovered scroll container at once: the menu (a child, so it
+                // handles the wheel first) scrolls, then this wrapper keeps the page from scrolling too.
+                let menu = div().on_scroll_wheel(|_, _, cx| cx.stop_propagation()).child(menu);
                 ui::reveal_choice(SharedString::from(format!("models-enter-{i}-{provider}")), menu)
             }));
         let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
