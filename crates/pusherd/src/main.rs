@@ -7,9 +7,11 @@ mod flow;
 mod http;
 mod hyperframes;
 mod instagram;
+mod library;
 mod media_server;
 mod metrics;
 mod net;
+mod openai;
 #[cfg(test)]
 mod networks_tests;
 mod planner;
@@ -18,6 +20,7 @@ mod runner;
 mod scheduler;
 mod store;
 mod tiktok;
+mod tiktok_photo;
 mod worker;
 mod youtube;
 
