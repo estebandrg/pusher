@@ -105,10 +105,11 @@ fn event(seq: u64, offset: f64, audio: &str, duration: f64, words: &[(&str, f64,
 }
 
 pub(crate) fn two_chunk_stream() -> String {
-    // seq 0 arrives twice (the later one wins) and seq 1 arrives between them.
+    // As the real API does (seen 2026-12-22: keeping one event per seq saved 0.08 s of a 5.5 s voice),
+    // a chunk's audio comes in pieces over several events; its alignment is a snapshot, the latest wins.
     let mut s = event(0, 0.0, "eHh4", 0.5, &[("Hola", 0.0, 0.4)]);
-    s += &event(1, 1.0, B64_WORLD, 0.7, &[("adiós", 0.1, 0.6)]);
     s += &event(0, 0.0, B64_HELLO, 1.0, &[("Hola", 0.0, 0.4), ("mundo", 0.5, 0.9)]);
+    s += &event(1, 1.0, B64_WORLD, 0.7, &[("adiós", 0.1, 0.6)]);
     s += "data: [DONE]\n\n";
     s
 }
@@ -251,7 +252,7 @@ fn a_voice_id_goes_straight_to_the_tts_call_and_the_stream_is_assembled_with_off
     assert_eq!(got["words_file"], "voz/hola-mundo-adios.words.json");
     assert_eq!((got["model"].as_str(), got["voice"]["id"].as_str()), (Some("s3-pro-free"), Some(ID_A)));
     assert!((got["duration"].as_f64().unwrap() - 1.7).abs() < 1e-6, "{got}");
-    assert_eq!(std::fs::read(lib.join("voz/hola-mundo-adios.mp3")).unwrap(), b"helloworld");
+    assert_eq!(std::fs::read(lib.join("voz/hola-mundo-adios.mp3")).unwrap(), b"xxxhelloworld");
     let side: Value = serde_json::from_str(&std::fs::read_to_string(lib.join("voz/hola-mundo-adios.words.json")).unwrap()).unwrap();
     assert!((side["duration"].as_f64().unwrap() - 1.7).abs() < 1e-6);
     let words: Vec<(String, f64, f64)> = side["words"].as_array().unwrap().iter().map(|w| (w["text"].as_str().unwrap().to_owned(), w["start"].as_f64().unwrap(), w["end"].as_f64().unwrap())).collect();

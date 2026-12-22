@@ -397,13 +397,14 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[derive(Default)]
 struct Chunk {
-    audio: Vec<u8>,
+    /// The audio pieces of this chunk in arrival order: the API sends a chunk's audio over several events.
+    audio: Vec<Vec<u8>>,
     offset: f64,
     duration: f64,
     segments: Vec<(String, f64, f64)>,
 }
 
-/// The chunks of an event stream in sequence order, the latest event of each `chunk_seq` winning.
+/// The chunks of an event stream in sequence order: every audio piece is kept, the latest alignment of each `chunk_seq` wins.
 fn parse_stream(body: &str) -> Result<Vec<Chunk>, String> {
     let mut by_seq: BTreeMap<u64, Chunk> = BTreeMap::new();
     for (index, line) in body.lines().filter_map(|l| l.strip_prefix("data:")).enumerate() {
@@ -414,7 +415,10 @@ fn parse_stream(body: &str) -> Result<Vec<Chunk>, String> {
         let seq = event.get("chunk_seq").and_then(Value::as_u64).unwrap_or(index as u64);
         let chunk = by_seq.entry(seq).or_default();
         if let Some(a) = event.get("audio_base64").and_then(Value::as_str) {
-            chunk.audio = b64_decode(a).ok_or("Fish Audio returned audio that could not be read.")?;
+            let piece = b64_decode(a).ok_or("Fish Audio returned audio that could not be read.")?;
+            if !piece.is_empty() {
+                chunk.audio.push(piece);
+            }
         }
         if let Some(o) = event.get("chunk_audio_offset_sec").and_then(Value::as_f64) {
             chunk.offset = o;
@@ -444,11 +448,11 @@ fn wav_data_start(b: &[u8]) -> Option<usize> {
 fn join_audio(chunks: &[Chunk], format: &str) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     if format == "wav" {
-        for (i, c) in chunks.iter().enumerate() {
-            match (i, wav_data_start(&c.audio)) {
-                (0, _) => out.extend_from_slice(&c.audio),
-                (_, Some(start)) => out.extend_from_slice(&c.audio[start..]),
-                (_, None) => out.extend_from_slice(&c.audio),
+        for (i, piece) in chunks.iter().flat_map(|c| c.audio.iter()).enumerate() {
+            match (i, wav_data_start(piece)) {
+                (0, _) => out.extend_from_slice(piece),
+                (_, Some(start)) => out.extend_from_slice(&piece[start..]),
+                (_, None) => out.extend_from_slice(piece),
             }
         }
         if let Some(start) = wav_data_start(&out) {
@@ -457,8 +461,8 @@ fn join_audio(chunks: &[Chunk], format: &str) -> Vec<u8> {
             out[start - 4..start].copy_from_slice(&(total - start as u32).to_le_bytes());
         }
     } else {
-        for c in chunks {
-            out.extend_from_slice(&c.audio);
+        for piece in chunks.iter().flat_map(|c| c.audio.iter()) {
+            out.extend_from_slice(piece);
         }
     }
     out
