@@ -14,7 +14,7 @@ T1 — explore: Fish Audio API and pinned HyperFrames audio. route: gentle-ai-ex
 T2 S1,S2 — Fish Audio client (daemon): owner-only key (`fish.set_key`/`fish.clear_key`, `has_key` only, Models page panel), `voice.search` (name/language, own voices) and `voice.get`, `voice.create` (text, voice name or id, model, format, speed, language, folder) saving the audio plus a word-timings sidecar into the library; local fake server. route: gentle-ai-worker, wave 1 (parallel with T3, disjoint surfaces) — done (L10) — commit: see feat(pusherd) Fish Audio voices
 T3 S3,S4 — audio tracks and captions in the video composition (pusher-core audio plan + compose.rs/hyperframes.rs): voiceover, music ducked under the voice, sound effects at times, captions from word timings when asked, video length follows the voice, render checks the audio stream. route: gentle-ai-worker, wave 1 — done (L9) — commit: see feat audio plan
 T4 S1-S4,S6 — wiring: a variant's script becomes its voiceover (Fish) and the render uses the audio plan; variant/template fields for voice, music, sfx and captions; agent commands and catalog; docs. route: gentle-ai-worker (wave 2, single owner of flow.rs/agent_commands.rs) — done (L12) — commit: see feat variant audio
-T5 S5 — TikTok video as draft (MEDIA_UPLOAD) so the owner adds a trending sound in the app. route: after wave 1 — pending — commit: -
+T5 S5 — TikTok video as draft (MEDIA_UPLOAD) so the owner adds a trending sound in the app. route: gentle-ai-worker — in progress — commit: -
 T6 — full tests, real Fish call with the owner's key, real render with audio, verify (risk items 2, 3). route: parent + gentle-ai-verify — pending — commit: -
 
 ## Log
