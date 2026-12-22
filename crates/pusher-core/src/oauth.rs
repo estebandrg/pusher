@@ -89,11 +89,24 @@ pub fn trusted_url(url: &str, suffixes: &[&str], local: bool) -> bool {
             None => return false,
         },
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // Browsers and many clients read a backslash as a slash: never trust a URL that has one.
+    if url.contains('\\') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // No userinfo, no IPv6 literal; an optional numeric port.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    let label_ok = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if host.is_empty() || !host.split('.').all(label_ok) {
+        return false;
+    }
     if secure && suffixes.iter().any(|s| host.ends_with(s) || host == s.trim_start_matches('.')) {
         return true;
     }
@@ -155,7 +168,14 @@ mod tests {
         let g = [".googleapis.com"];
         assert!(trusted_url("https://www.googleapis.com/upload/x?y=1", &g, false));
         assert!(trusted_url("https://googleapis.com/x", &g, false));
-        for bad in ["http://www.googleapis.com/x", "https://evil.example/x", "https://www.googleapis.com@evil.example/x", "https://evilgoogleapis.com/x", "ftp://x", ""] {
+        for good in ["https://WWW.GoogleAPIs.com/x", "https://www.googleapis.com:443/x", "https://upload.googleapis.com", "https://www.googleapis.com?a=b", "https://www.googleapis.com/a%5Cb"] {
+            assert!(trusted_url(good, &g, false), "{good}");
+        }
+        for bad in ["http://www.googleapis.com/x", "https://evil.example/x", "https://www.googleapis.com@evil.example/x", "https://evilgoogleapis.com/x", "ftp://x", "",
+            "https://evil.example\\.googleapis.com/", "https://evil.example\\@www.googleapis.com/x", "https://www.googleapis.com\\@evil.example/x", "https://www.googleapis.com/x\\y",
+            "https://user@www.googleapis.com/x", "https://user:pw@www.googleapis.com/x", "https://:@www.googleapis.com/", "https://www.googleapis.com:/x", "https://www.googleapis.com:44x/x",
+            "https://www.googleapis.com.evil.example/x", "https://[::1]/x", "https://.googleapis.com/x", "https://a..googleapis.com/x", "https://www.googleapis.com /x", "https://www.googleapis.com%2f@evil.example/",
+            "https:///www.googleapis.com/x", "https://evil.example?.googleapis.com/", "https://evil.example#.googleapis.com/"] {
             assert!(!trusted_url(bad, &g, false), "{bad}");
         }
         assert!(!trusted_url("http://127.0.0.1:9/x", &g, false));

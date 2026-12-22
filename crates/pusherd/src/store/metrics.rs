@@ -88,6 +88,8 @@ pub struct TrackedPost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeasuredPost {
     pub account: String,
+    /// The account the post was published by (a handle may exist on several networks).
+    pub account_id: i64,
     pub local_hour: i64,
     pub variant: Option<(i64, String)>,
     pub template: Option<(i64, String)>,
@@ -217,7 +219,7 @@ impl Store {
     /// The measured public posts of one workspace published at or after `since`.
     pub fn measured_posts(&self, workspace: i64, since: i64) -> rusqlite::Result<Vec<MeasuredPost>> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.account, s.local_hour, v.id, v.title, t.id, t.name, i.post_id, m.at, m.views, m.likes, m.comments, m.shares
+            "SELECT s.account, p.account_id, s.local_hour, v.id, v.title, t.id, t.name, i.post_id, m.at, m.views, m.likes, m.comments, m.shares
              FROM post_ids i
              JOIN publishes p ON p.id = i.publish_id
              JOIN post_tracking pt ON pt.publish_id = p.id
@@ -231,10 +233,11 @@ impl Store {
             let pair = |a: Option<i64>, b: Option<String>| a.zip(b);
             Ok(MeasuredPost {
                 account: r.get(0)?,
-                local_hour: r.get(1)?,
-                variant: pair(r.get(2)?, r.get(3)?),
-                template: pair(r.get(4)?, r.get(5)?),
-                latest: Snapshot { post_id: r.get(6)?, at: r.get(7)?, views: r.get(8)?, likes: r.get(9)?, comments: r.get(10)?, shares: r.get(11)? },
+                account_id: r.get(1)?,
+                local_hour: r.get(2)?,
+                variant: pair(r.get(3)?, r.get(4)?),
+                template: pair(r.get(5)?, r.get(6)?),
+                latest: Snapshot { post_id: r.get(7)?, at: r.get(8)?, views: r.get(9)?, likes: r.get(10)?, comments: r.get(11)?, shares: r.get(12)? },
             })
         })?
         .collect()

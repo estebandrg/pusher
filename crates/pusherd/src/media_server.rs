@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(get(port, "GET", &path, "Range: bytes=99000-999999\r\n").1.len(), 1000, "an end past the file is cut to it");
         assert!(get(port, "GET", &path, "Range: bytes=200000-\r\n").0.starts_with("HTTP/1.1 416"));
         // Nothing else: other paths, traversal, other files, other methods.
-        for bad in ["/", "/v/", "/other.txt", "/v/../other.txt", "/v/%2e%2e/other.txt", "/secret-name.mp4", &format!("{path}x"), &format!("{}/", path)] {
+        for bad in ["/", "/v/", "/other.txt", "/v/../other.txt", "/v/%2e%2e/other.txt", "/secret-name.mp4", &format!("{path}x"), &format!("{}/", path), &format!("/{path}"), &path.replacen("/v/", "/v//", 1), &path.replacen("/v/", "/v%2f", 1), &path.replacen("/v/", "%2fv%2f", 1)] {
             assert!(get(port, "GET", bad, "").0.starts_with("HTTP/1.1 404"), "{bad}");
         }
         assert!(get(port, "POST", &path, "").0.starts_with("HTTP/1.1 405"));

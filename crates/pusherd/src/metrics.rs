@@ -266,12 +266,12 @@ fn growth(store: &Store, account: i64, since: i64) -> Result<Value, String> {
 pub fn overview(store: &Store, workspace: i64, since: Option<i64>) -> Result<Value, String> {
     let from = since.unwrap_or(i64::MIN);
     let posts = store.measured_posts(workspace, from).map_err(|e| e.to_string())?;
-    let mut by_account: BTreeMap<String, Totals> = BTreeMap::new();
+    let mut by_account: BTreeMap<i64, Totals> = BTreeMap::new();
     let mut by_template: BTreeMap<i64, (String, Totals)> = BTreeMap::new();
     let mut by_variant: BTreeMap<i64, (String, i64, Totals)> = BTreeMap::new();
     let mut by_hour: BTreeMap<i64, Totals> = BTreeMap::new();
     for p in &posts {
-        by_account.entry(p.account.to_lowercase()).or_default().add(p);
+        by_account.entry(p.account_id).or_default().add(p);
         by_hour.entry(p.local_hour).or_default().add(p);
         if let Some((id, name)) = &p.template {
             by_template.entry(*id).or_insert_with(|| (name.clone(), Totals::default())).1.add(p);
@@ -282,7 +282,7 @@ pub fn overview(store: &Store, workspace: i64, since: Option<i64>) -> Result<Val
     }
     let mut accounts = Vec::new();
     for a in store.linked_accounts(workspace).map_err(|e| e.to_string())? {
-        let totals = by_account.get(&a.handle.to_lowercase()).copied().unwrap_or_default();
+        let totals = by_account.get(&a.id).copied().unwrap_or_default();
         let state = store.metrics_state(a.id).map_err(|e| e.to_string())?;
         let mut row = head(&[("account_id", a.id.into()), ("account", a.handle.clone().into()), ("metrics_scope", crate::net::can_measure(&a).into())]);
         row.insert("growth".into(), growth(store, a.id, from)?);

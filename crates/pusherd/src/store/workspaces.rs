@@ -165,14 +165,7 @@ impl Store {
     /// Refused while this workspace still has slots of the account to come.
     pub fn unlink_account(&self, workspace: i64, account: i64) -> Result<(), String> {
         let a = self.get_account(account).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
-        let open: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM slots WHERE workspace_id = ?1 AND account = ?2 AND state IN ('planned','creating','ready')",
-                params![workspace, a.handle],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let open = self.open_slots_for_account_in(workspace, &a).map_err(|e| e.to_string())?;
         if open > 0 {
             return Err(format!("{} has {open} planned slot(s) in this workspace. Cancel or move them first.", a.handle));
         }

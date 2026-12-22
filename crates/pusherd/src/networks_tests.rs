@@ -274,6 +274,8 @@ struct Yt {
     quota: bool,
     put_status: u16,
     evil_location: bool,
+    /// An exact upload address to answer with instead (to try look-alike hosts).
+    location: Option<String>,
     /// Video states in order; the last repeats: `processed`, `processing`, `rejected:duplicate`.
     states: Vec<String>,
     views: i64,
@@ -341,7 +343,7 @@ fn fake_youtube() -> (Server, Arc<Mutex<Yt>>) {
                     return status(400, json!({"error": {"code": 400, "message": "bad upload request", "errors": [{"reason": "badRequest"}]}}));
                 }
                 y.metadata.push(r.json());
-                let location = if y.evil_location { "http://evil.example/upload".to_owned() } else { format!("{base}/upload/session/1") };
+                let location = if let Some(l) = &y.location { l.clone() } else if y.evil_location { "http://evil.example/upload".to_owned() } else { format!("{base}/upload/session/1") };
                 Reply { status: 200, headers: vec![("Location".into(), location)], body: String::new() }
             }
             ("PUT", "/upload/session/1") => {
@@ -573,14 +575,22 @@ fn youtube_publish_failures_are_explained_leave_the_video_ready_and_can_be_retri
     rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
     let p = wait_publish_failed_again(&e, slot, 3);
     assert!(p.error.as_deref().unwrap().contains("does not trust"), "{p:?}");
+    // Look-alike hosts are not Google's either: nothing is sent to them, and the error says so.
+    for (n, lookalike) in ["https://evil.example\\.googleapis.com/upload/1", "https://user@www.googleapis.com/upload/1", "https://www.googleapis.com.evil.example/upload/1", "https://www.googleapis.com\\@evil.example/upload/1"].into_iter().enumerate() {
+        st.lock().unwrap().location = Some(lookalike.into());
+        rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
+        let p = wait_publish_failed_again(&e, slot, 4 + n as i64);
+        assert!(p.error.as_deref().unwrap().contains("does not trust"), "{lookalike}: {p:?}");
+    }
     // YouTube rejects the video after the upload.
     {
         let mut y = st.lock().unwrap();
+        y.location = None;
         y.evil_location = false;
         y.states = vec!["rejected:duplicate".into()];
     }
     rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
-    let p = wait_publish_failed_again(&e, slot, 4);
+    let p = wait_publish_failed_again(&e, slot, 8);
     assert!(!p.retry && p.error.as_deref().unwrap().contains("already uploaded"), "{p:?}");
     assert_eq!(slot_state(&e, slot), SlotState::Ready, "nothing was published by any failure");
     // And once it works, the same slot posts.
@@ -1287,4 +1297,207 @@ fn a_tunnel_that_gives_no_address_fails_the_attempt_with_the_reason_and_sends_no
     let p = wait_publish(&e, slot, "failed");
     assert!(p.error.as_deref().unwrap().contains("cloudflared") && ig.requests("/v23.0/17841400/media").is_empty(), "{p:?}");
     assert_eq!(slot_state(&e, slot), SlotState::Ready);
+}
+
+// ------------------------------------------------- verifier advisories (T9) --
+
+fn link_to_default(e: &Env, id: i64) {
+    rpc(e, "workspace.link_account", json!({"workspace": DEFAULT_WORKSPACE, "account": id})).unwrap();
+}
+
+#[test]
+fn unlinking_an_account_counts_only_its_own_planned_slots_not_a_namesake_on_another_network() {
+    let e = env();
+    let tiktok = account(&e, "@same", "tiktok");
+    let youtube = account(&e, "@same", "youtube");
+    for id in [tiktok, youtube] {
+        link_to_default(&e, id);
+    }
+    let (slot, _) = ready_slot(&e, youtube, "@same", 1000, "Uno", None);
+    let unlink = |id: i64| rpc(&e, "workspace.unlink_account", json!({"workspace": DEFAULT_WORKSPACE, "account": id}));
+    // The YouTube account has a slot to come: refused, and still linked.
+    assert_eq!(unlink(youtube).unwrap_err(), "@same has 1 planned slot(s) in this workspace. Cancel or move them first.");
+    assert!(lock(&e.store).is_linked(DEFAULT_WORKSPACE, youtube).unwrap());
+    // The TikTok namesake has none: it can leave.
+    unlink(tiktok).unwrap();
+    assert!(!lock(&e.store).is_linked(DEFAULT_WORKSPACE, tiktok).unwrap());
+    // A slot made before accounts had ids belongs to the handle's account when only one has it.
+    let solo = account(&e, "@solo", "tiktok");
+    link_to_default(&e, solo);
+    let (legacy, _) = ready_slot(&e, solo, "@solo", 1000, "Viejo", None);
+    lock(&e.store).clear_slot_account(legacy).unwrap();
+    assert!(unlink(solo).unwrap_err().contains("1 planned slot"));
+    lock(&e.store).transition_slot(legacy, SlotState::Cancelled, Some("test")).unwrap();
+    unlink(solo).unwrap();
+    lock(&e.store).transition_slot(slot, SlotState::Cancelled, Some("test")).unwrap();
+    unlink(youtube).unwrap();
+}
+
+#[test]
+fn metrics_overview_keeps_same_handle_accounts_of_different_networks_apart() {
+    let e = env();
+    let tiktok = account(&e, "@same", "tiktok");
+    let youtube = account(&e, "@same", "youtube");
+    for id in [tiktok, youtube] {
+        link_to_default(&e, id);
+    }
+    const T0: i64 = 1_800_000_000;
+    for (acc, post, views) in [(tiktok, 11_i64, 100_i64), (youtube, -12, 7)] {
+        let mut s = lock(&e.store);
+        let slot = s.add_slot(DEFAULT_WORKSPACE, &NewSlot { account: "@same".into(), at: T0, local_hour: 9, title: "t".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+        s.set_slot_account(slot, acc).unwrap();
+        let publish = s.begin_publish(slot, acc, "PUBLIC_TO_EVERYONE", "", T0).unwrap();
+        s.set_publish(publish, "complete", Some("v~1"), None, false, T0).unwrap();
+        s.begin_post_tracking(publish, T0, T0 + 60, &[post]).unwrap();
+        s.add_video_snapshot(post, T0 + 3600, views, 0, 0, 0).unwrap();
+    }
+    let o = rpc(&e, "metrics.overview", json!({})).unwrap();
+    let row = |id: i64| o["accounts"].as_array().unwrap().iter().find(|a| a["account_id"] == json!(id)).cloned().unwrap();
+    assert_eq!((row(tiktok)["posts"].as_i64(), row(tiktok)["views"].as_i64()), (Some(1), Some(100)), "{o}");
+    assert_eq!((row(youtube)["posts"].as_i64(), row(youtube)["views"].as_i64()), (Some(1), Some(7)), "{o}");
+}
+
+#[test]
+fn a_forged_instagram_state_is_refused_without_burning_the_pending_link() {
+    let e = env();
+    let (ig, _st) = fake_instagram();
+    use_instagram(&ig);
+    let id = ig_account(&e, "@mia");
+    let start = rpc(&e, "account.link_start", json!({"id": id})).unwrap();
+    let state = Req::pairs(start["url"].as_str().unwrap().split_once('?').unwrap().1)["state"].clone();
+    for forged in ["", "forged", &format!("{state}x"), &state[..state.len() - 1]] {
+        let err = rpc(&e, "account.link_finish", json!({"id": id, "url": format!("https://example.com/pusher?code=GOODCODE&state={forged}")})).unwrap_err();
+        assert!(err.contains("does not belong"), "{forged}: {err}");
+        assert_eq!(rpc(&e, "account.link_status", json!({"id": id})).unwrap()["state"], "waiting", "still waiting after {forged:?}");
+        assert!(!tokens_file(&e, id).exists() && listed(&e, id)["auth_state"] != "linked");
+    }
+    let done = rpc(&e, "account.link_finish", json!({"id": id, "url": format!("https://example.com/pusher?code=GOODCODE&state={state}#_")})).unwrap();
+    assert_eq!(done["state"], "linked");
+    assert_eq!(listed(&e, id)["auth_state"], "linked");
+}
+
+fn mode(p: &std::path::Path) -> u32 {
+    std::fs::metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o777
+}
+
+#[test]
+fn credentials_are_owner_only_after_link_and_after_unlink_on_every_network() {
+    let e = env();
+    let (yt, yst) = fake_youtube();
+    let (ig, _ist) = fake_instagram();
+    use_youtube(&yt);
+    use_instagram(&ig);
+    let y = linked_youtube(&e, &yt, &yst, "@canal");
+    let i = ig_account(&e, "@mia");
+    ig_link(&e, i).unwrap();
+    let oauth = e.dir.join("oauth");
+    let check = |when: &str| {
+        assert_eq!(mode(&oauth), 0o700, "{when}: the oauth directory");
+        for entry in std::fs::read_dir(&oauth).unwrap() {
+            let p = entry.unwrap().path();
+            assert_eq!(mode(&p), 0o600, "{when}: {}", p.display());
+        }
+    };
+    check("linked");
+    for id in [y, i] {
+        assert!(oauth.join(format!("{id}.json")).exists() && tokens_file(&e, id).exists());
+    }
+    assert!(oauth.join(format!("{i}.account.json")).exists(), "the Instagram account file is among those checked");
+    for id in [y, i] {
+        rpc(&e, "account.unlink", json!({"id": id})).unwrap();
+    }
+    check("unlinked");
+    // Keys are saved again afterwards with the same permissions.
+    rpc(&e, "account.set_oauth", json!({"id": y, "client_key": "cid.apps", "client_secret": "S3CRET"})).unwrap();
+    check("re-keyed");
+}
+
+#[test]
+fn no_token_or_secret_appears_in_any_answer_or_stored_error() {
+    let e = env();
+    let (yt, yst) = fake_youtube();
+    let (ig, _ist) = fake_instagram();
+    use_youtube(&yt);
+    use_instagram(&ig);
+    let secrets = ["S3CRET", "IGSECRET", "ya29.", "1//r1", "IGlong", "IGshort", "code_verifier"];
+    let mut seen = String::new();
+    let mut keep = |r: Result<Value, String>| {
+        seen.push_str(&format!("{r:?}\n"));
+        r
+    };
+    let y = linked_youtube(&e, &yt, &yst, "@canal");
+    let i = ig_account(&e, "@mia");
+    // A refused code, then the real link.
+    let start = keep(rpc(&e, "account.link_start", json!({"id": i}))).unwrap();
+    let state = Req::pairs(start["url"].as_str().unwrap().split_once('?').unwrap().1)["state"].clone();
+    keep(rpc(&e, "account.link_finish", json!({"id": i, "url": format!("https://example.com/pusher?code=BAD&state={state}")}))).unwrap_err();
+    keep(ig_link(&e, i)).unwrap();
+    let (slot, _) = ready_slot(&e, y, "@canal", 1000, "Uno", None);
+    keep(rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY"))).unwrap();
+    wait_publish(&e, slot, "complete");
+    for call in ["account.list", "slots.overview", "metrics.overview", "network.list"] {
+        keep(rpc(&e, call, json!({}))).unwrap();
+    }
+    for id in [y, i] {
+        keep(rpc(&e, "account.link_status", json!({"id": id}))).unwrap();
+        keep(rpc(&e, "account.unlink", json!({"id": id}))).unwrap();
+    }
+    keep(rpc(&e, "publish.status", json!({"id": slot}))).ok();
+    // One guard at a time: two lock() temporaries in one statement deadlock.
+    let publish = format!("{:?}", lock(&e.store).latest_publish(slot).unwrap());
+    let stored = format!("{publish} {:?}", lock(&e.store).get_slot(slot).unwrap());
+    for s in secrets {
+        assert!(!seen.contains(s), "{s} leaked in an answer: {seen}");
+        assert!(!stored.contains(s), "{s} leaked in stored state: {stored}");
+    }
+    // Errors that quote a service's reply never carry the credentials either.
+    assert!(!SocialErrorProbe::redacts("access_token=ya29.1&client_secret=S3CRET&refresh_token=1//r1"));
+}
+
+struct SocialErrorProbe;
+impl SocialErrorProbe {
+    fn redacts(text: &str) -> bool {
+        let r = pusher_core::oauth::redact(text);
+        ["ya29.1", "S3CRET", "1//r1"].iter().any(|s| r.contains(s))
+    }
+}
+
+#[test]
+fn an_old_database_with_slots_that_have_no_account_id_still_resolves_them_by_handle() {
+    let path = std::env::temp_dir().join(format!("pusher-legacy-accounts-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, project_dir TEXT NOT NULL, output TEXT NOT NULL,
+              quality TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, state TEXT NOT NULL, error TEXT,
+              created_at TEXT NOT NULL DEFAULT 'x', updated_at TEXT NOT NULL DEFAULT 'x');
+             CREATE TABLE slots (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, at INTEGER NOT NULL, local_hour INTEGER NOT NULL,
+              title TEXT NOT NULL, project_dir TEXT NOT NULL, output TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
+              job_id INTEGER REFERENCES jobs(id), created_at TEXT NOT NULL DEFAULT 'x');
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hue INTEGER NOT NULL DEFAULT 0,
+              auth_state TEXT NOT NULL DEFAULT 'not_configured', created_at INTEGER NOT NULL);
+             CREATE UNIQUE INDEX accounts_handle ON accounts(lower(handle));
+             INSERT INTO accounts (id, handle, created_at) VALUES (7, '@old', 1);
+             INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@old', 77, 9, 'Old clip', '/p', '/o.mp4', 'planned');",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let s = Store::open(&path).unwrap();
+        let slot = s.list_slots().unwrap()[0].id;
+        let a = s.account_for_slot(slot, "@old").unwrap().expect("resolved by handle");
+        assert_eq!((a.id, a.network.as_str()), (7, "tiktok"), "the old row keeps its id and is a TikTok account");
+        assert_eq!(s.open_slots_for_account(&a).unwrap(), 1);
+        assert_eq!(s.open_slots_for_account_in(DEFAULT_WORKSPACE, &a).unwrap(), 1);
+    }
+    // A namesake on another network makes the old slot ambiguous: refused, not guessed.
+    let s = Store::open(&path).unwrap();
+    s.add_account_on("youtube", "@old", "", 0, 2).unwrap();
+    let slot = s.list_slots().unwrap()[0].id;
+    assert!(s.account_for_slot(slot, "@old").unwrap_err().contains("more than one network"));
+    drop(s);
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+    }
 }

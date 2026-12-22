@@ -219,6 +219,15 @@ impl Store {
         )
     }
 
+    /// Like `open_slots_for_account`, only the slots of one workspace.
+    pub fn open_slots_for_account_in(&self, workspace: i64, a: &Account) -> rusqlite::Result<i64> {
+        self.conn.query_row(
+            "SELECT COUNT(*) FROM slots WHERE workspace_id = ?3 AND (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready')",
+            params![a.id, a.handle, workspace],
+            |r| r.get(0),
+        )
+    }
+
     /// The number that stands for a post of another network in the metrics tables (made on first use).
     pub fn post_key(&self, network: &str, external_id: &str) -> Result<i64, String> {
         self.conn.execute("INSERT OR IGNORE INTO external_posts (network, external_id) VALUES (?1, ?2)", params![network, external_id]).map_err(|e| e.to_string())?;
