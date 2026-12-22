@@ -75,6 +75,14 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if !variant_cols.iter().any(|c| c == "job_id") {
         conn.execute("ALTER TABLE variants ADD COLUMN job_id INTEGER", [])?;
     }
+    // `video` (the original templates) or `photo`; a photo template keeps its HTML layout as JSON.
+    let template_cols: Vec<String> = conn.prepare("PRAGMA table_info(templates)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !template_cols.iter().any(|c| c == "kind") {
+        conn.execute("ALTER TABLE templates ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'", [])?;
+    }
+    if !template_cols.iter().any(|c| c == "layout") {
+        conn.execute("ALTER TABLE templates ADD COLUMN layout TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -92,6 +100,10 @@ pub struct Template {
     pub analysis: Option<Value>,
     pub error: Option<String>,
     pub created_at: i64,
+    /// `video` or `photo`.
+    pub kind: String,
+    /// Photo templates: `{html, count, folder, width, height}`; `None` for video templates.
+    pub layout: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +250,15 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// A template of photos: `media` are library-relative photo paths, `layout` the HTML and its slots.
+    pub fn create_photo_template(&self, workspace: i64, name: &str, notes: &str, media: &[String], layout: &Value, now: i64) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO templates (name, notes, media, status, created_at, updated_at, workspace_id, kind, layout) VALUES (?1, ?2, ?3, 'draft', ?4, ?4, ?5, 'photo', ?6)",
+            params![name, notes, serde_json::to_string(media).unwrap_or_else(|_| "[]".into()), now, workspace, layout.to_string()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
     fn template_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Template> {
         let media: String = r.get(3)?;
         let analysis: Option<String> = r.get(5)?;
@@ -247,10 +268,12 @@ impl Store {
             status: r.get(4)?,
             analysis: analysis.and_then(|a| serde_json::from_str(&a).ok()),
             error: r.get(6)?, created_at: r.get(7)?,
+            kind: r.get(8)?,
+            layout: r.get::<_, Option<String>>(9)?.and_then(|l| serde_json::from_str(&l).ok()),
         })
     }
 
-    const TEMPLATE_COLUMNS: &'static str = "id, name, notes, media, status, analysis, error, created_at";
+    const TEMPLATE_COLUMNS: &'static str = "id, name, notes, media, status, analysis, error, created_at, kind, layout";
 
     /// The workspace a template belongs to.
     pub fn template_workspace(&self, id: i64) -> rusqlite::Result<Option<i64>> {
@@ -585,5 +608,24 @@ mod tests {
         s.conn.execute("UPDATE variants SET status = 'discarded' WHERE id = ?1", [ids[1]]).unwrap();
         s.sync_variants_from_slots().unwrap();
         assert_eq!(s.get_variant(ids[1]).unwrap().unwrap().status, "discarded", "a discarded variant stays discarded");
+    }
+
+    #[test]
+    fn photo_templates_keep_their_kind_and_layout_and_old_databases_gain_the_columns_once() {
+        let s = Store::open_in_memory().unwrap();
+        let v = s.create_template(DEFAULT_WORKSPACE, "Video", "", &[], 1).unwrap();
+        assert_eq!(s.get_template(v).unwrap().map(|t| (t.kind, t.layout)), Some(("video".into(), None)));
+        let layout = json!({"html": "<img src='{{photo1}}'>", "count": 1, "folder": "fit", "width": 1080, "height": 1920});
+        let p = s.create_photo_template(DEFAULT_WORKSPACE, "Grid", "n", &["fit/a.png".into()], &layout, 2).unwrap();
+        let t = s.get_template(p).unwrap().unwrap();
+        assert_eq!((t.kind.as_str(), t.layout, t.media), ("photo", Some(layout), vec!["fit/a.png".to_owned()]));
+        assert_eq!(s.list_templates(DEFAULT_WORKSPACE).unwrap().len(), 2);
+        // An older database (no kind/layout) keeps its rows and gains the columns; migrating again changes nothing.
+        s.conn.execute_batch("ALTER TABLE templates DROP COLUMN kind; ALTER TABLE templates DROP COLUMN layout;").unwrap();
+        migrate(&s.conn).unwrap();
+        migrate(&s.conn).unwrap();
+        assert_eq!(s.get_template(v).unwrap().unwrap().kind, "video");
+        assert_eq!(s.get_template(p).unwrap().unwrap().kind, "video", "a row from before the column reads as video");
+        assert_eq!(s.list_templates(DEFAULT_WORKSPACE).unwrap().len(), 2);
     }
 }

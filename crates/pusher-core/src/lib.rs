@@ -7,6 +7,7 @@ pub mod models;
 pub mod oauth;
 pub mod render;
 pub mod slots;
+pub mod still;
 pub mod tiktok;
 pub mod youtube;
 

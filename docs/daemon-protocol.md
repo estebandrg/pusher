@@ -281,3 +281,27 @@ A controlled comparison: 2-4 **arms**, each a group of approved variants (one po
 **Learning block.** "What worked so far" adds up to 3 finished experiments with `likely`/`clear` verdicts: `- "name": arm "A" led by +100% in views (clear)`.
 
 **Storage.** Tables `experiments` and `experiment_posts`, created in place when an older `pusher.db` is opened; opening again changes nothing.
+
+## Stills and photo templates
+
+Any HTML page can be rendered as a still image, and a **photo template** (a page with photo slots, filled from library photos) renders its variants as photos in the media library. Replies are `ok <json>` or `error: <reason>`; unknown fields are errors; a refused request creates and renders nothing. All commands take an optional `workspace` (default workspace when omitted); a template or variant of another workspace answers `There is no such template.` / `There is no such variant.`. Every path is **library-relative** (the workspace's `media/`): no leading `/`, no `..`, no dot folders, never through a symlink.
+
+| Command | Fields | Reply |
+|---------|--------|-------|
+| `still.render` | exactly one of `html` / `template_id` / `variant_id`; `folder` (output folder, `""` = library root, created if missing); optional `size` (`"1080x1920"`) **or** `width` + `height`, `format` (`jpeg` default, `png`, `webp`), `name`, `text`, `photos` | `{path, width, height, format}` |
+| `still.render_variants` | `template_id`, `folder`, optional `variant_ids` (default: every variant not discarded), `size` / `width`+`height`, `format` | `{photos: [{variant_id, path, width, height, format}]}` |
+| `photo_template.create` | `name`, one of `folder` (first `count` photos by name) / `photos` (exactly `count`, in order), `count` (1-36; defaults to the list length), optional `notes`, `html`, `gap`, `background`, `text_position` (`top` / `center` / `bottom` / `none`), `width`, `height` (the canvas the grid is laid out for, default 1080x1920) | `{id, photos, count}` |
+| `photo_variant.add` | `template_id` and `text` (+ optional `title`), or `variants: [{title, text}]` (1-10) | `{ids}` |
+| `photo_variants.generate` | `template_id`, `count` (1-10), optional `guidance` (what the text should be like, e.g. `"motivational fitness"`) | `{job}`; poll with `ai.job` |
+
+**Size and type.** Default 1080x1920 JPEG. Any size from 64 to 4096 pixels per side (`The size must be between 64 and 4096 pixels per side.`); `png` and `webp` are the other types (`The file type must be jpeg, png or webp.`). The page is captured by the pinned HyperFrames CLI (`hyperframes snapshot <project> --at 0 --no-end --keep -o <dir>`, needs Chrome; at most 150 s, one render at a time) and ffmpeg scales it to cover the size, crops to it exactly and encodes it. A page written for another aspect ratio is cropped, so write it for the size you ask for: `{{width}}` and `{{height}}` carry it.
+
+**Page placeholders.** `{{photo1}}`…`{{photoN}}` (the photo slots, `assets/photo-N.<ext>`), `{{text}}` (escaped), `{{width}}`, `{{height}}`, and a section `{{#text}}…{{/text}}` that is dropped when there is no text. Without `html`, `photo_template.create` lays the photos out in the grid whose cells are closest to square (6 photos on 1080x1920: 2 columns x 3 rows) with a dark text band. A custom `html` must contain every `{{photoN}}` (`The HTML has no {{photo2}} slot.`).
+
+**Photos.** png, jpeg or webp files of the library. A folder gives its first `count` photos by name (`“fit” has 4 photos; the template needs 6.`); the paths are stored with the template and checked again at every render. A variant may carry its own `photos` list in its brief; `still.render` `photos` overrides both.
+
+**Output.** The file is named from `name`, else the variant's title, else the template's name (lowercase words joined by dashes), with the library suffix rule when taken (`day-one.jpg`, `day-one-2.jpg`); an existing file is never overwritten. `still.render_variants` checks everything before the first render; if one fails midway, earlier photos stay and the error says how many were saved.
+
+**Storage.** `templates.kind` (`video` default, or `photo`) and `templates.layout` (JSON `{html, count, folder, width, height}`; `null` for video templates) are added to an older `pusher.db` when it is opened (idempotent; existing rows read as `video`). A photo template keeps its library-relative photos in `templates.media`. A photo variant's `brief` is `{kind: "photo", title, text}` (and optional `photos`). `template.get` / `template.list` rows carry `kind` and `photo` (`{count, folder, width, height}` or `null`). Photo variants appear in `variants.list` like any variant (`approved` / `discarded` through `variant.set_status`).
+
+**Writing the texts.** `photo_variants.generate` uses the Variant writer role like `variants.generate` (no analysis needed; usage recorded; job kind `generate_photo_variants`); blank texts are dropped. `template.analyze`, `variants.generate` and `variant.schedule` refuse a photo template or its variants with a pointer to the photo commands: photo variants are images, published as photos, not scheduled as videos.

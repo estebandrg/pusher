@@ -451,6 +451,9 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         let st = lock(store);
         let v = st.get_variant(id).map_err(|e| e.to_string())?.filter(|_| st.owns(ws, Owned::Variant, id).unwrap_or(false)).ok_or("There is no such variant.")?;
         let t = st.get_template(v.template_id).map_err(|e| e.to_string())?.ok_or("The variant's template is gone.")?;
+        if t.kind == "photo" {
+            return Err("A photo variant is an image, not a video: render it with still.render and publish the photos.".into());
+        }
         let a = st.get_account(account_id).map_err(|e| e.to_string())?.ok_or("There is no such account.")?;
         if !st.is_linked(ws, a.id).map_err(|e| e.to_string())? {
             return Err(format!("{} is not linked to this workspace.", a.handle));
@@ -522,6 +525,9 @@ pub(crate) fn start_variants(store: &Shared, runner: &Runner, ws: i64, id: i64, 
 
 /// `start_variants` with a reference block of winners the writer is shown (see `experiment.promote`).
 pub(crate) fn start_variants_with(store: &Shared, runner: &Runner, ws: i64, id: i64, count: u64, winners: Option<String>, now: i64) -> Result<i64, String> {
+    if lock(store).get_template(id).map_err(|e| e.to_string())?.is_some_and(|t| t.kind == "photo") {
+        return Err("This is a photo template; write its variants with photo_variants.generate.".into());
+    }
     let a = assignment_for(store, Role::VariantWriter)?;
     let job = {
         let s = lock(store);
@@ -545,7 +551,8 @@ fn on_path(program: &str) -> bool {
 
 fn template_json(t: &Template) -> Value {
     json!({"id": t.id, "name": t.name, "notes": t.notes, "media": t.media, "status": t.status,
-           "analysis": t.analysis, "error": t.error, "created_at": t.created_at})
+           "analysis": t.analysis, "error": t.error, "created_at": t.created_at, "kind": t.kind,
+           "photo": t.layout.as_ref().map(|l| json!({"count": l["count"], "folder": l["folder"], "width": l["width"], "height": l["height"]}))})
 }
 
 fn spawn<F: FnOnce() + Send + 'static>(f: F) {
@@ -567,6 +574,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
     ];
     if let Some(done) = crate::net::command(store, name, body) {
         return Some(done); // account.link_finish, network.list
+    }
+    if let Some(done) = crate::still::command(store, runner, name, body) {
+        return Some(done); // still.render, still.render_variants, photo_template.create, photo_variant.add, photo_variants.generate
     }
     if !OURS.contains(&name) {
         return None;
@@ -736,6 +746,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &["id"])?;
                 let id = int(o, "id")?;
                 mine(store, ws, Owned::Template, id, "There is no such template.")?;
+                if lock(store).get_template(id).map_err(|e| e.to_string())?.is_some_and(|t| t.kind == "photo") {
+                    return Err("This is a photo template; it has no video to analyse. Write its variants with photo_variants.generate.".into());
+                }
                 let a = assignment_for(store, Role::TemplateAnalyst)?;
                 let job = {
                     let s = lock(store);

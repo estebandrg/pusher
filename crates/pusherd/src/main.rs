@@ -18,6 +18,7 @@ mod planner;
 mod publish;
 mod runner;
 mod scheduler;
+mod still;
 mod store;
 mod tiktok;
 mod tiktok_photo;
