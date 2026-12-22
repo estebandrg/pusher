@@ -9,7 +9,7 @@ S4 "y poder copiar texto del chat. actualmente no puedo seleccionar nada de text
 
 ## Tasks
 T1 S1-S4 — chat cards filter, retry card (GUI + daemon re-render of an agent video project), Markdown for all chat text, selectable text + copy. route: inline per owner — 5 focused tests passed — commit: 66eed04
-T2 — full tests; owner checks on screen. route: parent + owner — pending — commit: -
+T2 — 708 passed, 8 ignored with two test threads (studio-renewal.md L8); on-screen review left to owner. route: inline + owner — code: 66eed04
 
 ## Log
 L1 (user) "el componente me muestra media que no quiero ver y ni si queira enlaze, ese componente tal asi como esta no me gusta. [screenshot 1] . Si falla, no me dejes el componente muerto ese, hace un componente de reintento para ello [screenshot 2] .  Me gustaria que todo elcht muestre texto en MD visual, que el modelo responda en MD yo pueda ver el resultado visual, y poder copiar texto del chat. actualmente no puedo seleccionar nada de  texto en chat."
