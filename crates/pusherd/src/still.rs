@@ -194,7 +194,7 @@ pub(crate) fn render_html(engine: &dyn Engine, scratch_root: &Path, html: &str, 
 
 // ----------------------------------------------------------- library paths --
 
-fn parts(rel: &str) -> Result<Vec<&str>, String> {
+pub(crate) fn parts(rel: &str) -> Result<Vec<&str>, String> {
     let bad = |p: &str| p == ".." || p.starts_with('.') || p.chars().any(|c| c.is_control() || c == '\\') || p.chars().count() > 100;
     let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     if rel.starts_with('/') || parts.iter().any(|p| bad(p)) {

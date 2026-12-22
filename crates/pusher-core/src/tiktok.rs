@@ -752,6 +752,7 @@ pub fn explain_api_error(code: &str) -> Option<&'static str> {
         "privacy_level_option_mismatch" => "TikTok does not allow that privacy level for this account. Reopen the publish panel to see the current options.",
         "spam_risk_too_many_posts" => "You reached TikTok's daily limit for posts made through apps. Try again tomorrow.",
         "spam_risk_user_banned_from_posting" => "TikTok has banned this account from posting.",
+        "spam_risk_too_many_pending_share" => "TikTok allows at most 5 unposted drafts in 24 hours. Post or delete some drafts in the TikTok app, then try again.",
         "reached_active_user_cap" => "Your TikTok app reached its daily limit of publishing users. Try again tomorrow.",
         "url_ownership_unverified" => "TikTok could not verify that you own the address the photos are served from. Verify the domain or URL prefix in TikTok for Developers (URL properties).",
         "rate_limit_exceeded" => "TikTok is limiting requests. Wait a minute and try again.",
@@ -1074,6 +1075,7 @@ mod tests {
         for code in ["scope_not_authorized", "rate_limit_exceeded", "access_token_invalid"] {
             assert!(explain_api_error(code).is_some(), "{code}");
         }
+        assert_eq!(explain_api_error("spam_risk_too_many_pending_share"), Some("TikTok allows at most 5 unposted drafts in 24 hours. Post or delete some drafts in the TikTok app, then try again."));
         assert!(explain_api_error("nope").is_none());
     }
 

@@ -71,12 +71,20 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("library.restore", Ws, NOW, false, "{id: a trash id}", "{path}"),
     c("library.empty_trash", Ws, ASK, false, "{}: deletes the trash for good", "{removed}"),
     // --- photos and stills ---
-    c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, multiples of 16), quality?: low|medium|high|auto, format?: png|jpeg|webp (png)}: OpenAI image model of the Photos creator role", "{photos:[library paths], paths:[files], folder, model, size, format}"),
+    c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, each side 64-4096, e.g. 1080x1920), format?: png|jpeg|webp (png)}: images made by the Codex CLI with the model of the Photos creator role (takes about 1-2 minutes per image; any quality field is ignored)", "{photos:[library paths], paths:[files], folder, model, size, format}"),
     c("still.render", Ws, NOW, true, "{html | template_id | variant_id (one of them), text?, photos?: [library photo paths], size?: \"1080x1920\" | width+height, format?: jpeg|png|webp (jpeg), folder: library folder, name?}", "{path, width, height, format}"),
     c("still.render_variants", Ws, NOW, true, "{template_id, variant_ids?: [ids] (all not discarded), size?|width+height, format?, folder}", "{photos:[{variant_id,path,width,height,format}]}"),
     c("photo_template.create", Ws, NOW, false, "{name, notes?, folder?: library folder | photos?: [library photo paths], count, html?: page with {{photo1}}…, gap?, background?, text_position?, width?, height?}", "{id, photos, count}"),
     c("photo_variant.add", Ws, NOW, false, "{template_id, variants:[{title?, text}] | title?, text}", "{ids}"),
     c("photo_variants.generate", Ws, NOW, false, "{template_id, count (1-10), guidance?}: the Variant writer writes the texts", "{job}: follow with ai.job"),
+    // --- voices and audio in videos (they spend Fish Audio credit but publish nothing) ---
+    c("fish.status", Global, NOW, false, "{}", "{has_key, model, models}: whether the owner saved a Fish Audio key, and the default model"),
+    c("voice.search", Ws, NOW, false, "{query?: part of the voice's name, language?: \"es\", mine?: only the owner's own voices, page?}", "{voices:[{id,title,description,tags,languages,author}], total, has_more}"),
+    c("voice.get", Ws, NOW, false, "{id: a Fish voice id (32 hex)}", "{id,title,…}"),
+    c("voice.create", Ws, NOW, true, "{text, voice: the voice's name or id, model?, format?: mp3|wav|opus (mp3), speed?: 0.5-2, language?, folder?: library folder, name?}: speaks the text with Fish Audio (spends credit) and saves the audio plus its word timings in the library", "{audio, words_file, duration, voice:{id,title}, model}"),
+    c("variant.get", Ws, NOW, false, "{id}", "{id,title,brief,status,slot,publish,audio,…}: audio is null or {voice,music,sfx,captions}; publish.mode is direct or draft"),
+    c("variant.set_audio", Ws, NOW, false, "{variant, voice?: {file, words_file?} | null, music?: {file, volume?: 0-3.98 (0.35)} | null, sfx?: [{file, at: seconds, volume?: 0-3.98 (1)}], captions?: true|false}: changes only the fields you name (each of voice, music and sfx is replaced whole; null or [] clears it); files are library paths of sound files; the voice's words_file defaults to its .words.json; only before the variant is scheduled", "{variant, audio}"),
+    c("variant.voiceover", Ws, NOW, true, "{variant, voice: the voice's name or id, text?: what to say (default: the variant's hook then its beats), model?, speed?: 0.5-2, language?}: makes the voice with Fish Audio (spends credit) into the library folder voiceovers/ and attaches it to the variant; the video then lasts as long as the voice", "{variant, audio, voice:{id,title}, duration, spoken}"),
     // --- TikTok photo posts ---
     c("publish.photos", Ws, ASK, false, "{account_id, photos:[library JPEG/WebP paths, 1-35, in order], title?, description?, privacy_level (e.g. SELF_ONLY, PUBLIC_TO_EVERYONE), cover_index?, disable_comment?, auto_add_music?, brand_content_toggle?, brand_organic_toggle?, ai_label? (true)}: refused with what is missing when the account has no verified photo address", "{job}: follow with publish.photos_status"),
     c("publish.photos_status", Ws, NOW, false, "{job}", "{job, state: running|done|failed, error, publish_id, post_ids}"),
@@ -86,14 +94,14 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("template.get", Ws, NOW, false, "{id}", "template"),
     c("template.analyze", Ws, NOW, false, "{id}", "{job}: follow with ai.job"),
     c("variants.generate", Ws, NOW, false, "{template_id, count (1-10)}", "{job}: follow with ai.job"),
-    c("variants.list", Ws, NOW, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish,metrics}]}"),
+    c("variants.list", Ws, NOW, false, "{template_id?}", "{variants:[{id,template_id,title,brief,status,slot_id,slot,publish:{status,error,retry,privacy,mode: direct|draft},metrics}]}: a variant whose draft reached the TikTok inbox has status sent_to_inbox (not published, not measured)"),
     c("variant.set_status", Ws, NOW, false, "{id, status: draft|approved|discarded}", "{}"),
     c("variant.schedule", Ws, NOW, false, "{id, account_id, at: unix seconds, local_hour: 0-23, auto_publish?}", "{slot_id,…}"),
     c("variant.unschedule", Ws, ASK, false, "{id}", "{}"),
     c("slots.overview", Ws, NOW, false, "{from?, to?: unix seconds}", "{slots:[…]}"),
-    c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, …} | null}", "{}"),
-    c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?}: posts a rendered slot now", "{publish}"),
-    c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry}"),
+    c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, mode?: direct|draft, …} | null}: mode draft sends the video to the TikTok inbox at its time instead of posting it", "{}"),
+    c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?, mode?: direct|draft}: posts a rendered slot now; mode draft (default direct, privacy_level optional) sends it to the owner's TikTok inbox as a draft so they add a trending sound in the app (needs the video.upload permission)", "{publish}"),
+    c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry,mode}"),
     c("slot.list", Ws, NOW, false, "{from?, to?}", "{slots}"),
     c("slot.get", Ws, NOW, false, "{id}", "slot"),
     c("slot.cancel", Ws, ASK, false, "{id}", "{}"),
@@ -143,16 +151,14 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("workspace.link_account", OwnWorkspace, ASK, false, "{account}: to this workspace", "{}"),
     c("workspace.unlink_account", OwnWorkspace, ASK, false, "{account}: from this workspace", "{}"),
     // --- models ---
-    c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], has_key:{openai}, image_models}"),
-    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode|openai, model}", "{}"),
+    c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], providers:[{provider,installed}]}"),
+    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode for the other roles, codex for photos-creator, model}", "{}"),
     c("models.suggest", Global, NOW, false, "{provider}", "{models}"),
     c("models.test", Ws, ASK, false, "{provider, model}", "{job}"),
 ];
 
 /// What the agent cannot run, and why. Said to the model when it tries.
 pub(crate) const DENIED: &[(&str, &str)] = &[
-    ("models.set_key", "the owner types API keys in Models; they never pass through the chat"),
-    ("models.clear_key", "the owner removes API keys in Models"),
     ("chat.agent", "that is this chat itself"),
     ("chat.plan", "the owner's calendar planner; plan with your own tools (variant.schedule, create_campaign)"),
     ("plan.get", "belongs to the calendar planner"),
@@ -166,6 +172,9 @@ pub(crate) const DENIED: &[(&str, &str)] = &[
     ("rules.check", "variant.schedule applies the rules itself"),
     ("agent.confirm", "only the owner confirms an action, with the button on its card"),
     ("agent.cancel", "only the owner cancels an action, with the button on its card"),
+    ("fish.set_key", "the Fish Audio key is the owner's: they save it in Models"),
+    ("fish.clear_key", "the Fish Audio key is the owner's: they remove it in Models"),
+    ("fish.set_model", "the owner picks the default Fish model in Models; pass model to voice.create or variant.voiceover for one request"),
     ("ping", "daemon control"),
     ("enqueue", "daemon control"),
     ("status", "daemon control"),
@@ -190,7 +199,11 @@ Rules: delete always goes to the trash (library.delete) and can be restored (lib
 Commands marked [needs the owner's confirmation] (publishing and auto_publish, emptying the trash, removing or cancelling, changing an account's keys or links, marking a post as published, changing models) do NOT run when you call them: \
 the daemon checks the arguments, shows the owner a card with what will happen and a Confirmar/Cancelar pair, and answers waiting for the owner's confirmation. Only the owner's click runs it; you cannot confirm or cancel, and it expires in 30 minutes. \
 Do not call it again: say in your reply exactly what is waiting and that the owner confirms it on the card. TikTok posts need an explicit privacy_level, and only SELF_ONLY for an app that is not audited. \
-If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. Not allowed: ",
+If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. \
+Audio in videos: the voice is chosen per request, by the name or id the owner gives (use voice.search first when you are not sure which voice they mean, and say which one you used); never assume a fixed voice. \
+variant.voiceover makes the voice of a variant from its own script (or the text you give) with Fish Audio, which spends the owner's credit, so do it once per request; \
+variant.set_audio adds music, sound effects and captions. Turn captions on only when the owner asks for them. Music and sound effects are sound files of the media library (find them with library.list; a folder the owner names holds the music); \
+an effect's `at` is the second of the video where it starts. All of this must be set before the variant is scheduled. If no Fish key is saved, say that the owner adds it in Models. Not allowed: ",
     );
     out.push_str(&DENIED.iter().take(2).map(|(n, why)| format!("{n} ({why})")).collect::<Vec<_>>().join("; "));
     out.push_str(" and daemon control.\nCommands (args → result):\n");
@@ -287,7 +300,7 @@ fn take(store: &flow::Shared, ws: i64, id: &str, to: &'static str) -> Result<Pen
 /// `agent.confirm`: the owner's click. Runs the action once.
 pub(crate) fn confirm(store: &flow::Shared, runner: &flow::Runner, ws: i64, id: &str) -> Result<Value, String> {
     let p = take(store, ws, id, "confirmed")?;
-    let outcome = call_once(store, runner, &p.command, &p.body).map_err(|e| redact(&e));
+    let outcome = call_once(store, runner, &p.command, &p.body);
     let key = crate::agent::store_key(store);
     match &outcome {
         Ok(result) => {
@@ -325,11 +338,6 @@ pub(crate) fn cancel(store: &flow::Shared, ws: i64, id: &str) -> Result<Value, S
         s["detail"] = json!(detail);
     });
     Ok(json!({"state": "cancelled"}))
-}
-
-/// The saved OpenAI key never leaves in a message.
-fn redact(text: &str) -> String {
-    flow::data_dir().map_or_else(|_| text.to_owned(), |d| crate::openai::redact(&d, text))
 }
 
 /// Keep an action for the owner: the card shows `summary`, the click runs `command` with `body`.
@@ -379,7 +387,7 @@ fn fields(name: &str) -> Option<&'static [&'static str]> {
         "models.test" => &["workspace", "provider", "model"],
         "slot.cancel" | "slot.mark_published" | "campaign.remove" | "experiment.cancel" | "variant.unschedule" => &["workspace", "id"],
         "slot.set_auto_publish" => &["workspace", "id", "auto_publish"],
-        "slot.publish" => &["workspace", "id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"],
+        "slot.publish" => &["workspace", "id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label", "mode"],
         "account.remove" | "account.clear_oauth" | "account.unlink" => &["id"],
         "account.update" => &["id", "note", "hue"],
         "account.link_start" => &["id", "scopes"],
@@ -447,18 +455,25 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
         }
         "slot.publish" => {
             let id = owned(Owned::Slot, "id", "There is no such slot.")?;
-            let privacy = flow::text(args, "privacy_level")?;
+            let mode = crate::publish::PostMode::from_args(args)?;
+            let privacy = flow::privacy_of(args, mode)?;
             for k in ["disable_comment", "disable_duet", "disable_stitch", "ai_label"] {
                 flow::opt_flag(args, k, false)?;
             }
             flow::opt_text(args, "caption")?;
-            format!("Post slot #{id} on its account now with privacy {privacy}")
+            match mode {
+                crate::publish::PostMode::Direct => format!("Post slot #{id} on its account now with privacy {privacy}"),
+                crate::publish::PostMode::Draft => format!("Send slot #{id} to its TikTok account's inbox as a draft (nothing is posted; the owner adds a sound and posts it in the app)"),
+            }
         }
         "slot.set_auto_publish" => {
             let id = owned(Owned::Slot, "id", "There is no such slot.")?;
             match args.get("auto_publish") {
                 None => return Err("auto_publish must be an object or null".into()),
                 Some(Value::Null) => format!("Stop slot #{id} from posting by itself"),
+                Some(a) if flow::parse_auto_publish(a).is_ok_and(|p| flow::post_mode(&p) == crate::publish::PostMode::Draft) => {
+                    format!("Send slot #{id} to its TikTok account's inbox as a draft when it is due (nothing is posted; the owner adds a sound and posts it in the app)")
+                }
                 Some(_) => format!("Let slot #{id} post by itself when it is due"),
             }
         }
@@ -489,9 +504,6 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
         "models.test" => {
             let provider = Provider::parse(flow::text(args, "provider")?).ok_or("unknown provider")?;
             let model = flow::text(args, "model")?.trim().to_owned();
-            if !provider.is_cli() {
-                return Err("OpenAI is not a model CLI; the Photos creator is checked when it makes photos.".into());
-            }
             pusher_core::models::valid_model(&model)?;
             format!("Run a connection test of {model} ({})", provider.as_str())
         }
@@ -641,7 +653,6 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     let body = Value::Object(args).to_string();
     let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner, &name, &body) };
     let result = done.map_err(|e| {
-        let e = redact(&e);
         Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) }
     })?;
     let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).ok().map(|d| d.0);
@@ -666,13 +677,13 @@ mod tests {
     #[test]
     fn every_daemon_command_is_allowed_or_denied() {
         let net = ["account.link_finish", "network.list"];
-        let known = flow::OURS.iter().chain(crate::still::OURS.iter()).chain(net.iter());
+        let known = flow::OURS.iter().chain(crate::still::OURS.iter()).chain(crate::fish::OURS.iter()).chain(net.iter());
         for name in known {
             assert!(find(name).is_some() || DENIED.iter().any(|(n, _)| n == name), "{name} is neither in agent_commands::COMMANDS nor in DENIED");
         }
         for c in COMMANDS {
             let slot = c.name.starts_with("slot.") && !flow::OURS.contains(&c.name);
-            assert!(slot || flow::OURS.contains(&c.name) || crate::still::OURS.contains(&c.name) || net.contains(&c.name), "{} is not a daemon command", c.name);
+            assert!(slot || flow::OURS.contains(&c.name) || crate::still::OURS.contains(&c.name) || crate::fish::OURS.contains(&c.name) || net.contains(&c.name), "{} is not a daemon command", c.name);
         }
     }
 }

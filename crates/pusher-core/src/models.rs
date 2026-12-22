@@ -2,7 +2,7 @@
 //!
 //! Pure: this builds command lines and reads their output. Running the process
 //! (timeouts, killing, one job at a time) lives in `pusherd`. The CLIs are the
-//! owner's own `claude` and `opencode`; nothing here knows a key or a URL.
+//! owner's own `claude`, `opencode` and `codex`; nothing here knows a key or a URL.
 
 use serde_json::Value;
 use std::time::Duration;
@@ -17,30 +17,26 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum Provider {
     Claude,
     Opencode,
-    /// HTTP, not a CLI: only the photos-creator role uses it.
-    Openai,
+    /// The owner's Codex CLI (ChatGPT plan): only the photos-creator role uses it.
+    Codex,
 }
 
 impl Provider {
-    /// The providers that run as a CLI. `Openai` is not one of them.
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Opencode];
+    /// Every provider; each one is a CLI.
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Opencode, Provider::Codex];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
             Provider::Opencode => "opencode",
-            Provider::Openai => "openai",
+            Provider::Codex => "codex",
         }
     }
 
-    /// Any provider by name, the HTTP one included.
+    /// A provider by name. A name this version does not know (`openai`, from
+    /// before the photos went through Codex) is `None`.
     pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().chain([Provider::Openai]).find(|p| p.as_str() == s)
-    }
-
-    /// Whether the provider is run as a subprocess.
-    pub fn is_cli(self) -> bool {
-        self != Provider::Openai
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
     }
 
     /// The executable name looked up on `PATH`.
@@ -99,29 +95,16 @@ pub struct Assignment {
     pub model: String,
 }
 
-/// OpenAI image model ids start with this.
-pub const IMAGE_MODEL_PREFIX: &str = "gpt-image-";
-/// Image models worth suggesting (gpt-image-1 is shut down).
-pub const IMAGE_MODELS: [&str; 2] = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"];
-
-/// Whether the role is done over HTTP rather than by a model CLI.
-pub fn role_is_http(role: Role) -> bool {
-    role == Role::PhotosCreator
-}
-
-/// Check a role/provider/model choice: the photos-creator takes only OpenAI
-/// image models; every other role takes only CLI providers.
+/// Check a role/provider/model choice: the photos-creator takes only the
+/// Codex CLI; every other role takes only claude or opencode.
 pub fn valid_assignment(role: Role, provider: Provider, model: &str) -> Result<(), String> {
     valid_model(model)?;
-    if role_is_http(role) {
-        if provider != Provider::Openai {
-            return Err("The Photos creator uses OpenAI: choose the openai provider.".into());
+    if role == Role::PhotosCreator {
+        if provider != Provider::Codex {
+            return Err("The Photos creator makes images with the Codex CLI: choose the codex provider.".into());
         }
-        if !model.starts_with(IMAGE_MODEL_PREFIX) {
-            return Err(format!("The Photos creator needs an OpenAI image model (an id starting {IMAGE_MODEL_PREFIX}), for example {}.", IMAGE_MODELS[0]));
-        }
-    } else if !provider.is_cli() {
-        return Err("OpenAI is only for the Photos creator; choose claude or opencode for this role.".into());
+    } else if provider == Provider::Codex {
+        return Err("Codex is only for the Photos creator; choose claude or opencode for this role.".into());
     }
     Ok(())
 }
@@ -152,9 +135,6 @@ pub struct Request {
 impl Request {
     pub fn new(provider: Provider, model: &str, prompt: &str, schema: Option<Value>) -> Result<Self, String> {
         valid_model(model)?;
-        if !provider.is_cli() {
-            return Err("This provider is not a CLI: it cannot run a prompt.".into());
-        }
         if prompt.trim().is_empty() {
             return Err("The prompt is empty.".into());
         }
@@ -187,15 +167,19 @@ impl Request {
                 a.push(self.model.clone());
                 a
             }
-            // `Request::new` refuses it; nothing here ever runs it.
-            Provider::Openai => Vec::new(),
+            Provider::Codex => {
+                let mut a: Vec<String> = [
+                    "codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-m",
+                ]
+                .map(String::from)
+                .into();
+                a.push(self.model.clone());
+                a
+            }
         };
-        if argv.is_empty() {
-            return argv;
-        }
         let prompt = match (self.provider, &self.schema) {
-            // opencode has no schema flag: ask for it, then check the shape here.
-            (Provider::Opencode, Some(schema)) => format!(
+            // opencode and codex have no schema flag: ask for it, then check the shape here.
+            (Provider::Opencode | Provider::Codex, Some(schema)) => format!(
                 "{prompt}\n\nReply with ONLY a JSON value, no prose and no code fence, that follows this JSON Schema:\n{schema}"
             ),
             _ => prompt,
@@ -463,11 +447,68 @@ pub fn parse_opencode(stdout: &str, schema: Option<&Value>) -> Result<Reply, Mod
     Ok(Reply { value, usage })
 }
 
+/// `codex exec --json`: one JSON event per line. The reply is the
+/// `agent_message` texts; tokens come from `turn.completed`. An `error` item
+/// with severity `warning` (for example about the owner's global instructions)
+/// is not fatal; any other error, or `turn.failed`, is.
+pub fn parse_codex(stdout: &str, schema: Option<&Value>) -> Result<Reply, ModelError> {
+    let mut texts: Vec<String> = Vec::new();
+    let mut usage = Usage::default();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
+        match event.get("type").and_then(Value::as_str) {
+            Some("item.completed") => {
+                let item = event.get("item");
+                match item.and_then(|i| i.get("type")).and_then(Value::as_str) {
+                    Some("agent_message") => {
+                        if let Some(t) = item.and_then(|i| i.get("text")).and_then(Value::as_str) {
+                            texts.push(t.to_owned());
+                        }
+                    }
+                    Some("error") => {
+                        let severity = item.and_then(|i| i.get("severity")).and_then(Value::as_str).unwrap_or("");
+                        if severity != "warning" {
+                            let why = item.and_then(|i| i.get("message")).and_then(Value::as_str).unwrap_or("codex reported an error");
+                            return Err(ModelError::Failed(clip(why)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("turn.failed") => {
+                let why = event.pointer("/error/message").and_then(Value::as_str).unwrap_or("the turn failed");
+                return Err(ModelError::Failed(clip(why)));
+            }
+            Some("error") => {
+                let why = event.get("message").and_then(Value::as_str).unwrap_or("codex reported an error");
+                return Err(ModelError::Failed(clip(why)));
+            }
+            Some("turn.completed") => {
+                if let Some(u) = event.get("usage") {
+                    usage.input_tokens += num(u.get("input_tokens"));
+                    usage.output_tokens += num(u.get("output_tokens")) + num(u.get("reasoning_output_tokens"));
+                    usage.cache_read_tokens += num(u.get("cached_input_tokens"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = texts.join("\n");
+    if text.trim().is_empty() {
+        return Err(ModelError::NotJson("codex returned no text".into()));
+    }
+    let value = extract_json(&text).ok_or_else(|| ModelError::NotJson(clip(&text)))?;
+    if let Some(schema) = schema {
+        check_shape(&value, schema).map_err(ModelError::WrongShape)?;
+    }
+    Ok(Reply { value, usage })
+}
+
 pub fn parse(provider: Provider, stdout: &str, schema: Option<&Value>) -> Result<Reply, ModelError> {
     match provider {
         Provider::Claude => parse_claude(stdout, schema),
         Provider::Opencode => parse_opencode(stdout, schema),
-        Provider::Openai => Err(ModelError::Failed("OpenAI is not a CLI provider.".into())),
+        Provider::Codex => parse_codex(stdout, schema),
     }
 }
 
@@ -484,6 +525,7 @@ mod tests {
 
     const CLAUDE: &str = include_str!("../fixtures/claude-structured.json");
     const OPENCODE: &str = include_str!("../fixtures/opencode-run.jsonl");
+    const CODEX: &str = include_str!("../fixtures/codex-exec.jsonl");
 
     fn schema() -> Value {
         json!({"type":"object","properties":{"ok":{"type":"boolean"},"word":{"type":"string"}},"required":["ok","word"]})
@@ -514,29 +556,69 @@ mod tests {
     }
 
     #[test]
-    fn photos_creator_is_an_openai_http_role_and_existing_roles_are_unchanged() {
+    fn photos_creator_is_a_codex_role_and_existing_roles_are_unchanged() {
         assert_eq!(Role::parse("photos-creator"), Some(Role::PhotosCreator));
         assert_eq!(Role::PhotosCreator.label(), "Photos creator");
         let old: Vec<_> = Role::ALL[..3].iter().map(|r| (r.as_str(), r.label())).collect();
         assert_eq!(old, [("template_analyst", "Template analyst"), ("variant_writer", "Variant writer"), ("planner", "Planner")]);
-        assert_eq!(Provider::ALL, [Provider::Claude, Provider::Opencode]);
-        assert_eq!(Provider::parse("openai"), Some(Provider::Openai));
-        assert!(!Provider::Openai.is_cli() && Provider::Claude.is_cli());
-        // No CLI request is ever built for it.
-        assert!(Request::new(Provider::Openai, "gpt-image-2.6-flare", "draw", None).is_err());
-        assert!(parse(Provider::Openai, "{}", None).is_err());
+        assert_eq!(Provider::ALL, [Provider::Claude, Provider::Opencode, Provider::Codex]);
+        assert_eq!(Provider::parse("codex"), Some(Provider::Codex));
+        assert_eq!(Provider::parse("openai"), None, "the old API provider is gone");
+        assert!(!Provider::Codex.enforces_schema());
     }
 
     #[test]
     fn assignments_follow_the_role_rules() {
-        for m in IMAGE_MODELS.into_iter().chain(["gpt-image-9"]) {
-            assert!(valid_assignment(Role::PhotosCreator, Provider::Openai, m).is_ok(), "{m}");
+        assert!(valid_assignment(Role::PhotosCreator, Provider::Codex, "gpt-6.1-sol").is_ok());
+        assert!(valid_assignment(Role::PhotosCreator, Provider::Codex, "-m").is_err());
+        let openai_gone = valid_assignment(Role::PhotosCreator, Provider::Claude, "sonnet").unwrap_err();
+        assert!(openai_gone.contains("codex provider"), "{openai_gone}");
+        assert!(valid_assignment(Role::PhotosCreator, Provider::Opencode, "opencode/x").unwrap_err().contains("codex provider"));
+        for role in [Role::TemplateAnalyst, Role::VariantWriter, Role::Planner] {
+            let e = valid_assignment(role, Provider::Codex, "gpt-6.1-sol").unwrap_err();
+            assert!(e.contains("only for the Photos creator") && e.contains("claude or opencode"), "{e}");
         }
-        assert!(valid_assignment(Role::PhotosCreator, Provider::Openai, "gpt-5").unwrap_err().contains("image model"));
-        assert!(valid_assignment(Role::PhotosCreator, Provider::Claude, "gpt-image-2.6-flare").unwrap_err().contains("openai"));
-        assert!(valid_assignment(Role::Planner, Provider::Openai, "gpt-image-2.6-flare").is_err());
         assert!(valid_assignment(Role::Planner, Provider::Claude, "sonnet").is_ok());
         assert!(valid_assignment(Role::VariantWriter, Provider::Opencode, "opencode/x").is_ok());
+    }
+
+    #[test]
+    fn codex_argv_is_the_command_that_was_measured() {
+        let a = Request::new(Provider::Codex, "gpt-6.1-sol", "Draw two cats.", None).unwrap().argv();
+        assert_eq!(
+            a,
+            ["codex", "exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-m", "gpt-6.1-sol", "Draw two cats."]
+        );
+        let with_schema = Request::new(Provider::Codex, "m", "Make it.", Some(schema())).unwrap().argv();
+        let prompt = with_schema.last().unwrap();
+        assert!(prompt.starts_with("Make it.") && prompt.contains("ONLY a JSON value") && prompt.contains("\"required\""));
+    }
+
+    #[test]
+    fn the_real_codex_events_parse_with_text_usage_and_a_warning_is_not_fatal() {
+        let reply = parse_codex(CODEX, Some(&schema())).unwrap();
+        assert_eq!(reply.value, json!({"ok": true, "word": "pusher"}));
+        assert_eq!((reply.usage.input_tokens, reply.usage.output_tokens, reply.usage.cache_read_tokens), (66_000, 150, 40_000));
+        assert_eq!(parse(Provider::Codex, CODEX, None).unwrap().value["word"], "pusher");
+    }
+
+    #[test]
+    fn codex_failures_are_reported() {
+        let item = |kind: &str, extra: &str| format!(r#"{{"type":"item.completed","item":{{"type":"{kind}"{extra}}}}}"#);
+        let text = item("agent_message", r#","text":"{\"ok\":true,\"word\":\"a\"}""#);
+        let hard = item("error", r#","message":"quota exceeded""#);
+        assert!(matches!(parse_codex(&format!("{hard}\n{text}"), None), Err(ModelError::Failed(m)) if m == "quota exceeded"));
+        let failed = r#"{"type":"turn.failed","error":{"message":"model not found"}}"#;
+        assert!(matches!(parse_codex(&format!("{text}\n{failed}"), None), Err(ModelError::Failed(m)) if m == "model not found"));
+        let warn = item("error", r#","message":"big","severity":"warning""#);
+        assert!(parse_codex(&format!("{warn}\n{text}"), None).is_ok());
+        assert!(matches!(parse_codex("", None), Err(ModelError::NotJson(_))));
+        assert!(matches!(parse_codex(&item("agent_message", r#","text":"I cannot.""#), None), Err(ModelError::NotJson(_))));
+        let wrong = item("agent_message", r#","text":"{\"ok\":1}""#);
+        assert!(matches!(parse_codex(&wrong, Some(&schema())), Err(ModelError::WrongShape(_))));
+        // Several messages join into one text.
+        let two = format!("{}\n{}", item("agent_message", r#","text":"Here:""#), item("agent_message", r#","text":"{\"a\":1}""#));
+        assert_eq!(parse_codex(&two, None).unwrap().value, json!({"a": 1}));
     }
 
     #[test]
@@ -561,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_prompt_cannot_be_read_as_a_flag() {
-        for p in [Provider::Claude, Provider::Opencode] {
+        for p in Provider::ALL {
             let a = Request::new(p, "m", "--dangerously-skip-permissions", None).unwrap().argv();
             assert!(a.last().unwrap().starts_with("Task:\n--dangerously"), "{p:?}");
         }

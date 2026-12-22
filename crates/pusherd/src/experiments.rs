@@ -138,7 +138,13 @@ fn parse_spec(store: &Shared, ws: i64, o: &Map<String, Value>, now: i64) -> Resu
     };
     let auto_publish = match o.get("auto_publish") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(parse_auto_publish(v)?),
+        Some(v) => {
+            let auto = parse_auto_publish(v)?;
+            if crate::flow::post_mode(&auto) == crate::publish::PostMode::Draft {
+                return Err(crate::store::NO_DRAFT_FOR_EXPERIMENT.into());
+            }
+            Some(auto)
+        }
     };
     // Accounts and variants of this workspace only (another workspace's row answers like a missing one).
     {
@@ -1024,6 +1030,41 @@ mod tests {
         assert_eq!(arm(&got, "A")["posts"], 2);
         assert_eq!(rpc(&e, "experiment.list", json!({})).unwrap()["experiments"][0]["id"], id);
         let _ = single;
+    }
+
+    const NOT_A_DRAFT: &str = "Experiment posts must be published directly so they can be measured.";
+
+    // S5 (T8): a draft cannot be measured, so no way of storing or sending one exists for a slot of an experiment.
+    #[test]
+    fn t8_an_experiment_slot_refuses_draft_mode_everywhere_and_stores_or_sends_nothing() {
+        let e = env("nodraft", 1);
+        let a = variants(&e, "A", 1);
+        let b = variants(&e, "B", 1);
+        let all: Vec<i64> = a.iter().chain(&b).copied().collect();
+        // Creating with a draft consent is refused whole.
+        let draft = json!({"mode": "draft"});
+        assert_eq!(rpc(&e, "experiment.create", spec(&e, &a, &b, 1, json!({"auto_publish": draft}))).unwrap_err(), NOT_A_DRAFT);
+        untouched(&e, &all);
+        // A direct consent still creates it.
+        let direct = json!({"privacy_level": "SELF_ONLY"});
+        let id = rpc(&e, "experiment.create", spec(&e, &a, &b, 1, json!({"auto_publish": direct}))).unwrap()["id"].as_i64().unwrap();
+        let slot = slots_of(&e, id)[0].2;
+        let before = lock(&e.s).slot_auto_publish(slot).unwrap();
+        // slot.set_auto_publish with a draft is refused and the old consent stays.
+        assert_eq!(rpc(&e, "slot.set_auto_publish", json!({"id": slot, "auto_publish": {"mode": "draft"}})).unwrap_err(), NOT_A_DRAFT);
+        assert_eq!(lock(&e.s).slot_auto_publish(slot).unwrap(), before);
+        // slot.publish as a draft is refused before anything is sent.
+        assert_eq!(rpc(&e, "slot.publish", json!({"id": slot, "mode": "draft"})).unwrap_err(), NOT_A_DRAFT);
+        assert_eq!(rpc(&e, "publish.status", json!({"slot_id": slot})).unwrap()["status"], "none");
+        // A direct consent can still be changed on the slot.
+        rpc(&e, "slot.set_auto_publish", json!({"id": slot, "auto_publish": {"privacy_level": "PUBLIC_TO_EVERYONE"}})).unwrap();
+        assert_eq!(lock(&e.s).slot_auto_publish(slot).unwrap().unwrap()["privacy_level"], "PUBLIC_TO_EVERYONE");
+        // A slot outside an experiment keeps drafts.
+        let single = variants(&e, "S", 1)[0];
+        let loose = rpc(&e, "variant.schedule", json!({"id": single, "account_id": e.accounts[0], "at": 2_300_000_000_i64, "local_hour": 10, "auto_publish": {"mode": "draft"}})).unwrap()["slot_id"].as_i64().unwrap();
+        assert_eq!(lock(&e.s).slot_auto_publish(loose).unwrap().unwrap()["mode"], "draft");
+        rpc(&e, "slot.set_auto_publish", json!({"id": loose, "auto_publish": null})).unwrap();
+        rpc(&e, "slot.set_auto_publish", json!({"id": loose, "auto_publish": {"mode": "draft"}})).unwrap();
     }
 
     // S3: if any post cannot be scheduled, nothing of the experiment is kept.

@@ -20,6 +20,15 @@ CREATE TABLE IF NOT EXISTS publishes (
 CREATE INDEX IF NOT EXISTS publishes_slot ON publishes(slot_id, id);
 ";
 
+/// `mode` (`direct` or `draft`) was added after the first release; existing rows are direct posts.
+pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let have: Vec<String> = conn.prepare("PRAGMA table_info(publishes)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    if !have.iter().any(|c| c == "mode") {
+        conn.execute("ALTER TABLE publishes ADD COLUMN mode TEXT NOT NULL DEFAULT 'direct'", [])?;
+    }
+    Ok(())
+}
+
 /// `preparing` (checking with TikTok), `uploading`, `processing` (TikTok has the
 /// file), `complete`, `failed`.
 pub const ACTIVE: [&str; 3] = ["preparing", "uploading", "processing"];
@@ -37,14 +46,16 @@ pub struct Publish {
     pub retry: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// `direct` (posted) or `draft` (sent to the TikTok inbox).
+    pub mode: String,
 }
 
-const COLUMNS: &str = "id, slot_id, account_id, status, publish_id, privacy, caption, error, retry, created_at, updated_at";
+const COLUMNS: &str = "id, slot_id, account_id, status, publish_id, privacy, caption, error, retry, created_at, updated_at, mode";
 
 fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Publish> {
     Ok(Publish {
         id: r.get(0)?, slot_id: r.get(1)?, account_id: r.get(2)?, status: r.get(3)?, publish_id: r.get(4)?, privacy: r.get(5)?, caption: r.get(6)?,
-        error: r.get(7)?, retry: r.get::<_, i64>(8)? != 0, created_at: r.get(9)?, updated_at: r.get(10)?,
+        error: r.get(7)?, retry: r.get::<_, i64>(8)? != 0, created_at: r.get(9)?, updated_at: r.get(10)?, mode: r.get(11)?,
     })
 }
 
@@ -52,18 +63,23 @@ impl Store {
     /// Start an attempt. Refuses while another is running for the same slot,
     /// so one click or one retry can never post a video twice.
     pub fn begin_publish(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, now: i64) -> Result<i64, String> {
+        self.begin_publish_mode(slot_id, account_id, privacy, caption, "direct", now)
+    }
+
+    pub fn begin_publish_mode(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, mode: &str, now: i64) -> Result<i64, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let busy: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status IN ('preparing','uploading','processing')", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
         if busy > 0 {
             return Err("This video is already being published.".into());
         }
-        let done: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status = 'complete'", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        // A draft in the owner's inbox is not a post: it can be sent again or posted directly.
+        let done: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status = 'complete' AND mode = 'direct'", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
         if done > 0 {
             return Err("This video was already published.".into());
         }
         tx.execute(
-            "INSERT INTO publishes (slot_id, account_id, status, privacy, caption, created_at, updated_at) VALUES (?1, ?2, 'preparing', ?3, ?4, ?5, ?5)",
-            params![slot_id, account_id, privacy, caption, now],
+            "INSERT INTO publishes (slot_id, account_id, status, privacy, caption, created_at, updated_at, mode) VALUES (?1, ?2, 'preparing', ?3, ?4, ?5, ?5, ?6)",
+            params![slot_id, account_id, privacy, caption, now, mode],
         ).map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
         tx.commit().map_err(|e| e.to_string())?;
@@ -133,8 +149,21 @@ mod tests {
         assert_ne!(first, second, "a failed attempt can be retried");
         s.set_publish(second, "complete", Some("v_pub~1"), None, false, 14).unwrap();
         assert!(s.begin_publish(slot, acc, "SELF_ONLY", "cap", 15).unwrap_err().contains("already published"));
+        assert!(s.begin_publish_mode(slot, acc, "SELF_ONLY", "", "draft", 16).unwrap_err().contains("already published"), "a posted video is not sent as a draft either");
         let last = s.latest_publish(slot).unwrap().unwrap();
         assert_eq!((last.status.as_str(), last.publish_id.as_deref(), last.retry), ("complete", Some("v_pub~1"), false));
+    }
+
+    #[test]
+    fn a_draft_in_the_inbox_does_not_block_another_draft_or_a_direct_post() {
+        let (mut s, acc, slot) = store_with_slot();
+        let draft = s.begin_publish_mode(slot, acc, "SELF_ONLY", "", "draft", 10).unwrap();
+        s.set_publish(draft, "complete", None, None, false, 11).unwrap();
+        let again = s.begin_publish_mode(slot, acc, "SELF_ONLY", "", "draft", 12).unwrap();
+        s.set_publish(again, "complete", None, None, false, 13).unwrap();
+        let direct = s.begin_publish(slot, acc, "SELF_ONLY", "cap", 14).unwrap();
+        s.set_publish(direct, "complete", Some("v_pub~2"), None, false, 15).unwrap();
+        assert!(s.begin_publish(slot, acc, "SELF_ONLY", "cap", 16).unwrap_err().contains("already published"), "a direct post is never repeated");
     }
 
     #[test]

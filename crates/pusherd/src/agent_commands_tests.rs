@@ -1,5 +1,5 @@
 //! The generic `pusher` tool: the owner's examples (S1-S4) as scripted agent plans against fakes
-//! (OpenAI Images, TikTok, a still engine), the deny list, the gates and the RPCs behind them.
+//! (the Codex CLI, TikTok, a still engine), the deny list, the gates and the RPCs behind them.
 
 use super::tests::*;
 use super::*;
@@ -95,11 +95,38 @@ fn serve_status(status: u16, reply: impl Fn(&str, &Value) -> String + Send + 'st
     Fake { port, seen, stop }
 }
 
-fn openai_fake() -> Fake {
-    serve(|_, body| {
-        let n = body["n"].as_u64().unwrap_or(1);
-        json!({"data": (0..n).map(|_| json!({"b64_json": "aGVsbG8="})).collect::<Vec<_>>()}).to_string()
-    })
+/// The fake `codex`: what the Photos creator asked for (`prompt`, model) and what happens next.
+struct FakeCodex {
+    home: PathBuf,
+    asked: Vec<(String, String)>,
+    fail: Option<ModelError>,
+}
+
+static CODEX: Mutex<Option<FakeCodex>> = Mutex::new(None);
+
+/// A Codex request is answered here, not by the chat's plan: it writes the images into the fake home like the real CLI.
+fn codex_answer(r: &Request) -> Result<Reply, ModelError> {
+    let mut guard = CODEX.lock().unwrap_or_else(|e| e.into_inner());
+    let codex = guard.as_mut().expect("a fake codex");
+    codex.asked.push((r.model.clone(), r.prompt.clone()));
+    if let Some(e) = codex.fail.clone() {
+        return Err(e);
+    }
+    let n: usize = if r.prompt.contains(" separate images") {
+        r.prompt.split(" separate images").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap()
+    } else {
+        1
+    };
+    let dir = codex.home.join("generated_images/thread-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<String> = (0..n)
+        .map(|_| {
+            let path = dir.join(format!("exec-{}.png", codex.asked.len() * 100 + std::fs::read_dir(&dir).unwrap().count()));
+            ffmpeg_image(&path, 400, 300);
+            path.display().to_string()
+        })
+        .collect();
+    Ok(Reply { value: json!({"paths": paths}), usage: Usage::default() })
 }
 
 fn tiktok_fake() -> Fake {
@@ -123,14 +150,15 @@ struct Env {
     base: PathBuf,
     lib: PathBuf,
     engine: Arc<FakeEngine>,
-    openai: Fake,
+    codex_home: PathBuf,
     store: Shared,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
-        *crate::openai::TEST_BASE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::codex_images::set_home_override(None);
+        *CODEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *crate::still::TEST_ENGINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::tiktok::set_endpoints(None);
         crate::publish::POLL_MS.store(5000, Ordering::Relaxed);
@@ -140,21 +168,22 @@ impl Drop for Env {
     }
 }
 
-/// A data directory with a library, an OpenAI fake with a saved key, a Photos creator model and a fake still engine.
+/// A data directory with a library, a fake Codex home, a Photos creator model and a fake still engine.
 fn env_with(delay_ms: u64) -> Env {
     let guard = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let base = scratch("cmd");
     flow::set_data_dir(base.clone());
     let lib = base.join("media");
     std::fs::create_dir_all(&lib).unwrap();
-    let openai = openai_fake();
-    *crate::openai::TEST_BASE.lock().unwrap() = Some(format!("http://127.0.0.1:{}", openai.port));
-    crate::openai::set_key(&base, "sk-test-SECRET-123").unwrap();
+    let codex_home = base.join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    crate::codex_images::set_home_override(Some(codex_home.clone()));
+    *CODEX.lock().unwrap() = Some(FakeCodex { home: codex_home.clone(), asked: Vec::new(), fail: None });
     let engine = Arc::new(FakeEngine { delay_ms, ..Default::default() });
     *crate::still::TEST_ENGINE.lock().unwrap() = Some(engine.clone());
     let store = store();
-    lock(&store).set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Openai, model: "gpt-image-2.6-flare".into() }).unwrap();
-    Env { base, lib, engine, openai, store, _guard: guard }
+    lock(&store).set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Codex, model: "gpt-6.1-sol".into() }).unwrap();
+    Env { base, lib, engine, codex_home, store, _guard: guard }
 }
 
 fn env() -> Env {
@@ -176,6 +205,9 @@ impl Plan {
 
 impl ModelRunner for Plan {
     fn run(&self, r: &Request) -> Result<Reply, ModelError> {
+        if r.provider == Provider::Codex {
+            return codex_answer(r);
+        }
         let round = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         self.prompts.lock().unwrap().push(r.prompt.clone());
         Ok(Reply { value: (self.plan)(round), usage: Usage { input_tokens: 1, output_tokens: 1, ..Usage::default() } })
@@ -238,15 +270,16 @@ fn three_photos_twice_then_a_six_photo_template_and_three_texted_variants_come_o
     });
     let (c, st) = chat(&e, "creame 3 imagenes de fitness oscuras y hazme una plantilla grilla de 6 con 3 variantes", plan.clone());
     assert!(st.iter().all(|s| s["status"] == "done"), "{st:#?}");
-    // S1: two requests of three photos to the Images API with the assigned model, saved as PNG in the folder.
-    let seen = e.openai.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2);
-    assert!(seen[0].0.starts_with("POST /v1/images/generations"));
-    assert_eq!((seen[0].1["model"].as_str(), seen[0].1["n"].as_u64(), seen[0].1["size"].as_str(), seen[0].1["output_format"].as_str()), (Some("gpt-image-2.6-flare"), Some(3), Some("1024x1536"), Some("png")));
-    assert_eq!(seen[1].1["size"], "1024x1024");
+    // S1: two Codex runs of three images with the assigned model, saved as PNG of the asked size in the folder.
+    let asked = CODEX.lock().unwrap().as_ref().unwrap().asked.clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked.iter().all(|(model, prompt)| model == "gpt-6.1-sol" && prompt.contains("3 separate images") && prompt.contains("fitness oscuras persona frente espejo de espaldas")));
+    assert!(asked[0].1.contains("2:3 portrait") && asked[1].1.contains("1:1 square"), "the aspect follows the size");
     let made = ls(&e.lib.join("fitness-img"));
     assert_eq!(made.len(), 6, "{made:?}");
     assert!(made.iter().all(|n| n.ends_with(".png")));
+    let sizes: Vec<(u32, u32)> = made.iter().map(|n| size_of(&e.lib.join("fitness-img").join(n))).collect();
+    assert_eq!((sizes.iter().filter(|s| **s == (1024, 1536)).count(), sizes.iter().filter(|s| **s == (1024, 1024)).count()), (3, 3));
     assert!(st[0]["data"]["paths"].as_array().unwrap().iter().all(|p| Path::new(p.as_str().unwrap()).is_file()), "the card gets real files");
     assert_eq!(st[0]["data"]["result"]["photos"].as_array().unwrap().len(), 3);
     // S3: a photo template with 6 photos of the folder, 3 variants with their own text, rendered as photos of the asked size and type.
@@ -269,18 +302,24 @@ fn three_photos_twice_then_a_six_photo_template_and_three_texted_variants_come_o
 }
 
 #[test]
-fn photos_are_refused_clearly_without_a_model_or_a_key_and_nothing_is_requested_or_created() {
+fn photos_are_refused_clearly_without_a_codex_model_and_nothing_is_run_or_created() {
     let mut e = env();
     e.store = store(); // a store where no model is assigned to the Photos creator
     let args = json!({"description": "algo", "count": 2, "folder": "nuevas"});
     let (_, st) = chat(&e, "hazme fotos", Plan::new(done_after(1, vec![pusher("photos.create", args.clone())])));
     assert_eq!(st[0]["status"], "failed");
-    assert!(st[0]["detail"].as_str().unwrap().contains("No model is assigned to Photos creator. Choose one in Models."), "{}", st[0]["detail"]);
-    lock(&e.store).set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Openai, model: "gpt-image-2.6-flare".into() }).unwrap();
-    crate::openai::clear_key(&e.base).unwrap();
+    assert!(st[0]["detail"].as_str().unwrap().contains("No model is assigned to Photos creator. Choose a Codex model in Models."), "{}", st[0]["detail"]);
+    // An assignment from the API-key era (`openai`) is just as unassigned.
+    lock(&e.store).put_raw_assignment("photos-creator", "openai", "gpt-image-2.6-flare");
+    let (_, st) = chat(&e, "hazme fotos", Plan::new(done_after(1, vec![pusher("photos.create", args.clone())])));
+    assert!(st[0]["detail"].as_str().unwrap().contains("Choose a Codex model in Models"), "{}", st[0]["detail"]);
+    assert!(CODEX.lock().unwrap().as_ref().unwrap().asked.is_empty());
+    assert!(!e.lib.join("nuevas").exists());
+    // A Codex failure reaches the chat as the reason, and leaves the library alone.
+    lock(&e.store).set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Codex, model: "gpt-6.1-sol".into() }).unwrap();
+    CODEX.lock().unwrap().as_mut().unwrap().fail = Some(ModelError::Failed("You exceeded your usage limit.".into()));
     let (_, st) = chat(&e, "hazme fotos", Plan::new(done_after(1, vec![pusher("photos.create", args)])));
-    assert!(st[0]["detail"].as_str().unwrap().contains("No OpenAI API key is saved"), "{}", st[0]["detail"]);
-    assert!(e.openai.seen.lock().unwrap().is_empty());
+    assert!(st[0]["detail"].as_str().unwrap().contains("Codex reported an error: You exceeded your usage limit."), "{}", st[0]["detail"]);
     assert!(!e.lib.join("nuevas").exists());
 }
 
@@ -368,8 +407,9 @@ fn denied_unknown_and_foreign_workspace_commands_are_refused_and_change_nothing(
     let (_, st) = chat(&e, "haz todo", plan);
     let status: Vec<&str> = st.iter().map(|s| s["status"].as_str().unwrap()).collect();
     assert_eq!(status, ["failed", "failed", "failed", "failed", "done", "done", "failed", "failed"], "{st:#?}");
-    assert!(st[0]["detail"].as_str().unwrap().contains("the owner types API keys in Models"));
-    assert!(crate::openai::has_key(&e.base) && std::fs::read_to_string(e.base.join("openai/key")).unwrap().trim() == "sk-test-SECRET-123", "the key was neither replaced nor removed");
+    for removed in [0, 1] {
+        assert!(st[removed]["detail"].as_str().unwrap().contains("Unknown command"), "no key commands exist any more: {}", st[removed]["detail"]);
+    }
     assert!(st[2]["detail"].as_str().unwrap().contains("that is this chat itself"));
     assert!(st[3]["detail"].as_str().unwrap().contains("Unknown command \"teleport\""));
     assert_eq!(st[6]["detail"], "args must be an object");
@@ -701,18 +741,21 @@ fn models_and_marking_published_wait_for_the_owner_and_bad_arguments_are_refused
         pusher("models.test", json!({"provider": "claude", "model": "haiku"})),
         pusher("slot.mark_published", json!({"id": 99})),
         pusher("models.set_key", json!({"provider": "openai", "key": "sk-chat-key"})),
+        pusher("models.set", json!({"role": "photos-creator", "provider": "claude", "model": "opus"})),
+        pusher("models.set", json!({"role": "planner", "provider": "codex", "model": "gpt-6.1-sol"})),
     ]));
     let (_, st) = chat(&e, "usa opus", plan);
     assert_eq!(st[0]["data"]["pending"]["state"], "waiting");
     assert_eq!(st[1]["status"], "failed");
     assert_eq!(st[2]["data"]["pending"]["state"], "waiting");
     assert_eq!(st[3]["status"], "failed", "no such slot: refused before asking");
-    assert!(st[4]["detail"].as_str().unwrap().contains("the owner types API keys in Models"));
+    assert!(st[4]["detail"].as_str().unwrap().contains("Unknown command"));
+    assert!(st[5]["detail"].as_str().unwrap().contains("codex provider"), "refused before asking: {}", st[5]["detail"]);
+    assert!(st[6]["detail"].as_str().unwrap().contains("only for the Photos creator"), "{}", st[6]["detail"]);
     let model = |e: &Env| call(e, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().iter().find(|a| a["role"] == "planner").map(|a| a["model"].clone());
     assert_eq!(model(&e), Some(json!("sonnet")), "unchanged until confirmed");
     confirm(&e, &pending_id(&st[0])).unwrap();
     assert_eq!(model(&e), Some(json!("opus")));
-    assert_eq!(std::fs::read_to_string(e.base.join("openai/key")).unwrap().trim(), "sk-test-SECRET-123", "the key is the owner's");
 }
 
 #[test]
@@ -748,22 +791,6 @@ fn wrong_typed_photo_post_fields_are_refused_by_name_and_nothing_is_sent() {
     assert!(call(&e, "photo_variant.add", json!({"template_id": 1, "variants": [{"title": 5, "text": "x"}]})).unwrap_err().contains("title"));
     assert!(call(&e, "photo_template.create", json!({"name": "G", "count": 2, "width": 99_999_999_999u64})).unwrap_err().contains("width"));
     assert!(call(&e, "photo_template.create", json!({"name": "G", "count": 2, "gap": 99_999_999_999u64})).unwrap_err().contains("gap"));
-}
-
-#[test]
-fn an_api_key_echoed_by_the_provider_never_reaches_the_chat() {
-    let e = env();
-    let key = "sk-test-SECRET-123";
-    // The provider repeats the key right where the message gets cut.
-    let echo = serve_status(400, move |_, _| json!({"error": {"code": "invalid_request", "message": format!("{} {key} and more", "x".repeat(192))}}).to_string());
-    *crate::openai::TEST_BASE.lock().unwrap() = Some(format!("http://127.0.0.1:{}", echo.port));
-    let plan = Plan::new(done_after(1, vec![pusher("photos.create", json!({"description": "un gato", "count": 1}))]));
-    let (c, st) = chat(&e, "haz una foto", plan.clone());
-    assert_eq!(st[0]["status"], "failed", "{st:#?}");
-    let seen = format!("{} {} {:?}", get(&c.store, c.job).unwrap(), st.iter().map(Value::to_string).collect::<String>(), plan.prompts.lock().unwrap().iter().skip(1).collect::<Vec<_>>());
-    assert!(!seen.contains("sk-test"), "the key (or a piece of it) shows in the steps, reply or transcript: {seen}");
-    let job = lock(&e.store).get_ai_job(c.job).unwrap().unwrap();
-    assert!(!job.error.unwrap_or_default().contains("sk-test"));
 }
 
 #[test]
@@ -968,4 +995,126 @@ fn padded_confirm_names_are_refused_and_an_empty_auto_publish_asks_nothing() {
     }
     assert_eq!(st[3]["status"], "failed", "{}", st[3]);
     assert!(st[3]["data"].get("pending").is_none(), "{}", st[3]);
+}
+
+// ------------------------------------------------------- voice and audio --
+
+/// A variant of a video template in the default workspace, with a hook and two beats.
+fn video_variant(e: &Env) -> i64 {
+    let img = e.lib.join("neon.png");
+    std::fs::write(&img, b"png").unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "Night", "", &[img.to_string_lossy().into_owned()], 1).unwrap();
+    lock(&e.store).add_variants(t, &[("Hola".into(), json!({"hook": "Para de scrollear", "beats": ["Paso uno", "Paso dos"], "media": []}))], 1).unwrap()[0]
+}
+
+#[test]
+fn the_fish_commands_are_allowed_or_denied_by_name_and_the_key_stays_the_owners() {
+    for name in ["voice.search", "voice.get", "voice.create", "fish.status", "variant.get", "variant.set_audio", "variant.voiceover"] {
+        let c = crate::agent_commands::find(name).unwrap_or_else(|| panic!("{name} is not in the catalog"));
+        assert!(!c.confirm, "{name} spends credit but publishes nothing: no click");
+    }
+    assert!(crate::agent_commands::find("voice.create").unwrap().long && crate::agent_commands::find("variant.voiceover").unwrap().long);
+    for name in crate::fish::OURS {
+        assert!(crate::agent_commands::find(name).is_some() || crate::agent_commands::DENIED.iter().any(|(n, _)| *n == name), "{name}");
+    }
+    let e = env();
+    let (_, st) = chat(&e, "guardá esta key", Plan::new(done_after(1, vec![
+        pusher("fish.set_key", json!({"key": "sk-abc"})),
+        pusher("fish.clear_key", json!({})),
+        pusher("fish.set_model", json!({"model": "s1"})),
+    ])));
+    for s in &st {
+        assert_eq!(s["status"], "failed");
+        assert!(s["detail"].as_str().unwrap().contains("is not available to the agent"), "{}", s["detail"]);
+    }
+    assert!(!crate::fish::has_key(&e.base), "nothing was saved");
+    assert_eq!(crate::fish::default_model(&e.base), "s3-pro");
+}
+
+#[test]
+fn voice_music_sfx_and_captions_asked_in_the_chat_become_a_voiceover_and_the_variants_audio_settings() {
+    let e = env();
+    let v = video_variant(&e);
+    crate::fish::set_key(&e.base, crate::fish::tests::KEY).unwrap();
+    for (rel, bytes) in [("lofi/bed.mp3", "x"), ("fx/whoosh.wav", "x")] {
+        std::fs::create_dir_all(e.lib.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(e.lib.join(rel), bytes).unwrap();
+    }
+    let f = crate::fish::tests::fake(vec![
+        ("GET /model?".to_owned(), 200, "application/json", crate::fish::tests::list(vec![crate::fish::tests::voice_item(crate::fish::tests::ID_A, "Ana")])),
+        crate::fish::tests::tts_route(crate::fish::tests::two_chunk_stream()),
+    ]);
+    let plan = Plan::new(done_after(1, vec![
+        pusher("voice.search", json!({"query": "Ana", "language": "es"})),
+        pusher("variant.voiceover", json!({"variant": v, "voice": "Ana", "language": "es"})),
+        pusher("variant.set_audio", json!({"variant": v, "music": {"file": "lofi/bed.mp3", "volume": 0.3}, "sfx": [{"file": "fx/whoosh.wav", "at": 2}], "captions": true})),
+        pusher("variant.get", json!({"id": v})),
+    ]));
+    let (_, st) = chat(&e, "hacé la voz con la voz Ana, música de la carpeta lofi, un whoosh al segundo 2 y subtítulos", plan.clone());
+    assert!(st.iter().all(|s| s["status"] == "done"), "{st:#?}");
+    assert_eq!(st[0]["data"]["result"]["voices"][0]["title"], "Ana");
+    assert_eq!(st[1]["data"]["command"], "variant.voiceover");
+    assert_eq!(st[1]["data"]["result"]["voice"]["title"], "Ana");
+    let want = json!({"voice": {"file": "voiceovers/para-de-scrollear-paso-uno-paso.mp3", "words_file": "voiceovers/para-de-scrollear-paso-uno-paso.words.json"},
+        "music": {"file": "lofi/bed.mp3", "volume": 0.3}, "sfx": [{"file": "fx/whoosh.wav", "at": 2.0, "volume": 1.0}], "captions": true});
+    assert_eq!(st[2]["data"]["result"]["audio"], want);
+    assert_eq!(st[3]["data"]["result"]["audio"], want);
+    assert_eq!(lock(&e.store).get_variant(v).unwrap().unwrap().audio, Some(want));
+    assert!(e.lib.join("voiceovers/para-de-scrollear-paso-uno-paso.mp3").is_file());
+    let tts = f.requests().into_iter().find(|r| r.starts_with("POST /v1/tts")).unwrap();
+    assert!(tts.contains("Para de scrollear. Paso uno. Paso dos."), "the variant's own script is spoken: {tts}");
+    assert!(!st[1]["data"].to_string().contains(crate::fish::tests::KEY));
+    let prompt = plan.prompts.lock().unwrap()[0].clone();
+    for want in ["the voice is chosen per request", "voice.search first", "Turn captions on only when the owner asks", "sound files of the media library", "· variant.voiceover ", "· voice.search ", "· variant.set_audio "] {
+        assert!(prompt.contains(want), "{want}");
+    }
+    drop(f);
+}
+
+// ------------------------------------------------------- S5 (TikTok drafts) --
+
+#[test]
+fn a_draft_goes_through_the_confirmation_card_and_an_invalid_mode_is_refused_with_nothing_sent() {
+    let e = env();
+    let tt = tiktok_fake();
+    let account = linked_tiktok(&e, &tt);
+    let slot = {
+        let s = lock(&e.store);
+        let slot = s.add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: 5, local_hour: 1, title: "t".into(), project_dir: e.base.clone(), output: e.base.join("x.mp4") }).unwrap();
+        slot
+    };
+    let _ = account;
+    // The catalog and the prompt tell the model about the mode.
+    let text = crate::agent_commands::prompt_section();
+    assert!(text.contains("mode?: direct|draft"), "{text}");
+    // A draft (no privacy_level needed) only prepares a card that says it is a draft.
+    let (_, st) = chat(&e, "quiero un sonido en tendencia", Plan::new(done_after(1, vec![pusher("slot.publish", json!({"id": slot, "mode": "draft"}))])));
+    assert_eq!(st[0]["status"], "done", "{st:#?}");
+    let summary = st[0]["data"]["pending"]["summary"].as_str().unwrap().to_owned();
+    assert!(summary.contains("as a draft") && summary.contains(&format!("#{slot}")), "{summary}");
+    // A mode that does not exist is refused before asking, and direct still needs its privacy.
+    let bad = ["publish", "Draft", ""];
+    let (_, st) = chat(&e, "sube", Plan::new(done_after(1, bad.iter().map(|m| pusher("slot.publish", json!({"id": slot, "privacy_level": "SELF_ONLY", "mode": m}))).collect())));
+    for s in &st {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("mode must be \"direct\" or \"draft\"") && s["data"].get("pending").is_none(), "{s}");
+    }
+    assert_eq!(call(&e, "slot.publish", json!({"id": slot, "mode": 5})).unwrap_err(), "mode must be \"direct\" or \"draft\".");
+    assert_eq!(call(&e, "slot.publish", json!({"id": slot, "privacy_level": "SELF_ONLY", "mode": "inbox"})).unwrap_err(), "mode must be \"direct\" or \"draft\".");
+    assert!(call(&e, "slot.publish", json!({"id": slot})).unwrap_err().contains("privacy_level must be a string"), "a direct post still needs the privacy choice");
+    assert_eq!(call(&e, "publish.status", json!({"slot_id": slot})).unwrap()["status"], "none", "nothing started");
+    // The stored consent keeps the mode only for drafts.
+    assert_eq!(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY"})).unwrap().get("mode"), None);
+    let d = flow::parse_auto_publish(&json!({"mode": "draft"})).unwrap();
+    assert_eq!((d["mode"].as_str(), flow::post_mode(&d)), (Some("draft"), crate::publish::PostMode::Draft));
+    assert!(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY", "mode": "x"})).is_err());
+    // The card of an automatic draft says it goes to the inbox; an automatic post still says it posts by itself.
+    let (_, st) = chat(&e, "auto", Plan::new(done_after(1, vec![
+        pusher("slot.set_auto_publish", json!({"id": slot, "auto_publish": {"mode": "draft"}})),
+        pusher("slot.set_auto_publish", json!({"id": slot, "auto_publish": {"privacy_level": "SELF_ONLY"}})),
+    ])));
+    let (draft, direct) = (st[0]["data"]["pending"]["summary"].as_str().unwrap(), st[1]["data"]["pending"]["summary"].as_str().unwrap());
+    assert_eq!(draft, format!("Send slot #{slot} to its TikTok account's inbox as a draft when it is due (nothing is posted; the owner adds a sound and posts it in the app)"));
+    assert_eq!(direct, format!("Let slot #{slot} post by itself when it is due"));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(tt.seen.lock().unwrap().is_empty(), "nothing reached TikTok");
 }

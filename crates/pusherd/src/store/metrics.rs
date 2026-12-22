@@ -324,9 +324,14 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the slot has a completed publish (tracked for post ids or not).
+    /// Whether the slot has a completed post (tracked for post ids or not). A draft that only reached
+    /// the owner's inbox is not a post; one TikTok completed is tracked like any other.
     pub fn slot_has_completed_publish(&self, slot_id: i64) -> rusqlite::Result<bool> {
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM publishes WHERE slot_id = ?1 AND status = 'complete')", [slot_id], |r| r.get(0))
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publishes p WHERE p.slot_id = ?1 AND p.status = 'complete' AND (p.mode = 'direct' OR EXISTS (SELECT 1 FROM post_tracking t WHERE t.publish_id = p.id)))",
+            [slot_id],
+            |r| r.get(0),
+        )
     }
 
     /// A refresh failed: keep why (at most 300 characters), and when it may be tried again.

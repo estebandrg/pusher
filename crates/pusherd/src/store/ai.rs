@@ -75,6 +75,10 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if !variant_cols.iter().any(|c| c == "job_id") {
         conn.execute("ALTER TABLE variants ADD COLUMN job_id INTEGER", [])?;
     }
+    // The variant's audio settings (JSON; NULL: no audio, the video renders as it always did).
+    if !variant_cols.iter().any(|c| c == "audio") {
+        conn.execute("ALTER TABLE variants ADD COLUMN audio TEXT", [])?;
+    }
     // `video` (the original templates) or `photo`; a photo template keeps its HTML layout as JSON.
     let template_cols: Vec<String> = conn.prepare("PRAGMA table_info(templates)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
     if !template_cols.iter().any(|c| c == "kind") {
@@ -88,7 +92,7 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 
 pub const TEMPLATE_STATUSES: [&str; 4] = ["draft", "analyzing", "analyzed", "failed"];
 /// `scheduling` is transient: a caller of `schedule_variant` holds the variant while it composes the video.
-pub const VARIANT_STATUSES: [&str; 8] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "published"];
+pub const VARIANT_STATUSES: [&str; 9] = ["draft", "approved", "discarded", "scheduling", "rendering", "ready", "scheduled", "sent_to_inbox", "published"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -115,6 +119,8 @@ pub struct Variant {
     pub status: String,
     pub slot_id: Option<i64>,
     pub created_at: i64,
+    /// Voice, music, effects and captions chosen for the video; `None` renders without audio settings.
+    pub audio: Option<Value>,
 }
 
 /// An AI job with what the board shows: who runs it, on what, since when.
@@ -179,6 +185,12 @@ impl Store {
             params![a.role.as_str(), a.provider.as_str(), a.model],
         )?;
         Ok(())
+    }
+
+    /// A row as an older version wrote it, whatever the provider (tests only).
+    #[cfg(test)]
+    pub(crate) fn put_raw_assignment(&self, role: &str, provider: &str, model: &str) {
+        self.conn.execute("INSERT OR REPLACE INTO model_assignments (role, provider, model) VALUES (?1, ?2, ?3)", params![role, provider, model]).unwrap();
     }
 
     pub fn assignments(&self) -> rusqlite::Result<Vec<pusher_core::models::Assignment>> {
@@ -336,12 +348,13 @@ impl Store {
             id: r.get(0)?, template_id: r.get(1)?, title: r.get(2)?,
             brief: serde_json::from_str(&brief).unwrap_or(Value::Null),
             status: r.get(4)?, slot_id: r.get(5)?, created_at: r.get(6)?,
+            audio: r.get::<_, Option<String>>(7)?.and_then(|a| serde_json::from_str(&a).ok()),
         })
     }
 
     pub fn list_variants(&self, workspace: i64, template_id: Option<i64>) -> rusqlite::Result<Vec<Variant>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants
+            "SELECT id, template_id, title, brief, status, slot_id, created_at, audio FROM variants
              WHERE (?1 IS NULL OR template_id = ?1)
                AND template_id IN (SELECT id FROM templates WHERE workspace_id = ?2) ORDER BY id",
         )?;
@@ -350,13 +363,19 @@ impl Store {
 
     pub fn get_variant(&self, id: i64) -> rusqlite::Result<Option<Variant>> {
         self.conn
-            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants WHERE id = ?1", [id], Self::variant_from)
+            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at, audio FROM variants WHERE id = ?1", [id], Self::variant_from)
             .optional()
+    }
+
+    /// Keep (or with `None` forget) the audio settings of a variant.
+    pub fn set_variant_audio(&self, id: i64, audio: Option<&Value>) -> Result<(), String> {
+        let n = self.conn.execute("UPDATE variants SET audio = ?2 WHERE id = ?1", params![id, audio.map(Value::to_string)]).map_err(|e| e.to_string())?;
+        if n == 1 { Ok(()) } else { Err("There is no such variant.".into()) }
     }
 
     pub fn variant_for_slot(&self, slot_id: i64) -> rusqlite::Result<Option<Variant>> {
         self.conn
-            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at FROM variants WHERE slot_id = ?1", [slot_id], Self::variant_from)
+            .query_row("SELECT id, template_id, title, brief, status, slot_id, created_at, audio FROM variants WHERE slot_id = ?1", [slot_id], Self::variant_from)
             .optional()
     }
 
@@ -388,16 +407,16 @@ impl Store {
     }
 
     /// A variant follows its slot: planned -> scheduled, creating -> rendering,
-    /// ready, published. A slot that will not happen (missed, failed, cancelled)
+    /// ready, sent_to_inbox (a TikTok draft), published. A slot that will not happen (missed, failed, cancelled)
     /// frees the variant: it goes back to approved and can be scheduled again.
     pub fn sync_variants_from_slots(&self) -> rusqlite::Result<usize> {
         let followed = self.conn.execute(
             "UPDATE variants SET status = CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
-                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'sent_to_inbox' THEN 'sent_to_inbox' WHEN 'published' THEN 'published' END
              WHERE slot_id IS NOT NULL AND status != 'discarded'
-               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('planned','creating','ready','published')
+               AND (SELECT state FROM slots WHERE slots.id = variants.slot_id) IN ('planned','creating','ready','sent_to_inbox','published')
                AND status != CASE (SELECT state FROM slots WHERE slots.id = variants.slot_id)
-                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'published' THEN 'published' END",
+                 WHEN 'planned' THEN 'scheduled' WHEN 'creating' THEN 'rendering' WHEN 'ready' THEN 'ready' WHEN 'sent_to_inbox' THEN 'sent_to_inbox' WHEN 'published' THEN 'published' END",
             [],
         )?;
         let freed = self.conn.execute(
@@ -494,6 +513,12 @@ mod tests {
         // A row from a newer version this one cannot read is skipped, not fatal.
         s.conn.execute("INSERT INTO model_assignments VALUES ('future_role','claude','m')", []).unwrap();
         assert_eq!(s.assignments().unwrap().len(), 2);
+        // The API-key era wrote `photos-creator|openai|...`: it reads as unassigned, and a Codex choice replaces it.
+        s.put_raw_assignment("photos-creator", "openai", "gpt-image-2.6-flare");
+        assert_eq!(s.assignments().unwrap().len(), 2);
+        assert!(s.assignments().unwrap().iter().all(|a| a.role != Role::PhotosCreator));
+        s.set_assignment(&Assignment { role: Role::PhotosCreator, provider: Provider::Codex, model: "gpt-6.1-sol".into() }).unwrap();
+        assert_eq!(s.assignments().unwrap().iter().filter(|a| a.role == Role::PhotosCreator).count(), 1);
     }
 
     #[test]
@@ -592,7 +617,7 @@ mod tests {
         s.link_variant_slot(ids[0], slot).unwrap();
         assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, "scheduled");
         assert_eq!(s.variant_for_slot(slot).unwrap().unwrap().id, ids[0]);
-        for (state, want) in [("creating", "rendering"), ("ready", "ready"), ("published", "published")] {
+        for (state, want) in [("creating", "rendering"), ("ready", "ready"), ("sent_to_inbox", "sent_to_inbox"), ("published", "published")] {
             s.conn.execute("UPDATE slots SET state = ?1", [state]).unwrap();
             s.sync_variants_from_slots().unwrap();
             assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().status, want, "{state}");
@@ -627,5 +652,28 @@ mod tests {
         assert_eq!(s.get_template(v).unwrap().unwrap().kind, "video");
         assert_eq!(s.get_template(p).unwrap().unwrap().kind, "video", "a row from before the column reads as video");
         assert_eq!(s.list_templates(DEFAULT_WORKSPACE).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_variant_keeps_its_audio_settings_and_rows_from_before_read_as_no_audio() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t = s.create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
+        let ids = s.add_variants(t, &[("a".into(), json!({"hook": "h"})), ("b".into(), json!({}))], 1).unwrap();
+        assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().audio, None);
+        let audio = json!({"voice": {"file": "voiceovers/a.mp3", "words_file": "voiceovers/a.words.json"}, "captions": true});
+        s.set_variant_audio(ids[0], Some(&audio)).unwrap();
+        assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().audio, Some(audio.clone()));
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, Some(t)).unwrap()[0].audio, Some(audio));
+        assert_eq!(s.get_variant(ids[1]).unwrap().unwrap().audio, None, "another variant is untouched");
+        s.set_variant_audio(ids[0], None).unwrap();
+        assert_eq!(s.get_variant(ids[0]).unwrap().unwrap().audio, None);
+        assert_eq!(s.set_variant_audio(99, None).unwrap_err(), "There is no such variant.");
+        // A database from before the column keeps its rows (no audio) and gains the column once.
+        s.conn.execute_batch("ALTER TABLE variants DROP COLUMN audio;").unwrap();
+        migrate(&s.conn).unwrap();
+        migrate(&s.conn).unwrap();
+        let old = s.get_variant(ids[0]).unwrap().unwrap();
+        assert_eq!((old.title.as_str(), old.audio), ("a", None));
+        assert_eq!(s.list_variants(DEFAULT_WORKSPACE, None).unwrap().len(), 2);
     }
 }

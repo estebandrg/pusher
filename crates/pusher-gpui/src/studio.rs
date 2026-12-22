@@ -38,7 +38,7 @@ enum Field {
     AccNote,
     ClientKey,
     ClientSecret,
-    OpenaiKey,
+    FishKey,
     Name,
     Notes,
 }
@@ -86,6 +86,11 @@ pub(crate) struct Studio {
     acc_selected: Option<i64>,
     acc_key: String,
     acc_secret: String,
+    /// The Fish Audio key being typed; never kept after it is sent, never shown.
+    fish_key: String,
+    fish_has_key: bool,
+    fish_model: String,
+    fish_focus: FocusHandle,
     acc_confirm: Option<i64>,
     link_on: Vec<bool>,
     sched_open: Option<i64>,
@@ -109,10 +114,6 @@ pub(crate) struct Studio {
     accnote_focus: FocusHandle,
     key_focus: FocusHandle,
     secret_focus: FocusHandle,
-    openai_focus: FocusHandle,
-    openai_key: String,
-    /// Whether the daemon holds an OpenAI key; the key itself is never known here.
-    openai_saved: bool,
     usage_days: i64,
     daily: Vec<DailyRow>,
     open_role: Option<usize>,
@@ -167,6 +168,10 @@ impl Studio {
             acc_selected: dev_var("PUSHER_ACCOUNT_OPEN").and_then(|v| v.parse().ok()),
             acc_key: String::new(),
             acc_secret: String::new(),
+            fish_key: String::new(),
+            fish_has_key: false,
+            fish_model: String::new(),
+            fish_focus: cx.focus_handle().tab_stop(true),
             acc_confirm: None,
             link_on: LINK_SCOPES.iter().map(|s| s.3).collect(),
             sched_open: None,
@@ -190,9 +195,6 @@ impl Studio {
             accnote_focus: cx.focus_handle().tab_stop(true),
             key_focus: cx.focus_handle().tab_stop(true),
             secret_focus: cx.focus_handle().tab_stop(true),
-            openai_focus: cx.focus_handle().tab_stop(true),
-            openai_key: String::new(),
-            openai_saved: false,
             usage_days: 30,
             daily: vec![],
             open_role: dev_var("PUSHER_MODELS_OPEN").and_then(|v| v.parse().ok()),
@@ -206,7 +208,7 @@ impl Studio {
             message: None,
             model_text: vec![String::new(); 4],
             model_dirty: vec![false; 4],
-            model_provider: vec!["claude".into(), "claude".into(), "claude".into(), "openai".into()],
+            model_provider: vec!["claude".into(), "claude".into(), "claude".into(), "codex".into()],
             model_status: vec![None, None, None, None],
             suggestions: HashMap::new(),
             name_focus: cx.focus_handle().tab_stop(true),
@@ -343,8 +345,8 @@ impl PusherApp {
                         }
                     }
                 }
-                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v), v["has_key"]["openai"].as_bool().unwrap_or(false))) {
-                    (s.roles, s.providers, s.assignments, s.openai_saved) = m;
+                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v), (v["fish"]["has_key"].as_bool().unwrap_or(false), v["fish"]["model"].as_str().unwrap_or("").to_owned()))) {
+                    (s.roles, s.providers, s.assignments, (s.fish_has_key, s.fish_model)) = m;
                 }
                 if let Some(t) = keep(&mut failed, "templates", templates, parse_templates) { s.templates = t; }
                 if let Some(v) = keep(&mut failed, "variants", variants, parse_variants) { s.variants = v; }
@@ -520,7 +522,7 @@ impl PusherApp {
             Field::PubCaption => 2200,
             Field::Handle => 63,
             Field::ClientKey | Field::ClientSecret => 200,
-            Field::OpenaiKey => 400,
+            Field::FishKey => 400,
         };
         let paste = if key.key == "v" && command { cx.read_from_clipboard().and_then(|i| i.text()) } else { None };
         if command && paste.is_none() {
@@ -536,7 +538,7 @@ impl PusherApp {
             Field::AccNote => &mut self.studio.acc_note,
             Field::ClientKey => &mut self.studio.acc_key,
             Field::ClientSecret => &mut self.studio.acc_secret,
-            Field::OpenaiKey => &mut self.studio.openai_key,
+            Field::FishKey => &mut self.studio.fish_key,
         };
         let push = |t: &mut String, text: &str| {
             if multiline {
@@ -655,7 +657,7 @@ impl PusherApp {
             Field::AccNote => s.accnote_focus.clone(),
             Field::ClientKey => s.key_focus.clone(),
             Field::ClientSecret => s.secret_focus.clone(),
-            Field::OpenaiKey => s.openai_focus.clone(),
+            Field::FishKey => s.fish_focus.clone(),
         };
         let on_focus = focus.clone();
         div()
@@ -932,6 +934,7 @@ impl PusherApp {
             .children((!v.hook.is_empty()).then(|| div().text_size(px(12.5)).text_color(muted(0.9)).child(format!("Hook: {}", v.hook))))
             .children((!v.beats.is_empty()).then(|| div().text_size(px(12.0)).text_color(muted(0.75)).child(v.beats.iter().enumerate().map(|(i, b)| format!("{}. {b}", i + 1)).collect::<Vec<_>>().join("\n"))))
             .children((!v.media.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(format!("Media: {}", v.media.iter().map(|m| base_name(m)).collect::<Vec<_>>().join(", ")))))
+            .children((!v.audio.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(v.audio.clone())))
             .child(div().flex().gap(px(6.0))
                 .child(act("approve", "Approve", "approved", true, cx))
                 .child(act("discard", "Discard", "discarded", false, cx)))

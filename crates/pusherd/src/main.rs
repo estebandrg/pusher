@@ -1,7 +1,9 @@
 mod agent;
 mod agent_commands;
 mod campaigns;
+mod codex_images;
 mod experiments;
+mod fish;
 mod compose;
 mod control;
 mod flow;
@@ -12,10 +14,11 @@ mod library;
 mod media_server;
 mod metrics;
 mod net;
-mod openai;
 #[cfg(test)]
 mod networks_tests;
 mod planner;
+#[cfg(test)]
+mod probe_tests;
 mod publish;
 mod runner;
 mod scheduler;
@@ -23,6 +26,7 @@ mod still;
 mod store;
 mod tiktok;
 mod tiktok_photo;
+mod variant_audio;
 mod worker;
 mod youtube;
 

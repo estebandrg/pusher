@@ -70,6 +70,22 @@ pub fn parse_probe(stdout: &str, path: &Path) -> Result<RenderOutput, RenderErro
     })
 }
 
+/// Whether the project's page was composed with an audio plan (voice, music or effects): then the
+/// render must carry an audio stream. A legacy page, even with a template soundtrack, keeps the
+/// baseline check of the video stream only.
+pub fn expects_audio(project_dir: &Path) -> bool {
+    std::fs::read_to_string(project_dir.join("index.html")).is_ok_and(|page| page.contains(crate::compose::AUDIO_PLAN_MARKER))
+}
+
+/// Reads `ffprobe -select_streams a:0 -of json`: the render must carry an audio stream.
+pub fn parse_audio_probe(stdout: &str) -> Result<(), RenderError> {
+    let v: Value = serde_json::from_str(stdout).map_err(|e| cmd_err("ffprobe", format!("unreadable output: {e}")))?;
+    match v.pointer("/streams/0") {
+        Some(_) => Ok(()),
+        None => Err(RenderError::Verification("the video has sound clips but the output has no audio stream".into())),
+    }
+}
+
 /// Runs the pinned HyperFrames CLI: `check` gate, `render`, then ffprobe verification.
 pub struct HyperFramesRenderer {
     /// Path to the pinned CLI binary (e.g. `tools/hyperframes/node_modules/.bin/hyperframes`).
@@ -127,6 +143,17 @@ impl Renderer for HyperFramesRenderer {
                 job.width, job.height, out.width, out.height
             )));
         }
+        if expects_audio(&job.project_dir) {
+            let audio = Command::new(&self.ffprobe)
+                .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "json"])
+                .arg(&job.output)
+                .output()
+                .map_err(|e| cmd_err("ffprobe", e))?;
+            if !audio.status.success() {
+                return Err(RenderError::Verification("ffprobe could not read the output's audio".into()));
+            }
+            parse_audio_probe(&String::from_utf8_lossy(&audio.stdout))?;
+        }
         Ok(out)
     }
 }
@@ -173,6 +200,26 @@ mod tests {
         let out = parse_probe(json, Path::new("a.mp4")).unwrap();
         assert_eq!((out.width, out.height), (1080, 1920));
         assert_eq!(out.duration_secs, 6.0);
+    }
+
+    #[test]
+    fn an_audio_stream_is_required_only_when_the_page_was_composed_with_an_audio_plan() {
+        assert_eq!(parse_audio_probe(r#"{"streams":[{"codec_type":"audio"}]}"#), Ok(()));
+        let e = parse_audio_probe(r#"{"streams":[]}"#).unwrap_err();
+        assert_eq!(e, RenderError::Verification("the video has sound clips but the output has no audio stream".into()));
+        assert!(matches!(parse_audio_probe("nope"), Err(RenderError::Command { .. })));
+        let dir = std::env::temp_dir().join(format!("pusher-expects-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!expects_audio(&dir), "no page");
+        std::fs::write(dir.join("index.html"), "<img src=a.png><video muted></video>").unwrap();
+        assert!(!expects_audio(&dir), "silent pictures and muted footage need no audio stream");
+        // A legacy page (the template's own soundtrack) keeps the baseline check: video only.
+        std::fs::write(dir.join("index.html"), "<audio id=\"music\" class=\"clip\"></audio>").unwrap();
+        assert!(!expects_audio(&dir), "a template soundtrack alone does not demand an audio stream");
+        std::fs::write(dir.join("index.html"), format!("<div id=\"root\" {}><audio id=\"voice\" class=\"clip\"></audio></div>", crate::compose::AUDIO_PLAN_MARKER)).unwrap();
+        assert!(expects_audio(&dir), "a page composed with an audio plan does");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

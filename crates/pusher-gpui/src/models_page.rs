@@ -2,16 +2,17 @@
 //! each opening into provider and model choices, then consumption charts.
 
 use super::*;
-use crate::flow_model::*;
 
 const CHART_H: f32 = 120.0;
 const CHART_DAYS: i64 = 14;
+/// Fish Audio models offered as the default (the daemon accepts any well-formed name).
+const FISH_MODELS: [&str; 4] = ["s3-pro", "s3-pro-free", "s2.1-pro", "drama-3"];
 
 fn provider_hue(provider: &str) -> u32 {
     match provider {
         "claude" => tokens::ACCENT,
         "opencode" => tokens::SKY_BLUE,
-        "openai" => tokens::PEACH,
+        "codex" => tokens::PEACH,
         _ => tokens::LILAC,
     }
 }
@@ -21,7 +22,7 @@ fn describe(role: &str) -> &'static str {
         "template_analyst" => "reads a template and writes its style and rules",
         "variant_writer" => "writes video variants from an analysed template",
         "planner" => "runs the chat agent: makes videos, templates, variants and schedules from your requests",
-        "photos-creator" => "makes photos from a description with an OpenAI image model and saves them in the media library",
+        "photos-creator" => "makes photos from a description with the Codex CLI (your ChatGPT plan) and saves them in the media library",
         _ => "",
     }
 }
@@ -60,6 +61,7 @@ impl PusherApp {
                 .child(div().flex().flex_col().gap(px(2.0))
                     .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).child(caption("Roles")).child(div().text_size(px(12.0)).text_color(muted(0.5)).child(format!("{}", s.roles.len()))))
                     .children(rows))
+                .child(self.models_fish(cx))
                 .child(self.models_charts(cx))
                 .into_any_element()
         });
@@ -123,10 +125,10 @@ impl PusherApp {
     fn models_editor(&self, i: usize, role: &str, cx: &mut Context<Self>) -> Div {
         let s = &self.studio;
         let photos = role == "photos-creator";
-        let provider = if photos { "openai".to_owned() } else { s.model_provider[i].clone() };
+        let provider = if photos { "codex".to_owned() } else { s.model_provider[i].clone() };
         let saved = s.assignments.iter().find(|a| a.role == role);
         let installed = |p: &str| s.providers.iter().find(|x| x.name == p).is_none_or(|x| x.installed);
-        let chips: Vec<_> = s.providers.iter().filter(|_| !photos).map(|p| {
+        let chips: Vec<_> = s.providers.iter().filter(|p| !photos && p.name != "codex").map(|p| {
             let (name, pick) = (p.name.clone(), p.name.clone());
             chip_button(SharedString::from(format!("prov-{i}-{name}")), format!("{name}{}", if p.installed { "" } else { " · not installed" }), provider == name, provider_hue(&name))
                 .children((!p.installed).then(|| ui::icon("triangle-alert", 14., rgb(tokens::PEACH))))
@@ -162,7 +164,7 @@ impl PusherApp {
                 .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 16., rgb(tokens::ACCENT)))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.studio.model_menu = (!open).then_some(i);
-                    if !open { app.studio_suggest(if photos { "openai".to_owned() } else { app.studio.model_provider[i].clone() }, cx); }
+                    if !open { app.studio_suggest(if photos { "codex".to_owned() } else { app.studio.model_provider[i].clone() }, cx); }
                     cx.notify();
                 })))
             .children(open.then(|| {
@@ -204,47 +206,58 @@ impl PusherApp {
         let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
         let role_save = role.to_owned();
         let empty = text.trim().is_empty();
-        let key_typed = !s.openai_key.trim().is_empty();
-        let key_panel = photos.then(|| {
-            div().flex().flex_col().gap(px(8.0))
-                .child(self.studio_field(Field::OpenaiKey, "openai-key".into(), "OpenAI API key",
-                    &masked(&s.openai_key), if s.openai_saved { "A key is saved: type to replace it" } else { "sk-…" }, false, cx))
-                .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                    .child(ui::badge(if s.openai_saved { "Key saved" } else { "No key saved" }, if s.openai_saved { tokens::ACCENT } else { tokens::PEACH }))
-                    .child(button("openai-key-save", "Save key", true).opacity(if key_typed { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                        let key = std::mem::take(&mut app.studio.openai_key);
-                        if key.trim().is_empty() { return; }
-                        app.studio_command("models.set_key", json!({ "provider": "openai", "key": key.trim() }), "Save key", Some(3), cx);
-                    })))
-                    .child(button("openai-key-clear", "Remove key", false).opacity(if s.openai_saved { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                        if !app.studio.openai_saved { return; }
-                        app.studio.openai_key.clear();
-                        app.studio_command("models.clear_key", json!({ "provider": "openai" }), "Remove key", Some(3), cx);
-                    }))))
-                .child(div().text_size(px(11.5)).text_color(muted(0.5)).child("The key is stored privately on this computer and is never shown again."))
-        });
         ui::glass_card().flex().flex_col().gap(px(12.)).mx(px(10.)).mb(px(8.)).p(px(14.))
             .border_color(hex_a(tokens::ACCENT, 0x36))
             .children((!photos).then(|| div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Provider")).children(chips)))
             .child(picker)
-            .children(key_panel)
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(button(SharedString::from(format!("model-save-{i}")), "Save", true).opacity(if empty || unchanged { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let model = app.studio.model_text[i].trim().to_owned();
                     if model.is_empty() { return; }
                     app.studio.model_dirty[i] = false;
-                    let provider = if photos { "openai".to_owned() } else { app.studio.model_provider[i].clone() };
+                    let provider = if photos { "codex".to_owned() } else { app.studio.model_provider[i].clone() };
                     let body = json!({ "role": role_save, "provider": provider, "model": model });
                     app.studio_command("models.set", body, "Save", Some(i), cx);
                 })))
-                .children((!photos).then(|| button(SharedString::from(format!("model-test-{i}")), "Test connection", false).opacity(if empty { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                .child(button(SharedString::from(format!("model-test-{i}")), "Test connection", false).opacity(if empty { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let model = app.studio.model_text[i].trim().to_owned();
                     if model.is_empty() { return; }
-                    let body = json!({ "provider": app.studio.model_provider[i], "model": model });
+                    let provider = if photos { "codex".to_owned() } else { app.studio.model_provider[i].clone() };
+                    let body = json!({ "provider": provider, "model": model });
                     app.studio_command("models.test", body, "Connection test", Some(i), cx);
-                }))))
+                })))
                 .children(provider_missing(&provider, installed(&provider)).map(|w| note(Tone::Bad, w)))
                 .children(s.model_status[i].clone().map(|(t, m)| note(t, &m))))
+    }
+
+    /// Voice (Fish Audio): the API key (typed, sent once, never shown again) and the default model.
+    fn models_fish(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let typed = !s.fish_key.trim().is_empty();
+        let chips: Vec<_> = FISH_MODELS.iter().map(|m| {
+            let pick = (*m).to_owned();
+            chip_button(SharedString::from(format!("fish-model-{m}")), (*m).to_owned(), s.fish_model == *m, tokens::LILAC)
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    app.studio_command("fish.set_model", json!({ "model": pick }), "Save the Fish model", None, cx);
+                }))
+        }).collect();
+        div().flex().flex_col().gap(px(8.0)).mx(px(10.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x33)).bg(rgb(tokens::FIELD))
+            .child(div().flex().items_center().gap(px(8.0))
+                .child(caption("Voice (Fish Audio)"))
+                .child(if s.fish_has_key { ui::badge("Key saved", tokens::SKY_BLUE) } else { ui::badge("No key", tokens::PEACH) }))
+            .child(div().text_size(px(12.0)).text_color(muted(0.5)).child("Voiceovers use the Fish Audio API with your own key (pay-as-you-go, separate from the app plans). The key is stored privately and never displayed."))
+            .child(self.studio_field(Field::FishKey, "fish-key".into(), if s.fish_has_key { "API key (saved: type to replace)" } else { "API key" }, &masked(&s.fish_key), "Paste the Fish Audio API key", false, cx))
+            .child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                .child(button("fish-key-save", "Save key", true).opacity(if typed { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                    let key = std::mem::take(&mut app.studio.fish_key);
+                    if key.trim().is_empty() { return; }
+                    app.studio_command("fish.set_key", json!({ "key": key.trim() }), "Save the Fish key", None, cx);
+                })))
+                .child(button("fish-key-clear", "Clear key", false).opacity(if s.fish_has_key { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                    app.studio.fish_key.clear();
+                    app.studio_command("fish.clear_key", json!({}), "Clear the Fish key", None, cx);
+                }))))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Default model")).children(chips))
     }
 
     fn models_charts(&self, cx: &mut Context<Self>) -> Div {
@@ -318,10 +331,10 @@ mod picker_tests {
     }
 
     #[test]
-    fn photos_creator_has_a_label_a_description_and_an_openai_colour() {
+    fn photos_creator_has_a_label_a_description_and_a_codex_colour() {
         assert_eq!(crate::studio::role_label("photos-creator"), "Photos creator");
-        assert!(describe("photos-creator").contains("OpenAI"));
-        assert_ne!(provider_hue("openai"), provider_hue("claude"));
+        assert!(describe("photos-creator").contains("Codex") && !describe("photos-creator").contains("OpenAI"));
+        assert_ne!(provider_hue("codex"), provider_hue("claude"));
     }
 
     #[test]
