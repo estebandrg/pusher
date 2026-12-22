@@ -5,6 +5,10 @@ use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 const FILES: &[(&str, &[u8])] = &[
+    ("brand/claude.svg", include_bytes!("../assets/brand/claude.svg")),
+    ("brand/opencode.svg", include_bytes!("../assets/brand/opencode.svg")),
+    ("brand/fish.svg", include_bytes!("../assets/brand/fish.svg")),
+    ("brand/codex.svg", include_bytes!("../assets/brand/codex.svg")),
     ("studio/flourish.svg", include_bytes!("../assets/studio/flourish.svg")),
     ("studio/film.svg", include_bytes!("../assets/studio/film.svg")),
     ("brand/tiktok.svg", include_bytes!("../assets/brand/tiktok.svg")),
@@ -128,6 +132,9 @@ mod tests {
     fn load_finds_known_and_ignores_unknown() {
         assert!(Assets.load("icons/at-sign.svg").unwrap().is_some());
         assert!(Assets.load("icons/copy.svg").unwrap().is_some());
+        for name in ["claude", "opencode", "codex", "fish"] {
+            assert!(Assets.load(&format!("brand/{name}.svg")).unwrap().is_some(), "{name}");
+        }
         assert!(Assets.load("icons/git-branch.svg").unwrap().is_some());
         for art in ["flourish", "film"] {
             assert!(Assets.load(&format!("studio/{art}.svg")).unwrap().is_some(), "{art}");

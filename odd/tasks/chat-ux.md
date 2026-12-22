@@ -8,9 +8,10 @@ S3 "Me gustaria que todo elcht muestre texto en MD visual, que el modelo respond
 S4 "y poder copiar texto del chat. actualmente no puedo seleccionar nada de texto en chat." — chat text can be selected with the mouse (drag, double-click a word) and copied with Ctrl+C / the context of the platform, plus a copy button per message that copies its Markdown source.
 
 ## Tasks
-T1 S1-S4 — chat cards filter, retry card (GUI + daemon re-render of an agent video project), Markdown for all chat text, selectable text + copy. route: gentle-ai-worker — in progress — commit: -
+T1 S1-S4 — chat cards filter, retry card (GUI + daemon re-render of an agent video project), Markdown for all chat text, selectable text + copy. route: inline per owner — 5 focused tests passed — commit: 66eed04
 T2 — full tests; owner checks on screen. route: parent + owner — pending — commit: -
 
 ## Log
 L1 (user) "el componente me muestra media que no quiero ver y ni si queira enlaze, ese componente tal asi como esta no me gusta. [screenshot 1] . Si falla, no me dejes el componente muerto ese, hace un componente de reintento para ello [screenshot 2] .  Me gustaria que todo elcht muestre texto en MD visual, que el modelo responda en MD yo pueda ver el resultado visual, y poder copiar texto del chat. actualmente no puedo seleccionar nada de  texto en chat."
 L2 (parent) Existing: crates/pusher-gpui/src/chat_markdown.rs renders assistant replies as Markdown (parse in agent_model.rs parse_inline/Block; used at chat_cards.rs:201; a copy button exists for code at chat_markdown.rs:62 via cx.write_to_clipboard). Agent video renders: agent.rs create_video → render job; cards in chat_cards.rs / chat_agent.rs. gpui 0.3 has no built-in selectable text: selection needs an element over StyledText's TextLayout (index_for_position) with mouse handlers and a highlight.
+L3 2026-12-22 Inline implementation. Retry uses the existing daemon enqueue and saved project after a render job fails; a preflight failure without a render job is not enqueued. Selection is per text block. Full suite tracked in studio-renewal.md.
