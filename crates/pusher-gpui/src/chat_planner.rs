@@ -174,7 +174,7 @@ impl PusherApp {
                 .children(p.status.clone().map(|(t, m)| note(t, &m)))
                 .child(div().flex().gap(px(8.0))
                     .child(button(SharedString::from(format!("plan-accept-{sid}")), if p.busy { "Scheduling…" } else { "Schedule selected" }, true).opacity(if can { 1.0 } else { 0.5 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.plan_accept(sid, cx))))
-                    .child(button(SharedString::from(format!("plan-dismiss-{sid}")), "Dismiss", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    .child(crate::decisions::icon_action(SharedString::from(format!("plan-dismiss-{sid}")), "x", "Dismiss proposal").on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         app.chat_plans.remove(&sid);
                         cx.notify();
                     }))))

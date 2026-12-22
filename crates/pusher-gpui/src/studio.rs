@@ -576,23 +576,25 @@ pub(crate) fn pill(label: &str, hue: u32) -> Div {
     ui::badge(label, hue)
 }
 
+// Older call sites include the check in the label. Render it once, as an icon.
+fn chip_caption(label: &str, active: bool) -> &str {
+    if active { label.strip_prefix("✓ ").unwrap_or(label) } else { label }
+}
+
+#[test]
+fn selected_chip_replaces_one_legacy_check_without_changing_the_caption() {
+    assert_eq!(chip_caption("✓ Publish automatically", true), "Publish automatically");
+    assert_eq!(chip_caption("✓ ✓ filename", true), "✓ filename");
+    assert_eq!(chip_caption("✓ filename", false), "✓ filename");
+    assert_eq!(chip_caption("All accounts", true), "All accounts");
+}
+
 pub(crate) fn chip_button(id: SharedString, label: String, active: bool, hue: u32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .tab_index(0)
-        .flex_none()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if active { hex_a(hue, 0x99) } else { hex_a(tokens::TEXT, 0x22) })
-        .bg(if active { hex_a(hue, 0x36) } else { hex_a(tokens::TEXT, 0x00) })
-        .text_size(px(12.0)).font_weight(FontWeight::MEDIUM)
-        .text_color(if active { rgb(hue) } else { muted(0.8) })
-        .cursor_pointer()
-        .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-        .hover(move |s| s.bg(hex_a(hue, 0x1c)))
-        .child(label)
+    let caption = SharedString::from(chip_caption(&label, active).to_owned());
+    ui::choice(id, caption.clone(), active, hue)
+        .max_w_full()
+        .child(ui::selection_mark(active))
+        .child(div().min_w_0().child(caption))
 }
 
 fn section(title: &str, body: String) -> Div {
@@ -625,7 +627,7 @@ impl PusherApp {
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(button("studio-retry", "Retry", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))),
+                    .child(crate::decisions::icon_action("studio-retry", "refresh-cw", "Retry").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))),
             )
             .into_any_element()
     }
@@ -693,9 +695,10 @@ impl PusherApp {
                 Tab::Variants => ("git-branch", tokens::ACCENT),
                 Tab::Media => ("video", tokens::LILAC),
             };
-            chip_button(id.into(), label.to_owned(), s.tab == t, hue)
-                .flex().items_center().gap_2().h(px(32.))
-                .child(ui::icon(symbol, 14., rgb(hue))).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+            ui::choice(id.into(), label.to_owned(), s.tab == t, hue)
+                .h(px(32.)).child(ui::icon(symbol, 14., rgb(hue)))
+                .child(label.to_owned()).child(ui::selection_mark(s.tab == t))
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 app.studio.tab = t;
                 if t == Tab::Media {
                     app.refresh_media(cx);
@@ -847,7 +850,7 @@ impl PusherApp {
             .children(s.form_status.clone().map(|(t, m)| note(t, &m)))
             .child(div().flex().gap(px(8.0))
                 .child(button("tpl-create", "Create template", true).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_create_template(cx))))
-                .child(button("tpl-cancel", "Cancel", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                .child(crate::decisions::icon_action("tpl-cancel", "x", "Cancel").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     app.studio.form_open = false;
                     cx.notify();
                 }))))
@@ -897,9 +900,9 @@ impl PusherApp {
                 div().flex().flex_col().gap(px(8.0))
                     .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("Variants ({})", own.len())))
                     .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                        .child(button("count-less", "−", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = app.studio.count.saturating_sub(1).max(1); cx.notify(); })))
+                        .child(button("count-less", "−", false).aria_label("Fewer variants").on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = app.studio.count.saturating_sub(1).max(1); cx.notify(); })))
                         .child(div().text_size(px(13.0)).child(format!("{count}")))
-                        .child(button("count-more", "+", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = (app.studio.count + 1).min(10); cx.notify(); })))
+                        .child(button("count-more", "+", false).aria_label("More variants").on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = (app.studio.count + 1).min(10); cx.notify(); })))
                         .child(button("tpl-generate", "Generate variants", true).opacity(if variants_why.is_some() { 0.5 } else { 1.0 })
                             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                 let n = app.studio.count;

@@ -14,7 +14,7 @@ pub struct Account {
     pub network: String,
 }
 
-/// The `@word` at the end of the draft.
+/// The `@word` immediately before the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     /// Byte offset of the `@` in the draft.
@@ -38,7 +38,6 @@ pub struct Suggestion {
     pub detail: String,
 }
 
-/// The draft's last word when it starts with `@`; a space or line break closes it.
 /// What the chat keeps about `@` mentions.
 #[derive(Default)]
 pub struct State {
@@ -49,8 +48,6 @@ pub struct State {
     /// Library files and connected accounts, read when a token opens.
     pub media: Vec<PathBuf>,
     pub accounts: Vec<Account>,
-    /// Accounts picked from the popup (sent only while their `@handle` is still in the text).
-    pub chosen: Vec<Account>,
     /// The lists were requested for the token now being typed.
     pub fetched: bool,
 }
@@ -183,8 +180,12 @@ pub fn replacement(pick: &Pick) -> String {
     }
 }
 
-pub fn apply(input: &str, token: &Token, pick: &Pick) -> String {
-    format!("{}{}", &input[..token.start.min(input.len())], replacement(pick))
+/// Replace just the active token, reusing an existing space to its right.
+pub fn pick_edit(input: &str, token: &Token, pick: &Pick) -> (std::ops::Range<usize>, String) {
+    let end = token.start + token.text.len();
+    let replacement = replacement(pick);
+    let consume_space = replacement.ends_with(' ') && input[end..].starts_with(' ');
+    (token.start..end + usize::from(consume_space), replacement)
 }
 
 /// The chosen accounts whose `@handle` is still in the sent text, each once.

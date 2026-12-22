@@ -8,7 +8,7 @@ use crate::tokens::{self, hex_a, muted};
 use crate::ui::{self, glass_card, icon, icon_tile, section_header};
 use crate::{Frame, PusherApp, reveal};
 use gpui::{
-    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight, HighlightStyle, StyledText,
+    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight,
     MouseButton, div, prelude::*, px,
     rgb,
 };
@@ -44,8 +44,8 @@ impl PusherApp {
         // While the saved chats are still being read the transcript is blank, not "new".
         let fresh = messages.is_empty() && !self.typing && !self.store.is_loading();
         let mut rows: Vec<AnyElement> = Vec::new();
-        for m in messages {
-            rows.push(self.message_row(m, cx));
+        for (index, m) in messages.iter().enumerate() {
+            rows.push(self.message_row(index, m, cx));
         }
         if let Some(live) = self.live_run(cx) {
             rows.push(live);
@@ -57,27 +57,32 @@ impl PusherApp {
         }
 
 
-        let can_send = !self.typing && (!self.input.trim().is_empty() || !self.media.selected.is_empty());
+        let can_send = !self.typing && (!self.input.text.trim().is_empty() || !self.media.selected.is_empty());
         let popup = self.mention_popup().map(|(token, list)| {
             let at = self.mention.selected.min(list.len() - 1);
-            div().absolute().bottom(px(36.0)).left_0().w(px(320.0)).max_w_full().occlude()
-                .flex().flex_col().p_1().rounded(px(12.0)).bg(hex_a(0x0b060a, 0xfa))
-                .border_1().border_color(rgb(tokens::PANEL_BORDER))
+            let menu = div().absolute().bottom_full().left_0().w(px(340.0)).max_w_full().occlude()
+                .flex().flex_col().gap_1().p_1().rounded(px(14.)).bg(ui::wash(0x281923, 0x130d15))
+                .border_1().border_color(hex_a(tokens::ACCENT, 0x55))
                 .shadow(vec![ui::shadow(0.6, 30.0, 12.0, -6.0)])
                 .children(list.into_iter().enumerate().map(|(i, s)| {
-                    let (token, pick) = (token.clone(), s.pick.clone());
-                    div().id(("mention", i)).flex().items_center().justify_between().gap_2().px_2().py_1().rounded(px(8.0))
-                        .cursor_pointer().text_size(px(13.0))
-                        .aria_label(format!("Mention {}", s.label))
-                        .bg(if i == at { hex_a(tokens::ACCENT, 0x30) } else { hex_a(tokens::TEXT, 0) })
-                        .hover(|st| st.bg(hex_a(tokens::TEXT, 0x14)))
+                    use crate::mentions::Pick;
+                    let (token, pick) = (token.clone(), s.pick);
+                    let (symbol, hue) = match &pick {
+                        Pick::Folder => ("folder-open", tokens::PEACH),
+                        Pick::Media(path) => crate::drawer::kind_of(path),
+                        Pick::Account(_) => ("users", tokens::ACCENT),
+                    };
+                    ui::choice(format!("mention-{i}").into(), format!("Mention {}", s.label), i == at, hue)
                         .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                             app.mention_pick(&token, pick.clone(), cx);
                             window.focus(&app.input_focus, cx);
                         }))
-                        .child(div().min_w_0().overflow_hidden().child(s.label))
-                        .child(div().flex_none().text_size(px(11.0)).text_color(muted(0.65)).child(s.detail))
-                }))
+                        .child(icon(symbol, 15., rgb(hue)))
+                        .child(div().flex_1().min_w_0().truncate().child(s.label))
+                        .child(div().max_w(px(106.)).truncate().text_size(px(11.)).text_color(muted(0.65)).child(s.detail))
+                        .children((i == at).then(|| icon("chevron-right", 13., rgb(tokens::ACCENT))))
+                }));
+            ui::reveal_choice("mention-menu", menu)
         });
         let input_line = div().id("chat-draft").relative()
             .aria_label("Chat draft. Enter sends; Shift+Enter inserts a new line.")
@@ -92,23 +97,19 @@ impl PusherApp {
             .children(popup)
             .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(112.0))
                 .overflow_y_scroll().track_scroll(&self.draft_scroll)
-                .whitespace_normal()
-                .text_color(if self.input.is_empty() && !focused { muted(0.75) } else { rgb(tokens::TEXT).into() })
-                .child(if self.input.is_empty() && !focused {
+                .flex().flex_wrap().items_center().whitespace_normal()
+                .text_color(rgb(tokens::TEXT))
+                .children(if self.input.text.is_empty() && !focused {
                     let hint = if compact { "What should we create?" } else { "Ask for a video, a template, variants or a schedule…" };
-                    StyledText::new(hint)
+                    vec![div().text_color(muted(0.75)).child(hint).into_any_element()]
                 } else {
-                    // The caret is the last glyph of the text, so it follows every character typed.
-                    let (text, caret) = logic::draft_with_caret(&self.input, focused);
-                    let accent = HighlightStyle { color: Some(rgb(tokens::ACCENT).into()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
-                    StyledText::new(text).with_highlights(caret.map(|r| (r, accent)))
+                    self.draft_parts(focused, cx)
                 }));
 
         let attach = chat_stage::face_button("chat-open-library")
             .aria_label(if self.media.open { "Close media library" } else { "Open media library" })
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))
-            .child(chat_stage::paperclip())
-            .child(div().text_size(px(12.0)).child("Media"));
+            .child(chat_stage::paperclip());
 
         let send = chat_stage::face_button_base("chat-send")
             .aria_label("Send note")
@@ -125,8 +126,10 @@ impl PusherApp {
             .shadow(vec![ui::shadow(0.36, 28., 10., -4.), ui::glow_shadow(tokens::ACCENT, if focused { 0.14 } else { 0.04 }, 32.)])
             .children((!self.media.selected.is_empty()).then(|| {
                 div().flex().flex_wrap().items_center().gap_2().text_size(px(12.0))
-                    .child(div().flex_1().min_w_0().text_color(muted(0.85))
-                        .child(format!("References: {}", self.media.references().replace('\n', ", "))))
+                    .children(self.media.selected.iter().enumerate()
+                        .filter(|(_, path)| !self.input.references(path))
+                        .map(|(i, path)| self.attachment_chip(path, i, cx)))
+                    .child(div().flex_1())
                     .child(self.render_selected_button("chat-render-selected", cx)
                         .tab_index(0).border_1().border_color(hex_a(tokens::TEXT, 0x30))
                         .focus(|s| s.border_color(rgb(tokens::ACCENT))))
@@ -135,6 +138,16 @@ impl PusherApp {
             .child(div().flex().items_center().gap_1().w_full()
                 .border_t_1().border_color(rgb(tokens::PANEL_BORDER)).pt_2()
                 .child(attach)
+                .child(crate::decisions::icon_action("chat-mention", "at-sign", "Mention an account or media")
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.input.start_mention();
+                        app.mention.dismissed = None;
+                        app.mention.selected = 0;
+                        app.mention_load(cx);
+                        app.reveal_caret();
+                        window.focus(&app.input_focus, cx);
+                        cx.notify();
+                    })))
                 .child(chat_stage::LocalMode {
                     session: self.current,
                     status: if self.daemon_online { "pusherd is connected. The agent makes videos, templates, variants and schedules from what you ask." }

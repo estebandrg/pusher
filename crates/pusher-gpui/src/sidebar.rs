@@ -140,6 +140,7 @@ impl PusherApp {
         row.child(
             div()
                 .id(SharedString::from(format!("open-{id}")))
+                .aria_label(s.title.clone()).aria_selected(active)
                 .tab_index(0)
                 .flex_1()
                 .min_w_0()
@@ -328,8 +329,7 @@ impl PusherApp {
                         div().flex().flex_col().items_center().gap_2().py_3().px_1()
                             .child(crate::postcards::film())
                             .child(div().text_size(px(12.)).text_color(muted(0.72)).child("No videos yet"))
-                            .child(crate::decisions::button("recent-library", "Open library", false)
-                                .child(ui::icon("arrow-up-right", 14., rgb(tokens::LILAC)))
+                            .child(crate::decisions::icon_action("recent-library", "folder-open", "Open library")
                                 .on_click(cx.listener(|app, _, _, c| {
                                     if !app.media.open { app.toggle_media(c); }
                                 })))

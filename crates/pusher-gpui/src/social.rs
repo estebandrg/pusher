@@ -54,59 +54,20 @@ pub fn badge(name: &str, hue: u32) -> Div {
 }
 
 pub fn filter(name: &'static str, active: bool) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("network-{name}")))
-        .tab_index(0)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
+    ui::choice(format!("network-{name}").into(), name, active, tokens::ACCENT)
         .h(px(34.))
-        .px_2()
-        .rounded(px(11.))
-        .border_1()
-        .border_color(hex_a(
-            if active { tokens::ACCENT } else { tokens::TEXT },
-            if active { 155 } else { 28 },
-        ))
-        .bg(hex_a(tokens::ACCENT, if active { 42 } else { 4 }))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(muted(if active { 1. } else { 0.86 }))
-        .cursor_pointer()
-        .focus(|s| s.border_color(rgb(tokens::TEXT)))
-        .hover(|s| s.bg(hex_a(tokens::ACCENT, 35)))
         .child(logo(name, 18.))
         .child(name)
+        .child(ui::selection_mark(active))
 }
 
 /// The network choice of the add-account form: the brand mark and its name.
 pub fn picker(name: &'static str, active: bool) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("pick-{name}")))
-        .aria_label(format!("{name} account"))
-        .tab_index(0)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(8.))
-        .h(px(40.))
-        .px_3()
-        .rounded(px(11.))
-        .border_1()
-        .border_color(hex_a(
-            if active { tokens::ACCENT } else { tokens::TEXT },
-            if active { 200 } else { 34 },
-        ))
-        .bg(hex_a(tokens::ACCENT, if active { 48 } else { 4 }))
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(muted(if active { 1. } else { 0.8 }))
-        .cursor_pointer()
-        .focus(|s| s.border_color(rgb(tokens::TEXT)))
-        .hover(|s| s.bg(hex_a(tokens::ACCENT, 35)))
+    ui::choice(format!("pick-{name}").into(), format!("{name} account"), active, tokens::ACCENT)
+        .h(px(40.)).gap_2().px_3().text_size(px(13.))
         .child(logo(name, 22.))
         .child(name)
+        .child(ui::selection_mark(active))
 }
 
 pub fn constellation() -> Div {

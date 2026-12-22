@@ -97,6 +97,7 @@ pub enum RenderStage {
     Rendering,
     Ready,
     Failed,
+    Unavailable,
 }
 
 impl RenderStage {
@@ -107,11 +108,12 @@ impl RenderStage {
             Self::Rendering => "Rendering",
             Self::Ready => "Ready",
             Self::Failed => "Render failed",
+            Self::Unavailable => "Status unavailable",
         }
     }
 
     pub fn finished(self) -> bool {
-        matches!(self, Self::Ready | Self::Failed)
+        matches!(self, Self::Ready | Self::Failed | Self::Unavailable)
     }
 }
 
@@ -126,20 +128,8 @@ pub fn render_stage(step: &Step) -> RenderStage {
         Some("rendering") => RenderStage::Rendering,
         Some("ready") => RenderStage::Ready,
         Some("failed") => RenderStage::Failed,
+        Some("unavailable") => RenderStage::Unavailable,
         _ => RenderStage::Checking,
-    }
-}
-
-/// Progress fraction 0..=1. The daemon reports no percentage, so while
-/// rendering the bar eases towards 95 % with the time spent in the stage
-/// (`in_stage` seconds) scaled by the clip length (`duration` seconds).
-pub fn stage_progress(stage: RenderStage, in_stage: f32, duration: f32) -> f32 {
-    let t = in_stage.max(0.0);
-    match stage {
-        RenderStage::Checking => 0.04 + 0.08 * (1.0 - (-t / 2.0).exp()),
-        RenderStage::Queued => 0.16,
-        RenderStage::Rendering => 0.2 + 0.75 * (1.0 - (-t / (duration.max(0.5) * 4.0 + 4.0)).exp()),
-        RenderStage::Ready | RenderStage::Failed => 1.0,
     }
 }
 
@@ -264,9 +254,19 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Verb phrase of one tool for the activity row; `None` means "a generic tool".
-fn phrase(tool: &str, n: usize) -> Option<String> {
+fn phrase(tool: &str, stage: Option<RenderStage>, n: usize) -> Option<String> {
+    if let Some(stage) = stage {
+        let videos = plural(n, "video", "videos");
+        return Some(match stage {
+            RenderStage::Checking => format!("Checking {videos}"),
+            RenderStage::Queued => format!("{videos} queued"),
+            RenderStage::Rendering => format!("Rendering {videos}"),
+            RenderStage::Ready => format!("Rendered {videos}"),
+            RenderStage::Failed => format!("{} failed", plural(n, "render", "renders")),
+            RenderStage::Unavailable => format!("{videos} · Status unavailable"),
+        });
+    }
     Some(match tool {
-        "create_video" => format!("Rendered {}", plural(n, "video", "videos")),
         "schedule" => format!("Scheduled {}", plural(n, "post", "posts")),
         "unschedule" => format!("Unscheduled {}", plural(n, "post", "posts")),
         "generate_variants" => format!("Generated {}", plural(n, "variant", "variants")),
@@ -304,26 +304,75 @@ fn units(s: &Step) -> usize {
     }
 }
 
-/// "Rendered 1 video · Scheduled 2 posts · Generated 3 variants": steps grouped
-/// by tool in order of first use, failures counted last. Thinking is not an action.
+/// Keep the original attempts in the snapshot and expanded activity. Only the
+/// compact cards and summary coalesce retries of the same failed operation.
+pub fn activity_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
+    let mut seen = std::collections::HashSet::new();
+    steps.iter().filter(move |s| {
+        if s.tool == "think" { return false; }
+        // Each render has its own output and each confirmation its own decision.
+        if s.status != StepStatus::Failed || s.tool == "create_video" || s.data["pending"].is_object() {
+            return true;
+        }
+        let Some(reason) = failure_reason(s) else { return true };
+        seen.insert((s.tool.as_str(), command_name(s), reason))
+    })
+}
+
+pub fn command_name(s: &Step) -> &str {
+    s.data["command"].as_str().or_else(|| s.title.strip_prefix("Running ")).unwrap_or(&s.tool)
+}
+
+pub fn failure_reason(s: &Step) -> Option<&str> {
+    // A completed enqueue retains its "Render started" detail even if the job later failed.
+    if s.tool == "create_video" && s.status != StepStatus::Failed {
+        return s.data["render_error"].as_str().filter(|e| !e.trim().is_empty());
+    }
+    let reason = [&s.data["render_error"], &s.data["error"], &s.data["pending"]["error"]]
+        .into_iter().filter_map(Value::as_str).find(|s| !s.trim().is_empty())
+        .or(s.detail.as_deref())?.trim();
+    Some(reason.strip_prefix(command_name(s)).and_then(|s| s.strip_prefix(':')).unwrap_or(reason).trim())
+}
+
+/// The daemon reports these separately: a saved model doesn't imply a saved key.
+pub fn photo_fix(s: &Step) -> Option<&'static str> {
+    if command_name(s) != "photos.create" { return None; }
+    let reason = failure_reason(s)?;
+    if reason.starts_with("No model is assigned to Photos creator") {
+        Some("Choose an image model in Models → Photos creator.")
+    } else if reason.starts_with("No OpenAI API key is saved") {
+        Some("Add your OpenAI API key in Models → Photos creator.")
+    } else if reason.starts_with("OpenAI rejected the API key") {
+        Some("Update your OpenAI API key in Models → Photos creator.")
+    } else if reason.starts_with("OpenAI does not know that model") {
+        Some("Choose a different image model in Models → Photos creator.")
+    } else {
+        None
+    }
+}
+
+/// Group by tool and actual render stage, in order of first use. A successful
+/// create_video step only means the daemon accepted the render.
 pub fn summary(steps: &[Step]) -> String {
-    let mut groups: Vec<(&str, usize)> = Vec::new();
+    let mut groups: Vec<(&str, Option<RenderStage>, usize)> = Vec::new();
     let (mut other, mut failed) = (0usize, 0usize);
-    for s in steps.iter().filter(|s| s.tool != "think") {
-        if s.status == StepStatus::Failed {
+    for s in activity_steps(steps) {
+        let stage = (s.tool == "create_video").then(|| render_stage(s));
+        if stage.is_none() && s.status == StepStatus::Running { continue; }
+        if stage.is_none() && s.status == StepStatus::Failed {
             failed += 1;
             continue;
         }
-        if phrase(&s.tool, 1).is_none() {
+        if phrase(&s.tool, stage, 1).is_none() {
             other += 1;
             continue;
         }
-        match groups.iter_mut().find(|g| g.0 == s.tool) {
-            Some(g) => g.1 += units(s),
-            None => groups.push((&s.tool, units(s))),
+        match groups.iter_mut().find(|g| g.0 == s.tool && g.1 == stage) {
+            Some(g) => g.2 += units(s),
+            None => groups.push((&s.tool, stage, units(s))),
         }
     }
-    let mut parts: Vec<String> = groups.iter().filter_map(|(t, n)| phrase(t, *n)).collect();
+    let mut parts: Vec<String> = groups.iter().filter_map(|(t, stage, n)| phrase(t, *stage, *n)).collect();
     if other > 0 {
         parts.push(format!("Used {}", plural(other, "tool", "tools")));
     }
@@ -362,7 +411,11 @@ pub fn format_duration(secs: f32) -> String {
 
 /// Title of the step the agent is working on right now.
 pub fn current_title(steps: &[Step]) -> Option<&str> {
-    steps.iter().rev().find(|s| s.status == StepStatus::Running).map(|s| s.title.as_str()).filter(|t| !t.is_empty())
+    let step = steps.iter().rev().find(|s| s.status == StepStatus::Running)?;
+    if step.tool == "pusher" || step.title.starts_with("Running ") {
+        return Some(if command_name(step) == "photos.create" { "Creating photos" } else { "Working" });
+    }
+    (!step.title.is_empty()).then_some(step.title.as_str())
 }
 
 // -------------------------------------------------------------- snapshot --
@@ -426,38 +479,161 @@ pub fn media_paths(selected: &[std::path::PathBuf]) -> Vec<String> {
 
 // -------------------------------------------------------------- markdown --
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Alignment {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Para(String),
     Bullet(String),
     Heading(String),
+    Numbered(String, String),
+    Quote(String),
+    Code { language: String, text: String },
+    Table { align: Vec<Alignment>, rows: Vec<Vec<String>> },
+    Literal(String),
 }
 
-/// Paragraphs (blank-line separated), `- ` / `* ` bullets and `#` headings.
-pub fn parse_blocks(src: &str) -> Vec<Block> {
-    let mut out = Vec::new();
-    let mut para: Vec<&str> = Vec::new();
-    fn flush(para: &mut Vec<&str>, out: &mut Vec<Block>) {
-        if !para.is_empty() {
-            out.push(Block::Para(para.join(" ")));
-            para.clear();
+/// Split only on structural pipes. Keep inline markup for the cell renderer.
+fn cells(line: &str) -> Option<Vec<String>> {
+    let mut chars = line.trim().chars().peekable();
+    let leading = chars.next_if_eq(&'|').is_some();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut code = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.next_if_eq(&'|').is_some() => cell.push('|'),
+            '`' => {
+                code = !code;
+                cell.push(ch);
+            }
+            '|' if !code => {
+                cells.push(cell.trim().to_owned());
+                cell.clear();
+            }
+            _ => cell.push(ch),
         }
     }
-    for line in src.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            flush(&mut para, &mut out);
-        } else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-            flush(&mut para, &mut out);
-            out.push(Block::Bullet(rest.trim().to_owned()));
+    if code || (cells.is_empty() && !leading) {
+        return None;
+    }
+    if !cell.is_empty() {
+        cells.push(cell.trim().to_owned());
+    }
+    (!cells.is_empty()).then_some(cells)
+}
+
+fn alignment(cell: &str) -> Option<Alignment> {
+    let dashes = cell.strip_prefix(':').unwrap_or(cell);
+    let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+    if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+        return None;
+    }
+    Some(match (cell.starts_with(':'), cell.ends_with(':')) {
+        (true, true) => Alignment::Center,
+        (_, true) => Alignment::Right,
+        _ => Alignment::Left,
+    })
+}
+
+fn table(lines: &[&str]) -> Option<(Block, usize)> {
+    let divider = *lines.get(1)?;
+    if !lines[0].contains('|') || !divider.contains('|')
+        || !divider.chars().all(|ch| matches!(ch, ':' | '-' | '|') || ch.is_whitespace())
+    {
+        return None;
+    }
+    let header = cells(lines[0])?;
+    let align = cells(divider)?.iter().map(|cell| alignment(cell)).collect::<Option<Vec<_>>>();
+    let mut rows = vec![header];
+    let mut consumed = 2;
+    while let Some(row) = lines.get(consumed).and_then(|line| cells(line)) {
+        rows.push(row);
+        consumed += 1;
+    }
+    // Never truncate extra cells or manufacture missing ones in an incomplete response.
+    let block = match align {
+        Some(align) if rows.iter().all(|row| row.len() == align.len()) => Block::Table { align, rows },
+        _ => Block::Literal(lines[..consumed].join("\n")),
+    };
+    Some((block, consumed))
+}
+
+fn numbered(line: &str) -> Option<Block> {
+    let (digits, text) = line.split_once(['.', ')'])?;
+    let text = text.strip_prefix(' ')?;
+    if !(1..=9).contains(&digits.len()) || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(Block::Numbered(digits.to_owned(), text.trim_start().to_owned()))
+}
+
+/// Only a matching fence can end a code block. Don't interpret partial code as markup.
+fn fenced(lines: &[&str]) -> Option<(Block, usize)> {
+    let line = lines[0].trim();
+    let marker = line.chars().next().filter(|ch| matches!(ch, '`' | '~'))?;
+    let info = line.trim_start_matches(marker);
+    let size = line.len() - info.len();
+    if size < 3 || (marker == '`' && info.contains('`')) {
+        return None;
+    }
+    let end = lines.iter().enumerate().skip(1).find(|(_, line)| {
+        let line = line.trim();
+        line.len() >= size && line.trim_start_matches(marker).is_empty()
+    });
+    match end {
+        Some((index, _)) => Some((Block::Code {
+            language: info.trim().to_owned(),
+            text: lines[1..index].join("\n"),
+        }, index + 1)),
+        None => Some((Block::Literal(lines.join("\n")), lines.len())),
+    }
+}
+
+/// Parse only display markup; the transcript and agent history keep the original source.
+pub fn parse_blocks(src: &str) -> Vec<Block> {
+    let lines: Vec<_> = src.lines().collect();
+    let mut out = Vec::new();
+    let mut para = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let t = lines[at].trim();
+        let mut count = 1;
+        let block = if let Some((block, len)) = fenced(&lines[at..]).or_else(|| table(&lines[at..])) {
+            count = len;
+            Some(block)
+        } else if let Some(rest) = ["- ", "* ", "+ "].iter().find_map(|prefix| t.strip_prefix(prefix)) {
+            Some(Block::Bullet(rest.trim().to_owned()))
         } else if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
-            flush(&mut para, &mut out);
-            out.push(Block::Heading(t.trim_start_matches('#').trim().to_owned()));
+            Some(Block::Heading(t.trim_start_matches('#').trim().to_owned()))
+        } else if t.starts_with('>') {
+            let quote: Vec<_> = lines[at..].iter()
+                .map_while(|line| line.trim().strip_prefix('>').map(str::trim_start))
+                .collect();
+            count = quote.len();
+            Some(Block::Quote(quote.join("\n")))
+        } else {
+            numbered(t)
+        };
+        if block.is_some() || t.is_empty() {
+            if !para.is_empty() {
+                out.push(Block::Para(para.join(" ")));
+                para.clear();
+            }
+            out.extend(block);
         } else {
             para.push(t);
         }
+        at += count;
     }
-    flush(&mut para, &mut out);
+    if !para.is_empty() {
+        out.push(Block::Para(para.join(" ")));
+    }
     out
 }
 
@@ -465,36 +641,38 @@ pub fn parse_blocks(src: &str) -> Vec<Block> {
 pub enum Mark {
     Code,
     Bold,
+    Emphasis,
 }
 
-/// Plain text with `` `code` `` and `**bold**` markers removed, plus the byte
-/// ranges they covered. An unclosed marker stays literal.
+/// Return non-overlapping UTF-8 byte ranges in the displayed text. Unclosed markers,
+/// identifiers with underscores, and literal code contents are never reinterpreted.
 pub fn parse_inline(src: &str) -> (String, Vec<(std::ops::Range<usize>, Mark)>) {
-    let mut out = String::new();
+    let mut out = String::with_capacity(src.len());
     let mut marks = Vec::new();
     let mut rest = src;
-    while !rest.is_empty() {
-        let (open, mark) = match (rest.find('`'), rest.find("**")) {
-            (Some(c), Some(b)) if c < b => (c, Mark::Code),
-            (Some(c), None) => (c, Mark::Code),
-            (_, Some(b)) => (b, Mark::Bold),
-            (None, None) => break,
+    while let Some(open) = rest.find(['`', '*', '_']) {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let (delimiter, mark) = match rest.as_bytes()[0] {
+            b'`' => ("`", Mark::Code),
+            b'*' if rest.starts_with("**") => ("**", Mark::Bold),
+            b'_' if rest.starts_with("__") => ("__", Mark::Bold),
+            _ => (&rest[..1], Mark::Emphasis),
         };
-        let skip = if mark == Mark::Code { 1 } else { 2 };
-        let after = &rest[open + skip..];
-        let close = if mark == Mark::Code { after.find('`') } else { after.find("**") };
-        match close.filter(|c| *c > 0) {
-            Some(c) => {
-                out.push_str(&rest[..open]);
-                let start = out.len();
-                out.push_str(&after[..c]);
-                marks.push((start..out.len(), mark));
-                rest = &after[c + skip..];
-            }
-            None => {
-                out.push_str(&rest[..open + skip]);
-                rest = after;
-            }
+        let after = &rest[delimiter.len()..];
+        let intraword = delimiter.starts_with('_') && out.ends_with(char::is_alphanumeric);
+        if !intraword && let Some((body, tail)) = after.split_once(delimiter)
+            && !body.is_empty()
+            && (mark == Mark::Code || body.trim() == body)
+            && !(delimiter.starts_with('_') && tail.starts_with(char::is_alphanumeric))
+        {
+            let start = out.len();
+            out.push_str(body);
+            marks.push((start..out.len(), mark));
+            rest = tail;
+        } else {
+            out.push_str(delimiter);
+            rest = after;
         }
     }
     out.push_str(rest);
@@ -596,20 +774,63 @@ mod tests {
     }
 
     #[test]
+    fn chat_activity_reports_the_render_not_the_completed_enqueue() {
+        let video = |state: &str| step("create_video", "done", json!({"render_state": state}));
+        assert_eq!(summary(&[video("queued")]), "1 video queued");
+        assert_eq!(summary(&[video("checking")]), "Checking 1 video");
+        assert_eq!(summary(&[video("rendering")]), "Rendering 1 video");
+        assert_eq!(summary(&[video("failed")]), "1 render failed");
+        let mut failed = video("failed");
+        failed.detail = Some("Render started".to_owned());
+        assert_eq!(failure_reason(&failed), None);
+        failed.data["render_error"] = json!("Encoder stopped");
+        assert_eq!(failure_reason(&failed), Some("Encoder stopped"));
+        assert_eq!(summary(&[video("ready"), video("rendering"), video("ready")]),
+            "Rendered 2 videos · Rendering 1 video");
+        let lost = video("unavailable");
+        assert_eq!(render_stage(&lost).label(), "Status unavailable");
+        assert!(!steps_pending(&[lost]));
+    }
+
+    #[test]
+    fn chat_activity_groups_only_identical_failures_and_keeps_confirmations() {
+        let model = "No model is assigned to Photos creator. Choose one in Models.";
+        let key = "No OpenAI API key is saved. Add it in Models, on the Photos creator row.";
+        let error = |command: &str, cause: &str| parse_step(&json!({
+            "tool": "pusher", "title": format!("Running {command}"), "status": "failed",
+            "detail": format!("{command}: {cause}"), "data": {"command": command, "error": cause}
+        }));
+        let failure = error("photos.create", model);
+        let mut legacy = failure.clone();
+        legacy.data = json!({});
+        let attempts = [failure.clone(), legacy];
+        assert_eq!(summary(&attempts), "1 failed");
+        assert_eq!(activity_steps(&attempts).count(), 1);
+        assert_eq!(photo_fix(&failure), Some("Choose an image model in Models → Photos creator."));
+        assert_eq!(photo_fix(&error("photos.create", key)), Some("Add your OpenAI API key in Models → Photos creator."));
+        assert_eq!(photo_fix(&error("photos.create", "unexpected error")), None);
+        let running = parse_step(&json!({"tool": "pusher", "title": "Running photos.create", "status": "running"}));
+        assert_eq!(current_title(std::slice::from_ref(&running)), Some("Creating photos"));
+        assert_eq!(summary(&[running]), "");
+        assert_eq!(summary(&[failure, error("photos.create", key), error("still.render", model)]), "3 failed");
+        assert_eq!(summary(&[waiting(), waiting()]), "Ran 2 commands");
+    }
+
+    #[test]
     fn a_generic_command_step_names_its_command_and_its_result_media() {
         let s = step("pusher", "done", json!({"command": "photos.create", "paths": ["/m/a.png", "rel.png", "/m/b.mp4"], "result": {}}));
         assert_eq!((command(&s).as_str(), result_media(&s)), ("photos.create", vec!["/m/a.png".to_owned(), "/m/b.mp4".to_owned()]));
         assert!(is_image("/m/a.PNG") && is_image("/m/a.jpeg") && !is_image("/m/b.mp4"));
         let other = step("schedule", "done", json!({"command": "x", "paths": ["/m/a.png"]}));
         assert_eq!((command(&other).as_str(), result_media(&other).len()), ("", 0));
-        assert_eq!(summary(&[s.clone(), s, step("create_video", "done", json!({}))]), "Ran 2 commands · Rendered 1 video");
+        assert_eq!(summary(&[s.clone(), s, step("create_video", "done", json!({"render_state": "ready"}))]), "Ran 2 commands · Rendered 1 video");
     }
 
     #[test]
     fn the_summary_groups_by_tool_and_pluralizes() {
         let steps = vec![
             step("think", "done", json!({})),
-            step("create_video", "done", json!({})),
+            step("create_video", "done", json!({"render_state": "ready"})),
             step("schedule", "done", json!({})),
             step("schedule", "done", json!({})),
             step("generate_variants", "done", json!({"variants": [{"id": 1}, {"id": 2}, {"id": 3}]})),
@@ -617,8 +838,8 @@ mod tests {
         assert_eq!(summary(&steps), "Rendered 1 video · Scheduled 2 posts · Generated 3 variants");
         assert_eq!(summary(&steps[..1]), "", "thinking alone is not an action");
         let mixed = vec![
-            step("create_video", "done", json!({})),
-            step("create_video", "done", json!({})),
+            step("create_video", "done", json!({"render_state": "ready"})),
+            step("create_video", "done", json!({"render_state": "ready"})),
             step("analyze_template", "done", json!({})),
             step("mystery", "done", json!({})),
             step("schedule", "failed", json!({})),
@@ -646,18 +867,6 @@ mod tests {
         assert_eq!(render_stage(&step("create_video", "failed", json!({"render_state": "queued"}))), RenderStage::Failed);
         assert_eq!(RenderStage::Checking.label(), "Checking composition");
         assert_eq!(RenderStage::Rendering.label(), "Rendering");
-    }
-
-    #[test]
-    fn progress_only_moves_forward_through_the_stages() {
-        let p = |s, t| stage_progress(s, t, 2.0);
-        assert!(p(RenderStage::Checking, 0.0) < p(RenderStage::Queued, 0.0));
-        assert!(p(RenderStage::Queued, 0.0) < p(RenderStage::Rendering, 0.0));
-        assert!(p(RenderStage::Rendering, 1.0) < p(RenderStage::Rendering, 10.0));
-        assert!(p(RenderStage::Rendering, 10_000.0) < 0.96, "never claims to be done before it is");
-        assert_eq!(p(RenderStage::Ready, 0.0), 1.0);
-        assert_eq!(p(RenderStage::Failed, 0.0), 1.0);
-        assert!(p(RenderStage::Rendering, -5.0) >= 0.2);
     }
 
     #[test]
@@ -694,6 +903,52 @@ mod tests {
         assert_eq!((card.job, card.elapsed), (7, 12.5));
         assert_eq!(card.steps, steps[1..].to_vec());
         assert!(parse_card(&json!({"steps": []})).is_none());
+    }
+
+    #[test]
+    fn markdown_separates_tables_from_prose_and_keeps_escaped_pipes() {
+        let blocks = parse_blocks("Intro\n| Qué | `A|B` | % |\n|:---|:---:|---:|\n| **Vídeo** | a\\|b | 92 |\nEnd");
+        assert_eq!(blocks, vec![
+            Block::Para("Intro".into()),
+            Block::Table {
+                align: vec![Alignment::Left, Alignment::Center, Alignment::Right],
+                rows: vec![
+                    vec!["Qué".into(), "`A|B`".into(), "%".into()],
+                    vec!["**Vídeo**".into(), "a|b".into(), "92".into()],
+                ],
+            },
+            Block::Para("End".into()),
+        ]);
+        assert!(matches!(parse_blocks("Task | Due\n--- | ---\nPost | Fri").as_slice(),
+            [Block::Table { rows, .. }] if rows.len() == 2));
+    }
+
+    #[test]
+    fn markdown_recognizes_numbered_items_quotes_and_verbatim_code() {
+        let blocks = parse_blocks("3. First\n4) Next\n> A note\n> Second line\n```rust\n  **literal**\n- code\n```");
+        assert_eq!(blocks, vec![
+            Block::Numbered("3".into(), "First".into()),
+            Block::Numbered("4".into(), "Next".into()),
+            Block::Quote("A note\nSecond line".into()),
+            Block::Code { language: "rust".into(), text: "  **literal**\n- code".into() },
+        ]);
+    }
+
+    #[test]
+    fn markdown_emphasis_preserves_byte_ranges_and_identifiers() {
+        let (text, marks) = parse_inline("café *mañana* _hoy_ a_b_c `*literal*`");
+        assert_eq!(text, "café mañana hoy a_b_c *literal*");
+        let runs: Vec<_> = marks.into_iter().map(|(range, mark)| (&text[range], mark)).collect();
+        assert_eq!(runs, [("mañana", Mark::Emphasis), ("hoy", Mark::Emphasis), ("*literal*", Mark::Code)]);
+    }
+
+    #[test]
+    fn markdown_malformed_input_stays_visible_without_interpreting_html() {
+        for src in ["a|b\n---|---\nx|y|z", "a|b\n---|:\nx|y", "```rust\n  **still code**\n# Not a title"] {
+            assert_eq!(parse_blocks(src), [Block::Literal(src.into())]);
+        }
+        let plain = "<b>plain</b> [link](file:///etc) *open";
+        assert_eq!(parse_inline(plain), (plain.to_owned(), vec![]));
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod persist;
 mod studio;
 mod thumbs;
 mod chat_search;
+mod composer;
 mod client;
 mod calendar_page;
 mod data;
@@ -216,9 +217,9 @@ pub struct PusherApp {
     tweens: HashMap<SharedString, Tween>,
     messages: Vec<Message>,
     typing: bool,
-    input: String,
+    input: composer::Draft,
     input_focus: FocusHandle,
-    drafts: HashMap<u64, String>,
+    drafts: HashMap<u64, (composer::Draft, Vec<PathBuf>)>,
     rename: Option<sidebar::Rename>,
     confirm_delete: Option<u64>,
     rename_focus: FocusHandle,
@@ -311,7 +312,7 @@ impl PusherApp {
             tweens: HashMap::new(),
             messages,
             typing: false,
-            input: String::new(),
+            input: Default::default(),
             input_focus: cx.focus_handle().tab_stop(true),
             drafts: HashMap::new(),
             rename: None,
@@ -514,13 +515,14 @@ impl PusherApp {
 
     fn select_session(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.current != id {
-            self.media.selected.clear();
-            let next = self.drafts.remove(&id).unwrap_or_default();
+            let (next, media) = self.drafts.remove(&id).unwrap_or_default();
             let previous = std::mem::replace(&mut self.input, next);
-            if !previous.is_empty() {
-                self.drafts.insert(self.current, previous);
+            let attached = std::mem::replace(&mut self.media.selected, media);
+            if !previous.text.is_empty() || !attached.is_empty() {
+                self.drafts.insert(self.current, (previous, attached));
             }
-            self.draft_scroll.scroll_to_bottom();
+            self.mention = Default::default();
+            self.reveal_caret();
         }
         self.compact_sidebar = false;
         self.current = id;
@@ -544,7 +546,7 @@ impl PusherApp {
     fn delete_session(&mut self, id: u64, cx: &mut Context<Self>) {
         self.store.delete(id);
         if self.current == id {
-            self.input.clear();
+            self.input = Default::default();
             match self.store.ordered_ids().first().copied() {
                 Some(next) => self.select_session(next, cx),
                 None => self.new_session(cx),
@@ -637,7 +639,7 @@ impl PusherApp {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.trim().to_string();
+        let text = self.input.text.trim().to_string();
         if self.store.is_loading() || self.typing || (text.is_empty() && self.media.selected.is_empty()) {
             return;
         }
@@ -650,8 +652,8 @@ impl PusherApp {
             if text.is_empty() { names } else { format!("{text}\n\n{names}") }
         };
         let text = if text.is_empty() { "Use the attached media.".to_owned() } else { text };
-        let accounts = mentions::still_mentioned(&text, &std::mem::take(&mut self.mention.chosen));
-        self.mention.fetched = false;
+        let accounts = self.input.accounts();
+        self.mention = Default::default();
         let sid = self.current;
         self.store.push(sid, true, &shown, now_secs());
         self.messages.push(Message {
@@ -661,7 +663,7 @@ impl PusherApp {
             card: None,
             parsed: Default::default(),
         });
-        self.input.clear();
+        self.input = Default::default();
         self.typing = true;
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
@@ -678,7 +680,7 @@ impl PusherApp {
 
     /// The open `@` popup: the token being typed and what it suggests.
     pub(crate) fn mention_popup(&self) -> Option<(mentions::Token, Vec<mentions::Suggestion>)> {
-        let token = mentions::active_token(&self.input)?;
+        let token = self.input.token()?;
         if self.mention.dismissed.as_deref() == Some(token.text.as_str()) {
             return None;
         }
@@ -688,28 +690,29 @@ impl PusherApp {
 
     /// Put a suggestion in the draft; media joins the attachments, an account the mentions.
     pub(crate) fn mention_pick(&mut self, token: &mentions::Token, pick: mentions::Pick, cx: &mut Context<Self>) {
-        match &pick {
-            mentions::Pick::Media(path) => {
-                if !self.media.selected.contains(path) {
-                    self.media.selected.push(path.clone());
-                }
-            }
-            mentions::Pick::Account(a) => {
-                if !self.mention.chosen.iter().any(|c| c.id == a.id) {
-                    self.mention.chosen.push(a.clone());
-                }
-            }
-            mentions::Pick::Folder => {}
-        }
-        self.input = mentions::apply(&self.input, token, &pick);
+        self.input.pick(token, pick, &mut self.media.selected);
         self.mention.selected = 0;
-        self.draft_scroll.scroll_to_bottom();
+        self.reveal_caret();
         cx.notify();
+    }
+
+    pub(crate) fn append_chat_context(&mut self, context: &str) {
+        self.input.append_context(context);
+        self.reveal_caret();
+    }
+
+    pub(crate) fn detach_chat_media(&mut self, path: &std::path::Path) {
+        self.input.detach(path, &mut self.media.selected);
+        self.reveal_caret();
+    }
+
+    fn reveal_caret(&self) {
+        self.input.reveal(&self.draft_scroll);
     }
 
     /// Read the library and the connected accounts off the UI thread when a token opens.
     fn mention_load(&mut self, cx: &mut Context<Self>) {
-        if self.mention.fetched || mentions::active_token(&self.input).is_none() {
+        if self.mention.fetched || self.input.token().is_none() {
             return;
         }
         self.mention.fetched = true;
@@ -765,20 +768,20 @@ impl PusherApp {
         }
         if Self::is_paste(key) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                chat_search::insert_draft(&mut self.input, &text);
+                self.input.insert(&text);
             }
         } else {
             if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
                 return;
             }
             match key.key.as_str() {
-                "enter" if key.modifiers.shift => chat_search::insert_draft(&mut self.input, "\n"),
+                "enter" if key.modifiers.shift => self.input.insert("\n"),
                 "enter" => self.submit(cx),
-                "backspace" => { self.input.pop(); }
-                "space" => chat_search::insert_draft(&mut self.input, " "),
+                key if self.input.edit(key, &mut self.media.selected) => {}
+                "space" => self.input.insert(" "),
                 "escape" => {} // Never treat Escape as discard.
                 _ => match key.key_char.as_deref() {
-                    Some(text) => chat_search::insert_draft(&mut self.input, text),
+                    Some(text) => self.input.insert(text),
                     None => return,
                 },
             }
@@ -786,10 +789,10 @@ impl PusherApp {
         window.prevent_default();
         cx.stop_propagation();
         if key.key != "escape" {
-            self.draft_scroll.scroll_to_bottom();
+            self.reveal_caret();
         }
         self.mention.selected = 0;
-        match mentions::active_token(&self.input) {
+        match self.input.token() {
             Some(t) if self.mention.dismissed.as_deref() == Some(t.text.as_str()) => {}
             Some(_) => self.mention.dismissed = None,
             None => {

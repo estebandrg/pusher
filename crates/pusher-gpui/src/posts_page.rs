@@ -3,7 +3,7 @@
 //! a frame of the video, its account, time, state and what happened on TikTok.
 
 use crate::calendar_page::tone_hue;
-use crate::decisions::button;
+use crate::decisions::{button, icon_action};
 use crate::flow_model::fmt_local;
 use crate::overview_model::{self as om, Kind, OvSlot};
 use crate::studio::{Tone, note, pill};
@@ -185,11 +185,7 @@ impl PusherApp {
             );
         }
         let go = s.variant_id.map(|_| {
-            button(
-                SharedString::from(format!("post-flow-{id}")),
-                "Open in Flow",
-                false,
-            )
+            icon_action(SharedString::from(format!("post-flow-{id}")), "flow", "Open in Flow")
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.go(Page::Studio, cx)))
         });
         ui::glass_card()
@@ -230,7 +226,7 @@ impl PusherApp {
             )
             .child(div().flex_1())
             .child(
-                button("posts-refresh", "Refresh", false)
+                icon_action("posts-refresh", "refresh-cw", "Refresh posts")
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx))),
             );
         let body = self.overview_gate("Posts", cx).unwrap_or_else(|| {
@@ -244,7 +240,19 @@ impl PusherApp {
                 .gap(px(8.0))
                 .overflow_y_scroll()
                 .children(self.render_queue_card(f))
-                .children(cards.is_empty().then(|| ui::empty_state("clapperboard", "No posts yet", "Schedule a variant from Flow, or ask the agent in Chat to schedule one. Its rendered and published posts show up here, with what happened when they were published.")))
+                .children(cards.is_empty().then(|| {
+                    ui::empty_state("clapperboard", "No posts yet", "Schedule a video to see its progress here.")
+                        .child(div().flex().items_center().gap_2()
+                            .child(button("posts-to-flow", "Open Flow", true)
+                                .child(ui::icon("flow", 15., rgb(tokens::BG)))
+                                .on_click(cx.listener(|app, _, _, cx| app.go(Page::Studio, cx))))
+                            .child(button("posts-to-chat", "Ask in chat", false)
+                                .child(ui::icon("message-square", 15., rgb(tokens::ACCENT)))
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.go(Page::Chat, cx);
+                                    window.focus(&app.input_focus, cx);
+                                }))))
+                }))
                 .children(cards)
                 .into_any_element()
         });

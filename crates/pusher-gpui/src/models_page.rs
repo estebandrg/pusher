@@ -68,7 +68,7 @@ impl PusherApp {
                 .child(ui::page_title("cpu", "Models"))
                 .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("Claude and OpenCode"))
                 .child(div().flex_1())
-                .child(button("models-reload", "Reload", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))))
+                .child(crate::decisions::icon_action("models-reload", "refresh-cw", "Reload models").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_reload(cx)))))
             .child(body)
             .into_any_element()
     }
@@ -81,9 +81,14 @@ impl PusherApp {
         let (calls, tokens_total): (i64, i64) = mine.iter().fold((0, 0), |a, u| (a.0 + u.calls, a.1 + u.input + u.output + u.cache));
         let cost: Option<f64> = mine.iter().filter_map(|u| u.cost_usd).fold(None, |a, c| Some(a.unwrap_or(0.0) + c));
         let open = s.open_role == Some(i);
-        let line = div().id(SharedString::from(format!("model-row-{i}"))).flex().items_center().gap(px(14.0)).px(px(10.0)).py(px(10.0))
-            .rounded(px(10.0)).cursor_pointer().bg(if open { rgb(tokens::ROW_ACTIVE) } else { hex_a(tokens::TEXT, 0x00) })
-            .hover(|st| st.bg(hex_a(tokens::ACCENT, 0x14)))
+        let line = div().id(SharedString::from(format!("model-row-{i}")))
+            .aria_label(format!("Configure {label}")).aria_expanded(open).tab_index(0)
+            .flex().items_center().gap(px(14.0)).px(px(10.0)).py(px(10.0))
+            .rounded(px(12.)).cursor_pointer().border_1()
+            .border_color(hex_a(tokens::ACCENT, if open { 0x60 } else { 0 }))
+            .bg(hex_a(tokens::ACCENT, if open { 0x20 } else { 0 }))
+            .hover(|st| st.bg(hex_a(tokens::ACCENT, 0x17)).border_color(hex_a(tokens::ACCENT, 0x66)))
+            .focus(|st| st.border_color(rgb(tokens::ACCENT)))
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 app.studio.model_menu = None;
                 let was = app.studio.open_role;
@@ -124,6 +129,7 @@ impl PusherApp {
         let chips: Vec<_> = s.providers.iter().filter(|_| !photos).map(|p| {
             let (name, pick) = (p.name.clone(), p.name.clone());
             chip_button(SharedString::from(format!("prov-{i}-{name}")), format!("{name}{}", if p.installed { "" } else { " · not installed" }), provider == name, provider_hue(&name))
+                .children((!p.installed).then(|| ui::icon("triangle-alert", 14., rgb(tokens::PEACH))))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let s = &mut app.studio;
                     s.model_text[i] = provider_selection(&s.model_provider[i], &pick, &s.model_text[i]).to_owned();
@@ -137,19 +143,23 @@ impl PusherApp {
         }).collect();
         let text = s.model_text[i].clone();
         let open = s.model_menu == Some(i);
-        let picker = div().flex().flex_col().gap_1()
+        let picker = div().flex().flex_col().gap_2()
             .child(caption("Model"))
             .child(div().id(SharedString::from(format!("model-{i}")))
-                .tab_index(0).aria_label("Choose model").aria_expanded(open)
-                .flex().items_center().gap_2().px_3().h(px(38.0)).cursor_pointer()
-                .rounded(px(9.0)).bg(rgb(tokens::SURFACE)).border_1()
-                .border_color(if open { rgb(tokens::ACCENT) } else { rgb(tokens::PANEL_BORDER) })
-                .focus(|st| st.border_color(rgb(tokens::ACCENT)))
-                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
-                .child(ui::icon("cpu", 16.0, rgb(provider_hue(&provider))))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.0))
+                .tab_index(0).aria_expanded(open)
+                .aria_label(if text.is_empty() { "Choose a model".to_owned() } else { format!("Choose a model: {text}") })
+                .flex().items_center().gap_2().px_2().h(px(44.)).cursor_pointer()
+                .rounded(px(11.)).bg(ui::wash(0x2d1c2a, tokens::SURFACE)).border_1()
+                .border_color(hex_a(tokens::ACCENT, if open { 0xff } else { 0x54 }))
+                .shadow(if open { vec![ui::glow_shadow(tokens::ACCENT, 0.18, 14.)] } else { vec![] })
+                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)).border_color(rgb(tokens::ACCENT)))
+                .focus(|st| st.border_color(rgb(tokens::TEXT)))
+                .active(|st| st.opacity(0.76))
+                .child(ui::icon_tile("cpu", 28., provider_hue(&provider)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM)
+                    .text_color(muted(if text.is_empty() { 0.72 } else { 1. }))
                     .child(if text.is_empty() { "Choose a model".to_owned() } else { text.clone() }))
-                .child(ui::icon("chevron-down", 15.0, muted(0.8)))
+                .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 16., rgb(tokens::ACCENT)))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.studio.model_menu = (!open).then_some(i);
                     if !open { app.studio_suggest(if photos { "openai".to_owned() } else { app.studio.model_provider[i].clone() }, cx); }
@@ -157,30 +167,28 @@ impl PusherApp {
                 })))
             .children(open.then(|| {
                 let mut menu = ui::glass_card().id(SharedString::from(format!("models-{i}-{provider}")))
-                    .flex().flex_col().max_h(px(210.0)).p_1().overflow_y_scroll();
+                    .flex().flex_col().gap(px(2.)).max_h(px(224.)).p_1().overflow_y_scroll()
+                    .border_color(hex_a(tokens::ACCENT, 0x54));
                 match s.suggestions.get(&provider) {
-                    None => menu = menu.child(note(Tone::Info, "Loading models…")),
+                    None => menu = menu.child(div().flex().items_center().gap_2().p_2()
+                        .child(ui::spinner(15., rgb(tokens::ACCENT)))
+                        .child(note(Tone::Info, "Loading models…"))),
                     Some(models) if models.is_empty() => {
                         let key = provider.clone();
-                        menu = menu.child(note(Tone::Bad, "No models available from this provider."))
-                            .child(button("retry-models", "Retry", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                        menu = menu.child(div().flex().items_center().gap_2().px_2()
+                            .child(ui::icon("triangle-alert", 15., rgb(tokens::PEACH)))
+                            .child(div().flex_1().min_w_0().child(note(Tone::Bad, "No models available from this provider.")))
+                            .child(crate::decisions::icon_action("retry-models", "refresh-cw", "Retry loading models").on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                 app.studio.suggestions.remove(&key);
                                 app.studio_suggest(key.clone(), cx);
                                 cx.notify();
-                            })));
+                            }))));
                     }
                     Some(models) => {
                         menu = menu.children(picker_options(models).into_iter().map(|model| {
                             let pick = model.to_owned();
                             let selected = text == model;
-                            div().id(SharedString::from(format!("option-{i}-{model}")))
-                                .tab_index(0).flex().flex_none().items_center().gap_2().px_2().py_2()
-                                .rounded_md().text_size(px(12.5)).cursor_pointer()
-                                .bg(hex_a(tokens::ACCENT, if selected { 0x22 } else { 0 }))
-                                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
-                                .focus(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
-                                .child(div().flex_1().min_w_0().child(pick.clone()))
-                                .children(selected.then(|| ui::icon("check", 15.0, rgb(tokens::ACCENT))))
+                            ui::choice_row(format!("option-{i}-{model}").into(), pick.clone(), "cpu", selected)
                                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                     app.studio.model_text[i] = pick.clone();
                                     app.studio.model_dirty[i] = true;
@@ -191,7 +199,7 @@ impl PusherApp {
                         }));
                     }
                 }
-                menu
+                ui::reveal_choice(SharedString::from(format!("models-enter-{i}-{provider}")), menu)
             }));
         let unchanged = saved.is_some_and(|a| a.model == text && a.provider == provider);
         let role_save = role.to_owned();
@@ -215,7 +223,8 @@ impl PusherApp {
                     }))))
                 .child(div().text_size(px(11.5)).text_color(muted(0.5)).child("The key is stored privately on this computer and is never shown again."))
         });
-        div().flex().flex_col().gap(px(10.0)).mx(px(10.0)).mb(px(8.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x33)).bg(rgb(tokens::FIELD))
+        ui::glass_card().flex().flex_col().gap(px(12.)).mx(px(10.)).mb(px(8.)).p(px(14.))
+            .border_color(hex_a(tokens::ACCENT, 0x36))
             .children((!photos).then(|| div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Provider")).children(chips)))
             .child(picker)
             .children(key_panel)

@@ -34,7 +34,7 @@ pub(super) fn channel_avatar(handle: &str, hue: u32, network: &str) -> Div {
 impl PusherApp {
     // ------------------------------------------------------------- board --
 
-    pub(crate) fn board_view(&self, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn board_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
         let now = crate::studio::now_secs();
         let cols: Vec<_> = s.board.iter().map(|c| {
@@ -49,7 +49,9 @@ impl PusherApp {
             let recent = c.recent.iter().map(|j| {
                 let ok = j.state == "done";
                 div().flex().flex_col().gap(px(1.0)).py(px(4.0))
-                    .child(div().flex().items_center().gap(px(6.0)).child(div().text_size(px(12.0)).text_color(rgb(if ok { tokens::MINT } else { tokens::ACCENT_STRONG })).child(if ok { "✓" } else { "✗" }))
+                    .child(div().flex().items_center().gap(px(6.0))
+                        .child(ui::icon(if ok { "circle-check" } else { "circle-x" }, 14.,
+                            rgb(if ok { tokens::MINT } else { tokens::ACCENT_STRONG })))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(muted(0.8)).child(j.label.clone()))
                         .child(div().flex_none().text_size(px(11.0)).text_color(muted(0.45)).child(format!("{} ago", ago(now, j.updated_at)))))
                     .children(j.error.clone().map(|e| div().text_size(px(11.0)).text_color(rgb(tokens::ACCENT_STRONG)).child(e)))
@@ -63,12 +65,15 @@ impl PusherApp {
                 .child(div().font_family("monospace").text_size(px(11.5)).text_color(match assigned { Some(_) => muted(0.7), None => rgb(tokens::PEACH) })
                     .child(match assigned { Some(a) => format!("{}/{}", a.provider, a.model), None => "no model assigned".into() }))
                 .children(cards)
-                .children((!busy).then(|| div().text_size(px(12.0)).text_color(muted(0.5)).child("Nothing in progress.")))
                 .children((!c.recent.is_empty()).then(|| caption("Recent")))
                 .children(recent)
         }).collect();
         ui::panel().id("board-pane").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).p(px(12.0)).overflow_y_scroll()
-            .child(div().text_size(px(12.0)).text_color(muted(0.65)).child("What each role is working on, and with which model. It refreshes while this tab is open."))
+            .child(div().flex().items_center().gap_2()
+                .child(ui::section_label("activity", "Live tasks", tokens::ACCENT))
+                .child(div().flex_1())
+                .child(crate::decisions::icon_action("board-models", "cpu", "Configure models")
+                    .on_click(cx.listener(|app, _, _, cx| app.go(crate::Page::Models, cx)))))
             .child(div().flex().flex_wrap().gap(px(10.0)).children(cols))
             .into_any_element()
     }
@@ -105,7 +110,11 @@ impl PusherApp {
             .child(ui::page_title("users", "Accounts"))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
                 .text_color(muted(0.65)).children((!s.accounts.is_empty()).then(|| format!("{} in workspace", s.accounts.len()))))
-            .children((!onboarding).then(|| button("acc-add-toggle", if s.acc_form_open { "Close" } else { "Add account" }, !s.acc_form_open).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+            .children((!onboarding).then(|| (if s.acc_form_open {
+                crate::decisions::icon_action("acc-add-toggle", "x", "Close account form")
+            } else {
+                button("acc-add-toggle", "Add account", true).child(ui::icon("plus", 15., rgb(tokens::BG)))
+            }).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                 app.studio.acc_form_open = !app.studio.acc_form_open;
                 if app.studio.acc_form_open {
                     let f = app.studio.handle_focus.clone();
@@ -125,7 +134,7 @@ impl PusherApp {
                     }))
                     .children((s.linked_only || !s.accounts.is_empty() || !s.available_accounts.is_empty()).then(|| chip_button("linked-only".into(), "Linked only".into(), s.linked_only, tokens::MINT)
                         .flex().items_center().gap_1().h(px(34.)).rounded(px(11.))
-                        .child(ui::icon(if s.linked_only { "circle-check" } else { "link" }, 14., rgb(tokens::MINT)))
+                        .child(ui::icon("link", 14., rgb(tokens::MINT)))
                         .on_click(cx.listener(|a, _, _, c| { a.studio.linked_only = !a.studio.linked_only; c.notify() })))))
                 .children((available.is_empty() && cards.is_empty() && (s.network_filter != "All" || s.linked_only))
                     .then(|| note(Tone::Info, "No accounts match these filters.")))

@@ -136,7 +136,7 @@ impl PusherApp {
     pub(super) fn workspace_trigger(&self, vw: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("workspace-switcher")
-            .aria_label("Switch workspace")
+            .aria_label(format!("Switch workspace: {}", self.spaces.active.name))
             .aria_expanded(self.spaces.open)
             .tab_index(0)
             .flex()
@@ -146,16 +146,13 @@ impl PusherApp {
             .h(px(32.0))
             .px_2()
             .rounded(px(10.0))
-            .bg(rgb(tokens::FIELD))
+            .bg(ui::wash(0x301b2b, tokens::SURFACE))
             .border_1()
-            .border_color(if self.spaces.open {
-                rgb(tokens::ACCENT)
-            } else {
-                rgb(tokens::PANEL_BORDER)
-            })
+            .border_color(hex_a(tokens::ACCENT, if self.spaces.open { 0xee } else { 0x50 }))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(tokens::ROW_ACTIVE)))
-            .focus(|s| s.border_color(rgb(tokens::ACCENT)))
+            .hover(|s| s.bg(rgb(tokens::ROW_ACTIVE)).border_color(rgb(tokens::ACCENT)))
+            .focus(|s| s.border_color(rgb(tokens::TEXT)))
+            .active(|s| s.opacity(0.76))
             .child(ui::icon("pusher-mark", 22.0, rgb(tokens::ACCENT)))
             .children((vw >= 525.0).then(|| {
                 div()
@@ -165,7 +162,7 @@ impl PusherApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.spaces.active.name.clone())
             }))
-            .child(ui::icon("chevron-down", 13.0, muted(0.78)))
+            .child(ui::icon(if self.spaces.open { "chevron-down" } else { "chevron-right" }, 13., rgb(tokens::ACCENT)))
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.spaces.open = !app.spaces.open;
                 if app.spaces.open {
@@ -192,36 +189,7 @@ impl PusherApp {
         let rows = s.list.iter().map(|space| {
             let active = space.id == s.active.id;
             let next = space.clone();
-            div()
-                .id(SharedString::from(format!("space-{}", space.id)))
-                .tab_index(0)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .p_2()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(hex_a(tokens::ACCENT, if active { 0x22 } else { 0 }))
-                .hover(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
-                .focus(|st| st.bg(rgb(tokens::ROW_ACTIVE)))
-                .child(ui::icon(
-                    "layers",
-                    16.0,
-                    rgb(if active {
-                        tokens::ACCENT
-                    } else {
-                        tokens::LILAC
-                    }),
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(space.name.clone()),
-                )
-                .children(active.then(|| ui::icon("check", 15.0, rgb(tokens::ACCENT))))
+            ui::choice_row(format!("space-{}", space.id).into(), space.name.clone(), "layers", active)
                 .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     if app.spaces.busy {
                         return;
@@ -251,8 +219,9 @@ impl PusherApp {
                 }),
             )
             .child(
-                ui::glass_card()
+                ui::reveal_choice("workspace-reveal", ui::glass_card()
                     .id("workspace-menu")
+                    .border_color(hex_a(tokens::ACCENT, 0x50))
                     .absolute()
                     .top(px(tokens::TOP_H))
                     .left(px(10.0))
@@ -335,11 +304,11 @@ impl PusherApp {
                                     }),
                             )
                             .child(
-                                decisions::button("workspace-create", "Create", true).on_click(
+                                decisions::icon_action("workspace-create", "plus", "Create workspace").on_click(
                                     cx.listener(|app, _: &ClickEvent, _, cx| app.create_space(cx)),
                                 ),
                             ),
-                    ),
+                    )),
             )
     }
 }

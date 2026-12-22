@@ -1,7 +1,7 @@
 //! Session-title search kept independent of chat selection and editing.
 
 const MAX_QUERY_CHARS: usize = 128;
-const MAX_DRAFT_CHARS: usize = 8_000;
+pub(crate) const MAX_DRAFT_CHARS: usize = 8_000;
 
 #[derive(Default)]
 pub struct SearchQuery(String);

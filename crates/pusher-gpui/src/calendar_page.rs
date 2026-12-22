@@ -2,7 +2,7 @@
 //! the missed-slot decisions (run now, reschedule, discard) and the shared
 //! overview state that the Posts and Workspace pages read too.
 
-use crate::decisions::button;
+use crate::decisions::{button, icon_action};
 use crate::flow_model::{
     example_slot_now,
     AssignmentView, fmt_local, parse_assignments, parse_local_datetime, parse_roles,
@@ -592,7 +592,7 @@ impl PusherApp {
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(button("overview-retry", "Retry", false).on_click(
+                        .child(icon_action("overview-retry", "refresh-cw", "Retry loading posts").on_click(
                             cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx)),
                         )),
                 )
@@ -612,7 +612,7 @@ impl PusherApp {
             .items_center()
             .gap(px(8.0))
             .child(ui::page_title("calendar", "Calendar"))
-            .child(button("cal-prev", "‹", false).on_click(cx.listener(
+            .child(icon_action("cal-prev", "chevron-left", "Previous week").on_click(cx.listener(
                 |app, _: &ClickEvent, _, cx| {
                     app.overview.week -= 1;
                     cx.notify();
@@ -624,7 +624,7 @@ impl PusherApp {
                     cx.notify();
                 },
             )))
-            .child(button("cal-next", "›", false).on_click(cx.listener(
+            .child(icon_action("cal-next", "chevron-right", "Next week").on_click(cx.listener(
                 |app, _: &ClickEvent, _, cx| {
                     app.overview.week += 1;
                     cx.notify();
@@ -641,13 +641,9 @@ impl PusherApp {
             .child(
                 chip_button(
                     "cal-cancelled".into(),
-                    if o.show_cancelled {
-                        "✓ Cancelled shown".into()
-                    } else {
-                        "Show cancelled".into()
-                    },
+                    "Show cancelled".into(),
                     o.show_cancelled,
-                    tokens::LABEL,
+                    tokens::ACCENT,
                 )
                 .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     app.overview.show_cancelled = !app.overview.show_cancelled;
@@ -655,7 +651,7 @@ impl PusherApp {
                 })),
             )
             .child(
-                button("cal-refresh", "Refresh", false)
+                icon_action("cal-refresh", "refresh-cw", "Refresh calendar")
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx))),
             );
 
@@ -943,7 +939,7 @@ impl PusherApp {
                         .child(ui::icon("triangle-alert", 16.0, rgb(tokens::WARN)))
                         .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} missed post{}", missed.len(), if missed.len() == 1 { "" } else { "s" }))),
                 )
-                .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("These were due while Pusher was not running. Nothing was posted. Choose what happens to each one; nothing runs on its own."))
+                .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher was offline. Nothing was posted. Choose what to do with each post."))
                 .children(items),
         )
     }
@@ -1092,15 +1088,11 @@ impl PusherApp {
         }
         actions = actions
             .child(
-                button(
-                    SharedString::from(format!("open-flow-{id}")),
-                    "Open Flow",
-                    false,
-                )
+                icon_action(SharedString::from(format!("open-flow-{id}")), "flow", "Open Flow")
                 .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.go(Page::Studio, cx))),
             )
             .child(
-                button(SharedString::from(format!("close-{id}")), "Close", false).on_click(
+                icon_action(SharedString::from(format!("close-{id}")), "x", "Close post details").on_click(
                     cx.listener(|app, _: &ClickEvent, _, cx| {
                         app.overview.selected = None;
                         cx.notify();

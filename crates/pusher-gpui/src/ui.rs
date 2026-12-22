@@ -9,8 +9,9 @@
 use crate::data;
 use crate::tokens::{self, hex_a, muted, tint};
 use gpui::{
-    BoxShadow, Div, Easing, FontWeight, Hsla, IntoElement, ParentElement,
-    Rgba, SharedString, Styled, Svg, TimedTransformation, Transformation, div,
+    Animation, AnimationExt as _, AnyElement, BoxShadow, Div, Easing, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Svg, TimedTransformation, Transformation, div,
     hsla, linear_color_stop, linear_gradient, point, px, rgb, size, svg,
 };
 use std::time::Duration;
@@ -124,6 +125,57 @@ pub fn glass_card() -> Div {
         .border_1()
         .border_color(hex_a(0xffc8e0, 0x25))
         .shadow(vec![shadow(0.22, 14.0, 5.0, -4.0)])
+}
+
+/// One short entrance, never an idle animation. Keep the hit area in place.
+pub fn reveal_choice<T: Styled + IntoElement + 'static>(id: impl Into<gpui::ElementId>, item: T) -> AnyElement {
+    if reduced_motion() {
+        return item.into_any_element();
+    }
+    item.with_animation(
+        id,
+        Animation::new(Duration::from_millis(170)).with_max_fps(SPRITE_FPS),
+        |el, t| el.opacity(1. - 0.85 * (1. - t).powi(3)),
+    ).into_any_element()
+}
+
+/// The tint identifies the choice; the rose edge identifies the selection.
+pub fn choice(id: SharedString, label: impl Into<SharedString>, selected: bool, hue: u32) -> Stateful<Div> {
+    div().id(id).tab_index(0).aria_label(label).aria_selected(selected)
+        .flex_none().flex().items_center().gap(px(6.)).px(px(9.)).py_1()
+        .rounded(px(10.)).border_1().cursor_pointer()
+        .border_color(hex_a(tokens::ACCENT, if selected { 0xb0 } else { 0x2e }))
+        .bg(linear_gradient(145.,
+            linear_color_stop(hex_a(hue, if selected { 0x41 } else { 0x0f }), 0.),
+            linear_color_stop(hex_a(tokens::ACCENT, if selected { 0x1a } else { 0x04 }), 1.)))
+        .shadow(if selected { vec![glow_shadow(tokens::ACCENT, 0.12, 12.)] } else { vec![] })
+        .text_size(px(12.)).font_weight(FontWeight::MEDIUM)
+        .text_color(muted(if selected { 1. } else { 0.84 }))
+        .hover(move |s| s.border_color(rgb(tokens::ACCENT)).bg(hex_a(hue, if selected { 0x40 } else { 0x20 })))
+        .focus(|s| s.border_color(rgb(tokens::TEXT)))
+        .active(|s| s.opacity(0.76))
+}
+
+/// Keep a fixed slot so adjacent options never jump under the pointer.
+pub fn selection_mark(selected: bool) -> AnyElement {
+    if !selected {
+        return div().size(px(15.)).flex_none().rounded_full()
+            .border_1().border_color(hex_a(tokens::TEXT, 0x3a)).into_any_element();
+    }
+    reveal_choice("selected-mark", div().size(px(15.)).flex_none().rounded_full()
+        .flex().items_center().justify_center().bg(wash(0xffa8c8, tokens::ACCENT))
+        .child(icon("check", 11., rgb(tokens::BG))))
+}
+
+/// A full-width choice for menus. Let long model IDs and folder paths wrap.
+pub fn choice_row(id: SharedString, label: String, symbol: &str, selected: bool) -> Stateful<Div> {
+    let hue = if selected { tokens::ACCENT } else { tokens::LILAC };
+    choice(id, label.clone(), selected, hue)
+        .py_2().gap_2().text_size(px(12.5))
+        .border_color(hex_a(tokens::ACCENT, if selected { 0x74 } else { 0 }))
+        .child(icon(symbol, 15., rgb(hue)))
+        .child(div().flex_1().min_w_0().child(label))
+        .children(selected.then(|| selection_mark(true)))
 }
 
 pub fn icon_tile(name: &str, tile: f32, hue: u32) -> Div {

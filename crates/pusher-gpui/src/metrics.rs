@@ -40,7 +40,7 @@ mod tests {
     }
 }
 
-use crate::decisions::button;
+use crate::decisions::{button, icon_action};
 use serde_json::json;
 
 pub struct Dashboard {
@@ -331,11 +331,7 @@ impl PusherApp {
     }
 
     pub(crate) fn metrics_link(&self, id: i64, cx: &mut Context<Self>) -> Stateful<Div> {
-        button(
-            SharedString::from(format!("metrics-{id}")),
-            "View metrics",
-            false,
-        )
+        icon_action(SharedString::from(format!("metrics-{id}")), "activity", "View metrics")
         .on_click(cx.listener(move |a, _, _, c| {
             a.metrics.slot = Some(id);
             a.go(Page::Metrics, c);
@@ -355,7 +351,7 @@ impl PusherApp {
         if m.slot.is_some() {
             header = header
                 .child(
-                    button("metrics-back", "Posts", false)
+                    icon_action("metrics-back", "chevron-left", "Back to posts")
                         .on_click(cx.listener(|a, _, _, c| a.go(Page::Posts, c))),
                 )
                 .child(
@@ -368,11 +364,13 @@ impl PusherApp {
                 );
         } else {
             header = header.children([7, 30, 90].map(|days| {
-                button(
-                    ("period", days as usize),
+                crate::studio::chip_button(
+                    format!("period-{days}").into(),
                     format!("{days}d"),
                     m.days == days,
+                    tokens::ACCENT,
                 )
+                .aria_label(SharedString::from(format!("Last {days} days")))
                 .on_click(cx.listener(move |a, _, _, c| {
                     a.metrics.days = days;
                     a.refresh_metrics(c)
@@ -394,7 +392,7 @@ impl PusherApp {
             .p_3()
             .child(
                 header.child(
-                    button("reload-metrics", "Refresh", false)
+                    icon_action("reload-metrics", "refresh-cw", "Refresh metrics")
                         .on_click(cx.listener(|a, _, _, c| a.refresh_metrics(c))),
                 ),
             )

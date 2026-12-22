@@ -706,7 +706,8 @@ Owner's new message:\n{message}\n\n\
 What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n\
 Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\": object}}]}}. The daemon runs your actions in order, shows each to the owner as a live \
 card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done and what is still missing, by name. The owner already sees every video, template and schedule as a card with live progress, so never \
-write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\n\
+write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\
+Use Markdown only inside the reply string: simple prose for short answers, lists for steps, or a pipe table with a header and separator row when comparing metrics or schedules. Never wrap the JSON in a code fence.\n\n\
 Tools:\n\
 - create_video {{title, duration (seconds, 0.5-60), html, css?, script?}}: makes a 1080x1920 video and renders it. You write the body markup (it goes inside the root \
 element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
@@ -1086,6 +1087,23 @@ pub(super) mod tests {
 
     pub(super) fn steps(c: &Ctx) -> Vec<Value> {
         get(&c.store, c.job).unwrap()["steps"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn markdown_is_requested_inside_reply_and_preserved_for_the_chat() {
+        let s = store();
+        let reply = "| Day | Views |\n| --- | ---: |\n| Mon | 42 |";
+        let runner = Script::new(vec![act(reply, vec![])]);
+        let base = scratch("markdown");
+        let c = ctx(&s, runner.clone(), &base, ok_check());
+        run(&c);
+        let result = get(&s, c.job).unwrap();
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["reply"], reply);
+        let prompt = &runner.prompts.lock().unwrap()[0];
+        assert!(prompt.contains("Markdown") && prompt.contains("pipe table"));
+        assert!(prompt.contains("Answer with JSON"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

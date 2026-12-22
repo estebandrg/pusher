@@ -1,5 +1,6 @@
 //! Local media drawer and composer references.
 
+use crate::decisions::icon_action;
 use crate::media::folders;
 use crate::{PusherApp, media, tokens, ui};
 use gpui::{uniform_list, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb};
@@ -221,6 +222,9 @@ impl PusherApp {
     }
 
     fn finish_media_operation(&mut self, cx: &mut Context<Self>) {
+        // A refresh can prune selections and a move can change their paths.
+        // Remapped files remain attached, but an old inline reference must go.
+        self.input.retain_media(&self.media.selected);
         self.media.busy = false;
         if std::mem::take(&mut self.media.refresh_pending) {
             self.refresh_media(cx);
@@ -429,8 +433,10 @@ impl PusherApp {
         } else {
             ui::icon_tile(icon, 48.0, hue).into_any_element()
         };
-        div().id(id).flex_none().h(px(ROW_H)).flex().items_center().gap_2().p_2()
+        div().id(id).tab_index(0).aria_label(name.clone()).aria_selected(position.is_some())
+            .flex_none().h(px(ROW_H)).flex().items_center().gap_2().p_2()
             .rounded(px(12.0)).border_1().cursor_pointer()
+            .focus(|s| s.border_color(rgb(tokens::TEXT)))
             .border_color(tokens::hex_a(tokens::ACCENT, if position.is_some() { 0xb0 } else { 0x22 }))
             .bg(if position.is_some() { ui::wash(0x41192e, 0x211520) } else { ui::wash(0x221a25, 0x141017) })
             .hover(|s| s.border_color(rgb(tokens::ACCENT)))
@@ -441,24 +447,26 @@ impl PusherApp {
                 .child(div().flex().items_center().gap_1()
                     .child(ui::icon(icon, 12., rgb(hue)))
                     .child(div().text_size(px(10.5)).text_color(rgb(hue)).child(ext))))
-            .child(button(move_id, "Move").h(px(26.0)).px(px(8.0)).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+            .child(icon_action(move_id, "folder-open", "Move to folder")
+                .aria_expanded(self.media.move_menu.as_ref() == Some(&move_path)).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 app.media.move_menu = if app.media.move_menu.as_ref() == Some(&move_path) { None } else { Some(move_path.clone()) };
                 cx.notify();
             })))
             .child(div().flex().flex_none().items_center().justify_center()
-                .size(px(20.0)).rounded_full().border_1()
+                .size(px(20.)).rounded_full().border_1()
                 .border_color(tokens::hex_a(tokens::TEXT, 0x42))
-                .bg(tokens::hex_a(tokens::ACCENT, if position.is_some() { 255 } else { 0 }))
-                .text_color(rgb(tokens::BG)).text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD)
-                .children(position.map(|index| (index + 1).to_string())))
+                .children(position.map(|index| ui::reveal_choice("media-order", div()
+                    .flex().items_center().justify_center().size(px(20.)).rounded_full()
+                    .bg(ui::wash(0xffa8c8, tokens::ACCENT)).text_color(rgb(tokens::BG))
+                    .text_size(px(11.)).font_weight(gpui::FontWeight::BOLD).child((index + 1).to_string())))))
             .on_drag(drag, move |_, _, _, cx| {
                 let name = preview_name.clone();
                 cx.new(|_| DragPreview(name))
             })
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                if let Some(index) = app.media.selected.iter().position(|p| p == &path) {
-                    app.media.selected.remove(index);
+                if app.media.selected.contains(&path) {
+                    app.detach_chat_media(&path);
                 } else {
                     app.media.selected.push(path.clone());
                 }
@@ -485,7 +493,7 @@ impl PusherApp {
                     .child(div().truncate().text_size(px(12.5)).child(name.clone()))
                     .child(div().text_size(px(10.5)).text_color(tokens::muted(0.65)).child(format!("{count} media"))))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.open_folder(open.clone(), cx))))
-            .child(button(SharedString::from(format!("rename:{id}")), "Rename").h(px(26.0)).px(px(8.0)).on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+            .child(icon_action(SharedString::from(format!("rename:{id}")), "pencil", "Rename folder").on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                 app.media.name_dialog = Some(NameDialog::Rename(rename.clone(), label(&rename)));
                 window.focus(&app.media.name_focus, cx);
                 cx.notify();
@@ -499,11 +507,11 @@ impl PusherApp {
     fn move_menu(&self, item: &Path, cx: &mut Context<Self>) -> Div {
         let mut targets = vec![self.media.library.clone()];
         targets.extend(self.media.folders.iter().cloned());
-        let mut menu = div().flex_none().flex().flex_col().gap_1().p_2().max_h(px(180.0)).rounded_md()
-            .border_1().border_color(rgb(tokens::PANEL_BORDER))
+        let menu = ui::glass_card().flex_none().flex().flex_col().gap_1().p_2().max_h(px(180.0))
+            .border_color(tokens::hex_a(tokens::ACCENT, 0x50))
             .child(div().flex().items_center().justify_between()
                 .child(div().truncate().text_color(tokens::muted(0.8)).child(format!("Move {} to…", label(item))))
-                .child(button("move-cancel", "Cancel").h(px(26.0)).on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.media.move_menu = None; cx.notify(); }))));
+                .child(icon_action("move-cancel", "x", "Cancel move").on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.media.move_menu = None; cx.notify(); }))));
         let mut list = div().id("move-targets").flex().flex_col().gap_1().overflow_y_scroll();
         for target in targets {
             if item.parent() == Some(target.as_path()) {
@@ -514,11 +522,10 @@ impl PusherApp {
                 _ => "Library (top level)".to_owned(),
             };
             let (item, dest) = (item.to_path_buf(), target.clone());
-            list = list.child(button(SharedString::from(format!("move-to:{}", target.display())), text).justify_start().h(px(26.0))
+            list = list.child(ui::choice_row(format!("move-to:{}", target.display()).into(), text, "folder", false)
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.move_item(item.clone(), dest.clone(), cx))));
         }
-        menu = menu.child(list);
-        menu
+        menu.child(ui::reveal_choice("move-options", list))
     }
 
     /// Name field and delete confirmation.
@@ -566,7 +573,7 @@ impl PusherApp {
             .child(div().flex_none().flex().items_center().justify_between().gap_2()
                 .child(ui::icon_tile("folder-open", 28., tokens::LILAC))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Media library"))
-                .child(button("close-media", "Close").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
+                .child(icon_action("close-media", "x", "Close media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
             .child(div().flex_none().flex().flex_wrap().gap_2()
                 .child(crate::decisions::button("import-media", "Import files", true)
                     .child(ui::icon("plus", 14., rgb(tokens::BG))).opacity(if self.media.busy { 0.5 } else { 1.0 })
@@ -577,7 +584,7 @@ impl PusherApp {
                         window.focus(&app.media.name_focus, cx);
                         cx.notify();
                     })))
-                .child(button("refresh-media", "Refresh").opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(icon_action("refresh-media", "refresh-cw", "Refresh media library").opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.refresh_media(cx); cx.notify(); }))))
             .child(div().id("media-search").flex_none().flex().items_center().gap_2().px_2().py_2()
                 .rounded_md().bg(rgb(tokens::FIELD)).border_1().border_color(rgb(tokens::PANEL_BORDER))
@@ -588,7 +595,7 @@ impl PusherApp {
                 .child(ui::icon("search", 15.0, tokens::muted(0.6)))
                 .child(div().min_w_0().flex_1().truncate().child(query)))
             .child(div().flex_none().flex().items_center().gap_2()
-                .child(button("folder-up", "Up").h(px(26.0)).px(px(8.0))
+                .child(icon_action("folder-up", "arrow-up", "Parent folder")
                     .opacity(if self.media.current == self.media.library { 0.4 } else { 1.0 })
                     .drag_over::<DraggedMedia>(|s, _, _, _| s.border_color(rgb(tokens::ACCENT)))
                     .on_drop(cx.listener(|app, dragged: &DraggedMedia, _, cx| {
@@ -614,7 +621,7 @@ impl PusherApp {
 
     pub(crate) fn render_selected_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let enabled = !self.media.selected.is_empty() && !self.job_busy && self.daemon_online;
-        button(id, "Render selected").opacity(if enabled { 1.0 } else { 0.5 })
+        icon_action(id, "play", "Render selected").opacity(if enabled { 1.0 } else { 0.5 })
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 if enabled {
                     app.queue_selected(cx);
@@ -624,7 +631,7 @@ impl PusherApp {
 
     pub(crate) fn composer_media(&self, cx: &mut Context<Self>) -> Div {
         div().flex().items_center().flex_wrap().gap_2()
-            .child(button("chat-media", "Media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx))))
+            .child(icon_action("chat-media", "folder-open", "Media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx))))
             .children((!self.media.selected.is_empty()).then(|| self.render_selected_button("chat-render-selected", cx)))
             .children((!self.media.selected.is_empty()).then(|| {
                 div().min_w_0().truncate().text_size(px(12.0)).text_color(tokens::muted(0.7))
@@ -633,7 +640,7 @@ impl PusherApp {
     }
 
     pub(crate) fn workspace_media_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        button("workspace-media", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+        icon_action("workspace-media", "folder-open", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
             if !app.media.open {
                 app.toggle_media(cx);
             }

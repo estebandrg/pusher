@@ -19,6 +19,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("brand/stage-ink.svg", include_bytes!("../assets/brand/stage-ink.svg")),
     ("brand/paperclip.svg", include_bytes!("../assets/brand/paperclip.svg")),
     ("icons/activity.svg", include_bytes!("../assets/icons/activity.svg")),
+    ("icons/at-sign.svg", include_bytes!("../assets/icons/at-sign.svg")),
     ("icons/arrow-up.svg", include_bytes!("../assets/icons/arrow-up.svg")),
     ("icons/arrow-up-right.svg", include_bytes!("../assets/icons/arrow-up-right.svg")),
     ("icons/bot.svg", include_bytes!("../assets/icons/bot.svg")),
@@ -28,6 +29,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("icons/circle-x.svg", include_bytes!("../assets/icons/circle-x.svg")),
     ("icons/clapperboard.svg", include_bytes!("../assets/icons/clapperboard.svg")),
     ("icons/clock.svg", include_bytes!("../assets/icons/clock.svg")),
+    ("icons/copy.svg", include_bytes!("../assets/icons/copy.svg")),
     ("icons/cpu.svg", include_bytes!("../assets/icons/cpu.svg")),
     ("icons/eye.svg", include_bytes!("../assets/icons/eye.svg")),
     ("icons/file-text.svg", include_bytes!("../assets/icons/file-text.svg")),
@@ -124,6 +126,8 @@ mod tests {
 
     #[test]
     fn load_finds_known_and_ignores_unknown() {
+        assert!(Assets.load("icons/at-sign.svg").unwrap().is_some());
+        assert!(Assets.load("icons/copy.svg").unwrap().is_some());
         assert!(Assets.load("icons/git-branch.svg").unwrap().is_some());
         for art in ["flourish", "film"] {
             assert!(Assets.load(&format!("studio/{art}.svg")).unwrap().is_some(), "{art}");

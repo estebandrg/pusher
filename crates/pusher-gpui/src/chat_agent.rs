@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "render_tracking.rs"]
+mod render_tracking;
+
 const CALL: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(700);
 /// 700 ms × 3000 ≈ 35 minutes: a long loop plus a long render, then give up.
@@ -21,51 +24,42 @@ const TOLERATED_ERRORS: usize = 5;
 /// Confirming runs the action (it may talk to a network): longer than a poll.
 const DECIDE: Duration = Duration::from_secs(60);
 
-/// Time a video step has spent in its current render stage.
-pub(crate) struct Clock {
-    pub stage: am::RenderStage,
-    pub since: Instant,
-    pub first_seen: Instant,
-    pub total: Option<Duration>,
-}
-
-/// The agent run of one chat session (the latest one).
+/// Only the active reply lives here. Saved replies own their video state.
 pub(crate) struct AgentRun {
     pub job: Option<i64>,
     pub run: Run,
-    pub started: Instant,
-    pub finished_after: Option<Duration>,
-    pub clocks: HashMap<i64, Clock>,
+    started: Instant,
 }
 
 impl AgentRun {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             job: None,
             run: Run { state: RunState::Running, reply: None, error: None, steps: Vec::new() },
             started: Instant::now(),
-            finished_after: None,
-            clocks: HashMap::new(),
         }
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.finished_after.unwrap_or_else(|| self.started.elapsed())
+        self.started.elapsed()
     }
+}
 
-    fn observe(&mut self) {
-        let now = Instant::now();
-        for s in self.run.steps.iter().filter(|s| s.tool == "create_video") {
-            let stage = am::render_stage(s);
-            let c = self.clocks.entry(s.id).or_insert(Clock { stage, since: now, first_seen: now, total: None });
-            if c.stage != stage {
-                c.stage = stage;
-                c.since = now;
-            }
-            if stage.finished() && c.total.is_none() {
-                c.total = Some(now.duration_since(c.first_seen));
-            }
-        }
+fn agent_error(reason: &str) -> &'static str {
+    if reason.contains("No model is assigned to Planner") {
+        "Choose a Planner model in Models before sending a message."
+    } else if reason.starts_with("media must be") {
+        "An attachment is no longer available. Select it again and resend your message."
+    } else if reason.starts_with("There is no such account") || reason.contains("not linked to this workspace") {
+        "A mentioned account is unavailable in this workspace. Check Accounts and try again."
+    } else if reason.starts_with("cannot create the renders folder") {
+        "Pusher could not create the renders folder. Check that the workspace is writable."
+    } else if ["connect:", "read:", "write:", "flush:", "empty reply"].iter().any(|prefix| reason.starts_with(prefix)) {
+        "Pusher lost contact with the local service. Check your recent activity before trying again."
+    } else if reason.contains("answer is not valid") {
+        "The Planner returned an unreadable reply. Try rephrasing your request."
+    } else {
+        "The assistant could not complete this request. Check the Planner in Models and try again."
     }
 }
 
@@ -73,6 +67,7 @@ impl AgentRun {
 #[derive(Default)]
 pub(crate) struct AgentState {
     pub runs: HashMap<u64, AgentRun>,
+    watching: HashSet<render_tracking::RenderKey>,
     /// Activity rows the owner expanded, keyed `"<session>-<job>"`.
     pub expanded: HashSet<String>,
     /// Preview frame per rendered file; `None` when ffmpeg could not make one.
@@ -119,7 +114,9 @@ impl PusherApp {
         if !accounts.is_empty() {
             body["accounts"] = json!(accounts.iter().take(am::MEDIA_MAX).map(|a| json!({"id": a.id, "handle": a.handle, "network": a.network})).collect::<Vec<_>>());
         }
-        self.chat_agent.runs.insert(sid, AgentRun::new());
+        let run = AgentRun::new();
+        let started_at = run.started;
+        self.chat_agent.runs.insert(sid, run);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let renders = client.root.join("renders");
@@ -134,24 +131,22 @@ impl PusherApp {
                 })
                 .await
                 .and_then(|v| v["job"].as_i64().ok_or_else(|| "The daemon did not return a job.".to_string()));
-            let _ = this.update(cx, |app, cx| match started {
-                Ok(job) => {
-                    if let Some(r) = app.chat_agent.runs.get_mut(&sid) {
+            let _ = this.update(cx, |app, cx| {
+                let Some(r) = app.chat_agent.runs.get_mut(&sid).filter(|r| r.started == started_at) else { return };
+                match started {
+                    Ok(job) => {
                         r.job = Some(job);
+                        app.agent_poll(sid, job, cx);
                     }
-                    app.agent_poll(sid, job, true, cx);
-                }
-                Err(e) => {
-                    app.chat_agent.runs.remove(&sid);
-                    app.typing = false;
-                    let text = if e.starts_with("connect") {
-                        "The agent is unavailable. Try sending the message again shortly.".to_string()
-                    } else {
-                        format!("The agent could not start: {e}")
-                    };
-                    app.say_card(sid, text, None);
-                    app.chat_scroll.scroll_to_bottom();
-                    cx.notify();
+                    Err(e) => {
+                        app.chat_agent.runs.remove(&sid);
+                        app.typing = false;
+                        app.say_card(sid, agent_error(&e).into(), None);
+                        if app.current == sid {
+                            app.chat_scroll.scroll_to_bottom();
+                        }
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -159,12 +154,11 @@ impl PusherApp {
         cx.notify();
     }
 
-    /// Poll `agent.get` until the run and its renders are over. `finalize`
-    /// turns the end of the loop into the assistant message.
-    fn agent_poll(&mut self, sid: u64, job: i64, finalize: bool, cx: &mut Context<Self>) {
+    /// Only poll the agent until it replies. Video jobs have their own lifetime.
+    fn agent_poll(&mut self, sid: u64, job: i64, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let (mut errors, mut finalized) = (0usize, !finalize);
+            let mut errors = 0;
             for _ in 0..POLL_CAP {
                 cx.background_executor().timer(POLL).await;
                 let c = client.clone();
@@ -172,15 +166,12 @@ impl PusherApp {
                 let more = this.update(cx, |app, cx| match got {
                     Ok(v) => {
                         errors = 0;
-                        app.agent_apply(sid, job, am::parse_run(&v), finalize && !finalized, &mut finalized, cx)
+                        app.agent_apply(sid, job, am::parse_run(&v), cx)
                     }
-                    Err(e) => {
+                    Err(_) => {
                         errors += 1;
                         if errors >= TOLERATED_ERRORS {
-                            if !finalized {
-                                finalized = true;
-                                app.agent_fail(sid, format!("The agent stopped answering: {e}"), cx);
-                            }
+                            app.agent_finish(sid, job, "Pusher lost contact with the assistant. Check your recent activity before trying again.".into(), cx);
                             return false;
                         }
                         true
@@ -191,67 +182,58 @@ impl PusherApp {
                 }
             }
             let _ = this.update(cx, |app, cx| {
-                if !finalized {
-                    app.agent_fail(sid, "The agent did not finish in 35 minutes.".into(), cx);
-                }
+                app.agent_finish(sid, job, "The assistant did not finish in 35 minutes. Check your recent activity before trying again.".into(), cx);
             });
         })
         .detach();
     }
 
-    fn agent_fail(&mut self, sid: u64, text: String, cx: &mut Context<Self>) {
-        self.typing = false;
-        if let Some(r) = self.chat_agent.runs.get_mut(&sid) {
-            r.finished_after.get_or_insert_with(|| r.started.elapsed());
-            r.run.state = RunState::Failed;
+    fn agent_apply(&mut self, sid: u64, job: i64, mut run: Run, cx: &mut Context<Self>) -> bool {
+        let Some(live) = self.chat_agent.runs.get_mut(&sid).filter(|r| r.job == Some(job)) else {
+            return false;
+        };
+        // A restarted daemon knows the agent job but has lost its in-memory steps.
+        // Preserve the last known render IDs so their durable status can be checked.
+        let grew = run.steps.len() > live.run.steps.len();
+        if run.steps.is_empty() {
+            run.steps = std::mem::take(&mut live.run.steps);
         }
-        self.say_card(sid, text, None);
-        self.chat_scroll.scroll_to_bottom();
-        cx.notify();
+        live.run = run;
+        if live.run.state == RunState::Running {
+            if grew && self.current == sid {
+                self.chat_scroll.scroll_to_bottom();
+            }
+            self.agent_make_thumbs(cx);
+            cx.notify();
+            return true;
+        }
+        let text = match (live.run.state, live.run.reply.take(), live.run.error.as_deref()) {
+            (RunState::Failed, _, e) => agent_error(e.unwrap_or_default()).into(),
+            (_, Some(reply), _) => reply,
+            (_, None, Some(e)) => agent_error(e).into(),
+            _ => "The assistant finished, but its reply is unavailable.".into(),
+        };
+        self.agent_finish(sid, job, text, cx);
+        false
     }
 
-    /// Take one `agent.get` answer. Returns whether polling should continue.
-    fn agent_apply(&mut self, sid: u64, job: i64, run: Run, finalize: bool, finalized: &mut bool, cx: &mut Context<Self>) -> bool {
-        let Some(live) = self.chat_agent.runs.get_mut(&sid).filter(|r| r.job == Some(job)) else {
-            return false; // a newer message replaced this run
+    fn agent_finish(&mut self, sid: u64, job: i64, text: String, cx: &mut Context<Self>) {
+        let Some(live) = self.chat_agent.runs.get(&sid).filter(|r| r.job == Some(job)) else {
+            return;
         };
-        if run.steps.is_empty() && !live.run.steps.is_empty() && run.state != RunState::Running {
-            // The daemon restarted: only the job row is left. Keep what we showed.
-            live.run.state = run.state;
-            return false;
-        }
-        let grew = run.steps.len() != live.run.steps.len();
-        live.run = run;
-        live.observe();
-        if live.run.state != RunState::Running && live.finished_after.is_none() {
-            live.finished_after = Some(live.started.elapsed());
-        }
-        let (state, reply, error) = (live.run.state, live.run.reply.clone(), live.run.error.clone());
         let card = am::has_actions(&live.run.steps).then(|| am::snapshot(job, live.elapsed().as_secs_f32(), &live.run.steps));
-        let pending = am::needs_polling(&live.run);
-        if finalize && state != RunState::Running {
-            *finalized = true;
-            self.typing = false;
-            let text = match (state, reply, error) {
-                (RunState::Failed, _, e) => format!("The agent could not finish: {}", e.unwrap_or_else(|| "unknown error".into())),
-                (_, Some(r), _) => r,
-                (_, None, Some(e)) => e,
-                _ => "Done.".to_string(),
-            };
-            self.say_card(sid, text, card.clone());
-            self.chat_scroll.scroll_to_bottom();
-        } else if grew {
-            self.chat_scroll.scroll_to_bottom();
+        self.chat_agent.runs.remove(&sid);
+        self.typing = false;
+        self.say_card(sid, text, card.clone());
+        if let Some(card) = card {
+            self.track_reply(sid, &card, cx);
+            self.refresh_recent(cx);
         }
-        if !pending {
-            if let Some(card) = card {
-                self.store.set_card(sid, job, card);
-                self.refresh_recent(cx); // a finished render joins "Recent videos"
-            }
+        if self.current == sid {
+            self.chat_scroll.scroll_to_bottom();
         }
         self.agent_make_thumbs(cx);
         cx.notify();
-        pending
     }
 
     /// The owner's click on a pending action's card: the daemon runs it (`agent.confirm`) or drops it
@@ -284,13 +266,8 @@ impl PusherApp {
         }
         let saved = self.store.get(sid).and_then(|s| s.messages.iter().rev().find_map(|m| m.card.clone().filter(|c| c["job"] == job)));
         if let Some(card) = saved {
-            self.store.set_card(sid, job, am::decide_card(&card, step_id, state, note.clone()));
-        }
-        for m in self.messages.iter_mut().filter(|_| self.current == sid) {
-            if let Some(card) = m.card.as_ref().filter(|c| c["job"] == job) {
-                m.card = Some(am::decide_card(card, step_id, state, note.clone()));
-                m.parsed = Default::default();
-            }
+            let updated = am::decide_card(&card, step_id, state, note);
+            render_tracking::replace_card(&mut self.store, &mut self.messages, self.current, sid, job, updated);
         }
         cx.notify();
     }
@@ -337,24 +314,5 @@ impl PusherApp {
             }
         })
         .detach();
-    }
-
-    /// Opening a chat: resume following a render the snapshot left unfinished
-    /// and make the preview frames of its finished videos.
-    pub(crate) fn agent_resume(&mut self, cx: &mut Context<Self>) {
-        let sid = self.current;
-        let card = self.messages.iter().rev().find_map(|m| m.parsed().card.as_ref());
-        if let Some(card) = card.filter(|c| am::steps_pending(&c.steps)) {
-            if self.chat_agent.runs.get(&sid).is_none_or(|r| r.job != Some(card.job)) {
-                let mut r = AgentRun::new();
-                r.job = Some(card.job);
-                r.run = Run { state: RunState::Done, reply: None, error: None, steps: card.steps.clone() };
-                r.finished_after = Some(Duration::from_secs_f32(card.elapsed.max(0.0)));
-                r.observe();
-                self.chat_agent.runs.insert(sid, r);
-                self.agent_poll(sid, card.job, false, cx);
-            }
-        }
-        self.agent_make_thumbs(cx);
     }
 }

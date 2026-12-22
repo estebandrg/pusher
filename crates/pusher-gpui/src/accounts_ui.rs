@@ -485,7 +485,7 @@ impl PusherApp {
                     app.acc_run("account.link_cancel", json!({ "id": id }), "Cancel", None, |_| {}, cx);
                 }));
                 let open_again = button(SharedString::from(format!("acc-open-{id}")), format!("Open {net_again} again"), true).on_click(cx.listener(move |_, _: &ClickEvent, _, _| open_in_browser(&open_url)));
-                let copy = button(SharedString::from(format!("acc-copy-{id}")), "Copy link", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                let copy = crate::decisions::icon_action(SharedString::from(format!("acc-copy-{id}")), "copy", "Copy link").on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_url.clone()));
                     app.studio.message = Some((Tone::Good, "Link copied.".into()));
                     cx.notify();
@@ -494,7 +494,7 @@ impl PusherApp {
                 match link_stage(l) {
                     LinkStage::Waiting => panel
                         .child(div().flex().items_center().gap(px(8.0)).child(ui::pulse_dot(tokens::SKY_BLUE, 9.0, true)).child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(format!("Waiting for you to approve in {net}…"))).child(div().text_size(px(11.5)).text_color(muted(0.55)).child(format!("{} s left", l.seconds_left))))
-                        .child(small(format!("Your browser should have opened {net}. Sign in with the account you want to link and approve. If nothing opened, use the buttons below.")))
+                        .child(small(format!("Sign in to {net} and approve access. If the browser didn’t open, try again below.")))
                         .child(div().flex().flex_wrap().gap(px(8.0)).child(open_again).child(copy).child(cancel)),
                     LinkStage::NeedsPaste => panel
                         .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(format!("Approve in {net}, then paste the address back")))
@@ -586,7 +586,7 @@ impl PusherApp {
                         let net_label = net.clone();
                         button(SharedString::from(format!("acc-link-{id}")), link_button(fix, &net_label), true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.account_link(id, net_for_link.clone(), unlink_first, cx)))
                     }))
-                    .children(plan.refresh.then(|| button(SharedString::from(format!("acc-refresh-{id}")), "Refresh numbers", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    .children(plan.refresh.then(|| crate::decisions::icon_action(SharedString::from(format!("acc-refresh-{id}")), "refresh-cw", "Refresh numbers").on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         app.acc_run("account.refresh_profile", json!({ "id": id }), "Refresh", Some(id), |_| {}, cx);
                     }))))
                     .children(linked.then(|| button(SharedString::from(format!("acc-unlink-{id}")), format!("Disconnect {net} globally"), false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {

@@ -138,7 +138,7 @@ impl PusherApp {
                 .child(ui::icon(if panel == Panel::Strip { "chevron-right" } else { "chevron-down" }, 12.0, rgb(tokens::LILAC)))
                 .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.toggle_upload_plan(window, cx))))
             .children((panel == Panel::Graph).then(|| {
-                control("upload-plan-calendar", "calendar", "Open Calendar")
+                crate::decisions::icon_action("upload-plan-calendar", "calendar", "Open Calendar")
                     .flex_none().on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.go(Page::Calendar, cx)))
             }));
         div().id("upload-plan").flex().flex_col().min_h_0().min_w_0().flex_shrink_1()

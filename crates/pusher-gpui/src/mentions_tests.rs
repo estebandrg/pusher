@@ -75,6 +75,13 @@ fn media_query_lists_closest_names_first_and_at_most_eight() {
     assert!(suggest("@media/nothing", &lib(), &m, &[]).is_empty());
 }
 
+fn apply(input: &str, token: &Token, pick: &Pick) -> String {
+    let (range, replacement) = pick_edit(input, token, pick);
+    let mut result = input.to_owned();
+    result.replace_range(range, &replacement);
+    result
+}
+
 #[test]
 fn a_pick_replaces_the_token_in_the_draft() {
     let t = active_token("haz un video con @media/ne").unwrap();
@@ -88,6 +95,15 @@ fn a_pick_replaces_the_token_in_the_draft() {
     let t = active_token("@me").unwrap();
     assert_eq!(apply("@me", &t, &Pick::Folder), "@media/", "the folder keeps the token open");
     assert_eq!(active_token("@media/").unwrap().text, "@media/");
+}
+
+#[test]
+fn composer_pick_preserves_the_suffix_after_the_cursor() {
+    let token = active_token("añadí @cl").unwrap();
+    let account = Pick::Account(acct(1, "@clips", "tiktok"));
+    assert_eq!(apply("añadí @cl ahora", &token, &account), "añadí @clips ahora");
+    assert_eq!(apply("añadí @clahora", &token, &account), "añadí @clips ahora");
+    assert_eq!(apply("añadí @cl ahora", &token, &Pick::Folder), "añadí @media/ ahora");
 }
 
 #[test]

@@ -161,7 +161,7 @@ impl PusherApp {
         ui::panel().id("media-pane").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).p(px(12.0)).overflow_y_scroll()
             .child(div().flex().items_center().gap(px(8.0))
                 .child(div().flex_1().text_size(px(12.0)).text_color(muted(0.65)).child("Select a file to preview it."))
-                .child(button("flow-open-library", "Open library", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                .child(crate::decisions::icon_action("flow-open-library", "folder-open", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     if !app.media.open { app.toggle_media(cx); }
                 }))))
             .children(big)

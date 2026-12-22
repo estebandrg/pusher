@@ -179,6 +179,32 @@ fn push_line(field: &mut String, text: &str, max: usize) {
 
 // ----------------------------------------------------------- small views --
 
+struct ActionHint(&'static str);
+
+impl Render for ActionHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().rounded(px(7.)).px_2().py_1()
+            .bg(rgb(0x281922)).border_1().border_color(hex_a(tokens::ACCENT, 0x55))
+            .shadow(vec![ui::shadow(0.35, 12., 4., 0.)])
+            .text_size(px(12.)).text_color(rgb(tokens::TEXT)).child(self.0)
+    }
+}
+
+/// For reversible, familiar actions only. Keep confirmations explicit.
+pub(crate) fn icon_action(
+    id: impl Into<gpui::ElementId>, icon: &'static str, label: &'static str,
+) -> Stateful<Div> {
+    div().id(id).tab_index(0).aria_label(label).cursor_pointer()
+        .tooltip(move |_, cx| cx.new(|_| ActionHint(label)).into())
+        .size(px(32.)).flex_none().flex().items_center().justify_center()
+        .rounded(px(10.)).border_1().border_color(hex_a(tokens::ACCENT, 0x28))
+        .bg(hex_a(tokens::ACCENT, 0x0d))
+        .hover(|s| s.bg(hex_a(tokens::ACCENT, 0x29)).border_color(hex_a(tokens::ACCENT, 0x75)))
+        .focus(|s| s.border_color(rgb(tokens::TEXT)))
+        .active(|s| s.bg(hex_a(tokens::ACCENT, 0x45)))
+        .child(ui::icon(icon, 16., rgb(0xffa2c6)))
+}
+
 pub(crate) fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
     let (bg, border, ink) = if primary {
         (ui::wash(0xff9cbe, 0xf55d9e), rgb(0xffa2c6), 0x2c0b1d)
@@ -585,29 +611,18 @@ impl PusherApp {
                     .child(format!("{} unreadable outbox line(s) kept", d.corrupt))
             }))
             .child(
-                div()
-                    .id("decisions-refresh")
-                    .aria_label("Reload decisions")
-                    .tab_index(0)
-                    .flex_none()
-                    .size(px(30.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(hex_a(tokens::TEXT, 0x00))
-                    .cursor_pointer()
-                    .focus(|s| s.border_color(rgb(tokens::ACCENT)))
-                    .hover(|s| s.bg(hex_a(tokens::ACCENT, 0x20)))
-                    .child(ui::icon("refresh-cw", 17.0, rgb(tokens::ICON_IDLE)))
+                icon_action("decisions-refresh", "refresh-cw", "Reload decisions")
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                         app.decisions_reload(cx);
                         app.decisions_flush(cx);
                     })),
             )
             .child(
-                button("decisions-record", if d.form.open { "Close form" } else { "Record decision" }, true).on_click(
+                (if d.form.open {
+                    icon_action("decisions-record", "x", "Close form")
+                } else {
+                    button("decisions-record", "Record decision", true).child(ui::icon("plus", 15., rgb(tokens::BG)))
+                }).on_click(
                     cx.listener(|app, _: &ClickEvent, window, cx| {
                         app.decisions.form.open = !app.decisions.form.open;
                         if app.decisions.form.open {
@@ -697,7 +712,7 @@ impl PusherApp {
             .child(ui::icon(icon, 26.0, muted(0.6)))
             .child(div().text_size(px(14.0)).font_weight(FontWeight::MEDIUM).child(title.to_owned()))
             .child(div().max_w(px(380.0)).text_center().text_size(px(12.5)).text_color(muted(0.7)).child(body.to_owned()))
-            .child(button("decisions-retry", "Retry", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+            .child(icon_action("decisions-retry", "refresh-cw", "Retry loading decisions").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.decisions_reload(cx);
                 app.decisions_flush(cx);
             })))
@@ -784,7 +799,7 @@ impl PusherApp {
                             .text_color(muted(0.65))
                             .child(text)
                             .children(clearable.then(|| {
-                                button("decisions-clear", "Clear search", false).on_click(cx.listener(
+                                icon_action("decisions-clear", "x", "Clear search").on_click(cx.listener(
                                     |app, _: &ClickEvent, _, cx| {
                                         app.decisions.query.clear();
                                         app.decisions.limit = PAGE;
@@ -864,16 +879,15 @@ impl PusherApp {
         let (lead, parts) = engram::sections(&m.content);
         let context = format!("{}\n{}", m.title, m.content);
         pane.children(narrow.then(|| {
-            button("decision-back", "Back to list", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+            icon_action("decision-back", "chevron-left", "Back to list").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.decisions.show_detail = false;
                 cx.notify();
             }))
         }))
         .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(m.title.clone()))
-        .child(button("memory-draft", "Add to chat draft", false)
+        .child(icon_action("memory-draft", "message-square-plus", "Add to chat draft")
             .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                if !app.input.is_empty() { app.input.push_str("\n\n"); }
-                crate::chat_search::insert_draft(&mut app.input, &context);
+                app.append_chat_context(&context);
                 app.go(Page::Chat, cx);
                 window.focus(&app.input_focus, cx);
             })))
