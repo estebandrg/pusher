@@ -25,9 +25,9 @@ const MAX_ATTACHED: usize = 20;
 const MAX_CODE: usize = 60_000;
 
 const GSAP_CDN: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 14] = [
     "create_video", "create_template", "analyze_template", "generate_variants", "set_variant_status", "schedule", "unschedule",
-    "add_account", "think",
+    "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "think",
 ];
 
 /// What the model must answer with each round. Only the schema subset `check_shape` understands.
@@ -186,6 +186,11 @@ fn step_title(tool: &str, a: &Value) -> String {
         "schedule" => "Scheduling a post".into(),
         "unschedule" => "Unscheduling a post".into(),
         "add_account" => format!("Adding account {}", name("handle")),
+        "create_campaign" => format!("Creating campaign “{}”", name("name")),
+        "pause_campaign" => "Pausing a campaign".into(),
+        "resume_campaign" => "Resuming a campaign".into(),
+        "create_experiment" => format!("Creating experiment “{}”", name("name")),
+        "experiment_status" => "Checking an experiment".into(),
         other => format!("Running {}", other.chars().take(40).collect::<String>()),
     }
 }
@@ -206,6 +211,11 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> 
         "schedule" => schedule(ctx, a),
         "unschedule" => unschedule(ctx, a),
         "add_account" => add_account(ctx, a),
+        "create_campaign" => create_campaign(ctx, a),
+        "pause_campaign" => set_campaign_state(ctx, a, "campaign.pause"),
+        "resume_campaign" => set_campaign_state(ctx, a, "campaign.resume"),
+        "create_experiment" => create_experiment(ctx, a),
+        "experiment_status" => experiment_status(ctx, a),
         other => Err(format!(
             "Unknown tool {other:?}. The tools are: {}.",
             TOOLS.iter().filter(|t| **t != "think").copied().collect::<Vec<_>>().join(", ")
@@ -442,6 +452,141 @@ fn add_account(ctx: &Ctx, a: &Value) -> Out {
     Ok((Some(format!("Account {handle} added")), json!({"account_id": id, "handle": handle})))
 }
 
+// ------------------------------------------------- campaigns, experiments --
+
+/// The arguments of a campaign or experiment command: the model's own, with the
+/// owner's time zone when it gave none and `auto_publish: true` turned into the
+/// safest consent (private posts), like `schedule`.
+fn plan_args(ctx: &Ctx, a: &Value) -> serde_json::Map<String, Value> {
+    let mut o = a.as_object().cloned().unwrap_or_default();
+    if o.get("time_zone").is_none_or(Value::is_null) {
+        o.insert("time_zone".into(), json!(ctx.tz_name));
+    }
+    match o.get("auto_publish") {
+        Some(Value::Bool(true)) => {
+            o.insert("auto_publish".into(), json!({"privacy_level": "SELF_ONLY"}));
+        }
+        Some(Value::Bool(false)) => {
+            o.remove("auto_publish");
+        }
+        _ => {}
+    }
+    o
+}
+
+fn handles(ctx: &Ctx, ids: &Value) -> Vec<String> {
+    let s = lock(&ctx.store);
+    ids.as_array().into_iter().flatten().filter_map(Value::as_i64).map(|id| s.get_account(id).ok().flatten().map_or_else(|| format!("#{id}"), |a| a.handle)).collect()
+}
+
+/// "every day", "every 2 days" or "Mon, Wed".
+fn cadence(c: &Value) -> String {
+    match (c["every_days"].as_i64(), c["weekdays"].as_array()) {
+        (Some(1), _) => "every day".into(),
+        (Some(n), _) => format!("every {n} days"),
+        (None, Some(days)) => days.iter().filter_map(Value::as_str).map(|d| {
+            let mut ch = d.chars();
+            ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default()
+        }).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
+fn campaign_card(ctx: &Ctx, c: &Value, badge: &str) -> Value {
+    let times: Vec<&str> = c["times"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let mut facts = vec![format!("{} at {}", cadence(c), times.join(", ")), handles(ctx, &c["accounts"]).join(", ")];
+    facts.push(format!("{} of {} variants ready", c["available"], c["needed"]));
+    if c["auto_publish"].is_object() {
+        facts.push("Posts automatically".into());
+    }
+    json!({"campaign_id": c["id"], "name": c["name"], "state": c["state"], "title": c["name"], "badge": badge, "facts": facts})
+}
+
+fn create_campaign(ctx: &Ctx, a: &Value) -> Out {
+    let now = (ctx.now)();
+    let made = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.create", &plan_args(ctx, a), now)?;
+    let id = made["id"].as_i64().ok_or("The daemon did not return the campaign.")?;
+    let c = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.get", &json!({"id": id, "limit": 1}).as_object().cloned().unwrap_or_default(), now)?;
+    let name = c["name"].as_str().unwrap_or("").to_owned();
+    Ok((Some(format!("Campaign “{name}” created")), campaign_card(ctx, &c, "Created")))
+}
+
+fn set_campaign_state(ctx: &Ctx, a: &Value, command: &str) -> Out {
+    let id = arg_int(a, "campaign_id")?;
+    let now = (ctx.now)();
+    let body = json!({"id": id}).as_object().cloned().unwrap_or_default();
+    crate::campaigns::command(&ctx.store, ctx.ws, command, &body, now)?;
+    let c = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.get", &json!({"id": id, "limit": 1}).as_object().cloned().unwrap_or_default(), now)?;
+    let state = c["state"].as_str().unwrap_or("").to_owned();
+    Ok((Some(format!("Campaign {state}")), campaign_card(ctx, &c, if state == "paused" { "Paused" } else { "Active" })))
+}
+
+fn create_experiment(ctx: &Ctx, a: &Value) -> Out {
+    let now = (ctx.now)();
+    let body = plan_args(ctx, a);
+    // Preview first: one refused post refuses the whole experiment, and nothing is stored.
+    let plan = crate::experiments::command(&ctx.store, &ctx.runner, ctx.ws, "experiment.preview", &body, now)?;
+    if plan["ok"] != json!(true) {
+        let refused: Vec<String> = plan["posts"].as_array().into_iter().flatten().filter(|p| p["verdict"] != json!("ok")).take(3)
+            .map(|p| format!("{} on {} {}: {}", p["account"].as_str().unwrap_or(""), p["local_date"].as_str().unwrap_or(""), p["local_time"].as_str().unwrap_or(""), p["reason"].as_str().unwrap_or("refused")))
+            .collect();
+        return Err(format!("The experiment was not created; the plan breaks the rules: {}", refused.join("; ")).into());
+    }
+    let made = crate::experiments::command(&ctx.store, &ctx.runner, ctx.ws, "experiment.create", &body, now)?;
+    let id = made["id"].as_i64().ok_or("The daemon did not return the experiment.")?;
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let arms: Vec<&str> = plan["arms"].as_array().into_iter().flatten().filter_map(|x| x["label"].as_str()).collect();
+    let facts = vec![format!("{} posts", made["posts"]), format!("Arms: {}", arms.join(" vs ")), format!("Measured by {}", body.get("metric").and_then(Value::as_str).unwrap_or("views"))];
+    Ok((Some(format!("Experiment “{name}” created")), json!({"experiment_id": id, "name": name, "posts": made["posts"], "title": name, "badge": "Created", "facts": facts})))
+}
+
+fn verdict_text(v: &Value) -> String {
+    match v["leader"].as_str() {
+        Some(leader) => format!("“{leader}” leads by {:+.0}% ({})", v["lift"].as_f64().unwrap_or(0.0) * 100.0, v["confidence"].as_str().unwrap_or("inconclusive")),
+        None => v["reason"].as_str().unwrap_or("No leader yet.").to_owned(),
+    }
+}
+
+fn experiment_status(ctx: &Ctx, a: &Value) -> Out {
+    let now = (ctx.now)();
+    let run = |name: &str, body: Value| crate::experiments::command(&ctx.store, &ctx.runner, ctx.ws, name, body.as_object().unwrap_or(&Default::default()), now);
+    if a.get("experiment_id").is_none_or(Value::is_null) {
+        let all = run("experiment.list", json!({}))?;
+        let list: Vec<Value> = all["experiments"].as_array().into_iter().flatten().map(|e| json!({
+            "experiment_id": e["id"], "name": e["name"], "status": e["status"], "measured": e["measured"], "posts": e["posts"], "verdict": e["verdict"]})).collect();
+        let facts: Vec<String> = list.iter().map(|e| format!("{}: {} ({} of {} measured)", e["name"].as_str().unwrap_or(""), e["status"].as_str().unwrap_or(""), e["measured"], e["posts"])).collect();
+        return Ok((Some(format!("{} experiment(s)", list.len())), json!({"experiments": list, "title": "Experiments", "badge": "Status", "facts": facts})));
+    }
+    let id = arg_int(a, "experiment_id")?;
+    let e = run("experiment.get", json!({"id": id}))?;
+    let arms: Vec<Value> = e["arms"].as_array().into_iter().flatten().map(|x| json!({
+        "label": x["label"], "posts": x["posts"], "measured": x["measured"], "mean_views": x["mean_views"], "mean_engagement": x["mean_engagement"]})).collect();
+    let mut facts: Vec<String> = arms.iter().map(|x| format!("“{}”: {} of {} measured, {}", x["label"].as_str().unwrap_or(""), x["measured"], x["posts"],
+        x["mean_views"].as_f64().map_or_else(|| "not measured yet".to_owned(), |m| format!("{m} views on average")))).collect();
+    facts.push(verdict_text(&e["verdict"]));
+    let status = e["status"].as_str().unwrap_or("").to_owned();
+    let name = e["name"].as_str().unwrap_or("").to_owned();
+    Ok((Some(format!("Experiment {status}")), json!({"experiment_id": id, "name": name, "status": status, "arms": arms, "verdict": e["verdict"],
+        "title": name, "badge": status, "facts": facts})))
+}
+
+/// Active campaigns and recent experiments, so the model can name them by id.
+fn plans_context(ctx: &Ctx) -> String {
+    let now = (ctx.now)();
+    let none = serde_json::Map::new();
+    let campaigns: Vec<String> = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.list", &none, now).ok()
+        .and_then(|v| v["campaigns"].as_array().cloned()).unwrap_or_default().iter().take(20)
+        .map(|c| format!("- id {}: \"{}\" [{}] {} at {}", c["id"], c["name"].as_str().unwrap_or(""), c["state"].as_str().unwrap_or(""), cadence(c),
+            c["times"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
+        .collect();
+    let experiments: Vec<String> = crate::experiments::command(&ctx.store, &ctx.runner, ctx.ws, "experiment.list", &none, now).ok()
+        .and_then(|v| v["experiments"].as_array().cloned()).unwrap_or_default().iter().take(10)
+        .map(|e| format!("- id {}: \"{}\" [{}] {} of {} posts measured", e["id"], e["name"].as_str().unwrap_or(""), e["status"].as_str().unwrap_or(""), e["measured"], e["posts"]))
+        .collect();
+    let list = |v: Vec<String>| if v.is_empty() { "(none)".to_owned() } else { v.join("\n") };
+    format!("Campaigns:\n{}\n\nExperiments:\n{}", list(campaigns), list(experiments))
+}
+
 // ----------------------------------------------------------------- prompt --
 
 fn local_text(tz: &jiff::tz::TimeZone, at: i64, pattern: &str) -> String {
@@ -533,10 +678,14 @@ those ids and make the animation fill the duration; the first frame (0 s) is the
 - schedule {{variant_id, account_id, date (YYYY-MM-DD), time (HH:MM), auto_publish?: boolean}}: plan an approved variant on a linked account in the future; auto_publish only if the owner asked for it.\n\
 - unschedule {{variant_id}}\n\
 - add_account {{handle, note?}}: register an account.\n\
+- create_campaign {{name, template_id, accounts: [account ids], times: [\"HH:MM\"] (at least two different hours), every_days (1-30) or weekdays: [\"mon\"..\"sun\"], time_zone?, time_mode?: each|rotate, starts_on?, ends_on?, horizon_days?, auto_publish?: boolean, auto_generate?: boolean, auto_approve?: boolean}}: a standing instruction; the daemon keeps scheduling a new approved variant of the template at those times. Create it only when the owner asks for something recurring.\n\
+- pause_campaign {{campaign_id}} / resume_campaign {{campaign_id}}\n\
+- create_experiment {{name, arms: [{{label, variant_ids: [1-6 approved, unscheduled variant ids]}}] (2-4 arms), accounts: [1-6 account ids], times: [\"HH:MM\"] (2-6, each in a different hour), time_zone?, starts_on?, metric?: views|engagement, auto_publish?: boolean}}: compares groups of variants under balanced conditions; it is planned first and created only if every post passes the rules.\n\
+- experiment_status {{experiment_id?}}: how an experiment is going (every experiment when no id is given). Report numbers as they are; a post that is not measured yet has no number.\n\
 Posting to TikTok right now is a button the owner presses; you cannot do it.",
         tz = ctx.tz_name,
         now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),
-        context = workspace_context(ctx)?,
+        context = format!("{}\n\n{}", workspace_context(ctx)?, plans_context(ctx)),
         history = if history.is_empty() { "(none)".to_owned() } else { history.join("\n") },
         message = ctx.message,
         attached = attached,
@@ -742,21 +891,25 @@ pub fn get(store: &Shared, job: i64) -> Result<Value, String> {
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "agent_tests.rs"]
+mod plan_tests;
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
     use crate::store::{DEFAULT_WORKSPACE, Store};
     use pusher_core::models::{Assignment, ModelError, Provider, Reply, Request, Usage};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Answers each round from a script (the last answer repeats) and keeps every prompt.
-    struct Script {
+    pub(super) struct Script {
         replies: Mutex<Vec<Value>>,
-        prompts: Mutex<Vec<String>>,
+        pub(super) prompts: Mutex<Vec<String>>,
         calls: AtomicUsize,
     }
 
     impl Script {
-        fn new(replies: Vec<Value>) -> Arc<Self> {
+        pub(super) fn new(replies: Vec<Value>) -> Arc<Self> {
             Arc::new(Self { replies: Mutex::new(replies), prompts: Mutex::default(), calls: AtomicUsize::new(0) })
         }
     }
@@ -771,22 +924,22 @@ mod tests {
         }
     }
 
-    fn store() -> Shared {
+    pub(super) fn store() -> Shared {
         let s: Shared = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
         lock(&s).set_assignment(&Assignment { role: Role::Planner, provider: Provider::Claude, model: "sonnet".into() }).unwrap();
         s
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("pusher-agent-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    type Check = Box<dyn Fn(&Path) -> Result<(), Vec<String>> + Send + Sync>;
+    pub(super) type Check = Box<dyn Fn(&Path) -> Result<(), Vec<String>> + Send + Sync>;
 
-    fn ctx(s: &Shared, runner: Arc<Script>, base: &Path, check: Check) -> Ctx {
+    pub(super) fn ctx(s: &Shared, runner: Arc<Script>, base: &Path, check: Check) -> Ctx {
         let job = lock(s).create_ai_job(DEFAULT_WORKSPACE, "chat_agent", None, 1).unwrap();
         let c = Ctx {
             store: s.clone(),
@@ -807,11 +960,11 @@ mod tests {
         c
     }
 
-    fn ok_check() -> Check {
+    pub(super) fn ok_check() -> Check {
         Box::new(|_| Ok(()))
     }
 
-    fn act(reply: &str, actions: Vec<(&str, Value)>) -> Value {
+    pub(super) fn act(reply: &str, actions: Vec<(&str, Value)>) -> Value {
         json!({"reply": reply, "actions": actions.into_iter().map(|(t, a)| json!({"tool": t, "args": a})).collect::<Vec<_>>()})
     }
 
@@ -821,12 +974,12 @@ mod tests {
                "script": "tl.fromTo('#dot', {scale: 0.1}, {scale: 4, duration: 2}, 0);"})
     }
 
-    fn day(days: i64) -> String {
+    pub(super) fn day(days: i64) -> String {
         let ts = jiff::Timestamp::from_second(crate::scheduler::unix_now() + days * 86_400).unwrap();
         ts.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%d").to_string()
     }
 
-    fn steps(c: &Ctx) -> Vec<Value> {
+    pub(super) fn steps(c: &Ctx) -> Vec<Value> {
         get(&c.store, c.job).unwrap()["steps"].as_array().unwrap().clone()
     }
 
