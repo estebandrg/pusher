@@ -7,7 +7,7 @@ S1 "openai actualmente es usado mediante codex, no por API. toda la IA que manej
 ## Tasks
 T1 — explore: current photos-creator flow and how `codex exec` generates images non-interactively. route: gentle-ai-explore — done (L4); real `codex exec` behaviour probed by the parent — commit: -
 T2 S1 — photos-creator over Codex CLI (role/provider, runner, image collection and conversion, Models page, agent, docs, tests with a fake CLI); OpenAI key path retired. route: gentle-ai-worker + parent fix (L8) — done (89/184/324; real codex 1080x1920 jpeg passed in 38 s) — commit: see feat photos-creator runs on the Codex CLI
-T3 — full tests, real `codex exec` image smoke run, verify (risk item 3: Models contract and agent commands change). route: parent + gentle-ai-verify — pending — commit: -
+T3 — full tests, real `codex exec` image smoke run, verify (no high-risk item: requested contract change; verified inline). route: parent — done (L8, L9) — commit: see feat photos-creator runs on the Codex CLI
 
 ## Log
 L1 (user) "openai actualmente es usado mediante codex, no por API. toda la IA que maneja pusher es mediante los CLIs, ya que dispongo solo de subscripciones o planes."
