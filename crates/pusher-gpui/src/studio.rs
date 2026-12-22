@@ -38,6 +38,7 @@ enum Field {
     AccNote,
     ClientKey,
     ClientSecret,
+    FishKey,
     Name,
     Notes,
 }
@@ -85,6 +86,11 @@ pub(crate) struct Studio {
     acc_selected: Option<i64>,
     acc_key: String,
     acc_secret: String,
+    /// The Fish Audio key being typed; never kept after it is sent, never shown.
+    fish_key: String,
+    fish_has_key: bool,
+    fish_model: String,
+    fish_focus: FocusHandle,
     acc_confirm: Option<i64>,
     link_on: Vec<bool>,
     sched_open: Option<i64>,
@@ -162,6 +168,10 @@ impl Studio {
             acc_selected: dev_var("PUSHER_ACCOUNT_OPEN").and_then(|v| v.parse().ok()),
             acc_key: String::new(),
             acc_secret: String::new(),
+            fish_key: String::new(),
+            fish_has_key: false,
+            fish_model: String::new(),
+            fish_focus: cx.focus_handle().tab_stop(true),
             acc_confirm: None,
             link_on: LINK_SCOPES.iter().map(|s| s.3).collect(),
             sched_open: None,
@@ -335,8 +345,8 @@ impl PusherApp {
                         }
                     }
                 }
-                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v))) {
-                    (s.roles, s.providers, s.assignments) = m;
+                if let Some(m) = keep(&mut failed, "models", models, |v| (parse_roles(v), parse_providers(v), parse_assignments(v), (v["fish"]["has_key"].as_bool().unwrap_or(false), v["fish"]["model"].as_str().unwrap_or("").to_owned()))) {
+                    (s.roles, s.providers, s.assignments, (s.fish_has_key, s.fish_model)) = m;
                 }
                 if let Some(t) = keep(&mut failed, "templates", templates, parse_templates) { s.templates = t; }
                 if let Some(v) = keep(&mut failed, "variants", variants, parse_variants) { s.variants = v; }
@@ -512,6 +522,7 @@ impl PusherApp {
             Field::PubCaption => 2200,
             Field::Handle => 63,
             Field::ClientKey | Field::ClientSecret => 200,
+            Field::FishKey => 400,
         };
         let paste = if key.key == "v" && command { cx.read_from_clipboard().and_then(|i| i.text()) } else { None };
         if command && paste.is_none() {
@@ -527,6 +538,7 @@ impl PusherApp {
             Field::AccNote => &mut self.studio.acc_note,
             Field::ClientKey => &mut self.studio.acc_key,
             Field::ClientSecret => &mut self.studio.acc_secret,
+            Field::FishKey => &mut self.studio.fish_key,
         };
         let push = |t: &mut String, text: &str| {
             if multiline {
@@ -643,6 +655,7 @@ impl PusherApp {
             Field::AccNote => s.accnote_focus.clone(),
             Field::ClientKey => s.key_focus.clone(),
             Field::ClientSecret => s.secret_focus.clone(),
+            Field::FishKey => s.fish_focus.clone(),
         };
         let on_focus = focus.clone();
         div()

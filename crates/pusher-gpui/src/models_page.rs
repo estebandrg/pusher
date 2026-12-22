@@ -5,6 +5,8 @@ use super::*;
 
 const CHART_H: f32 = 120.0;
 const CHART_DAYS: i64 = 14;
+/// Fish Audio models offered as the default (the daemon accepts any well-formed name).
+const FISH_MODELS: [&str; 4] = ["s3-pro", "s3-pro-free", "s2.1-pro", "drama-3"];
 
 fn provider_hue(provider: &str) -> u32 {
     match provider {
@@ -59,6 +61,7 @@ impl PusherApp {
                 .child(div().flex().flex_col().gap(px(2.0))
                     .child(div().flex().items_center().gap(px(8.0)).px(px(10.0)).child(caption("Roles")).child(div().text_size(px(12.0)).text_color(muted(0.5)).child(format!("{}", s.roles.len()))))
                     .children(rows))
+                .child(self.models_fish(cx))
                 .child(self.models_charts(cx))
                 .into_any_element()
         });
@@ -216,6 +219,36 @@ impl PusherApp {
                 })))
                 .children(provider_missing(&provider, installed(&provider)).map(|w| note(Tone::Bad, w)))
                 .children(s.model_status[i].clone().map(|(t, m)| note(t, &m))))
+    }
+
+    /// Voice (Fish Audio): the API key (typed, sent once, never shown again) and the default model.
+    fn models_fish(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let typed = !s.fish_key.trim().is_empty();
+        let chips: Vec<_> = FISH_MODELS.iter().map(|m| {
+            let pick = (*m).to_owned();
+            chip_button(SharedString::from(format!("fish-model-{m}")), (*m).to_owned(), s.fish_model == *m, tokens::LILAC)
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    app.studio_command("fish.set_model", json!({ "model": pick }), "Save the Fish model", None, cx);
+                }))
+        }).collect();
+        div().flex().flex_col().gap(px(8.0)).mx(px(10.0)).p(px(12.0)).rounded_md().border_1().border_color(hex_a(tokens::ACCENT, 0x33)).bg(rgb(tokens::FIELD))
+            .child(div().flex().items_center().gap(px(8.0))
+                .child(caption("Voice (Fish Audio)"))
+                .child(if s.fish_has_key { ui::badge("Key saved", tokens::SKY_BLUE) } else { ui::badge("No key", tokens::PEACH) }))
+            .child(div().text_size(px(12.0)).text_color(muted(0.5)).child("Voiceovers use the Fish Audio API with your own key (pay-as-you-go, separate from the app plans). The key is stored privately and never displayed."))
+            .child(self.studio_field(Field::FishKey, "fish-key".into(), if s.fish_has_key { "API key (saved: type to replace)" } else { "API key" }, &masked(&s.fish_key), "Paste the Fish Audio API key", false, cx))
+            .child(div().flex().flex_wrap().items_center().gap(px(8.0))
+                .child(button("fish-key-save", "Save key", true).opacity(if typed { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                    let key = std::mem::take(&mut app.studio.fish_key);
+                    if key.trim().is_empty() { return; }
+                    app.studio_command("fish.set_key", json!({ "key": key.trim() }), "Save the Fish key", None, cx);
+                })))
+                .child(button("fish-key-clear", "Clear key", false).opacity(if s.fish_has_key { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                    app.studio.fish_key.clear();
+                    app.studio_command("fish.clear_key", json!({}), "Clear the Fish key", None, cx);
+                }))))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Default model")).children(chips))
     }
 
     fn models_charts(&self, cx: &mut Context<Self>) -> Div {

@@ -3,6 +3,7 @@ mod agent_commands;
 mod campaigns;
 mod codex_images;
 mod experiments;
+mod fish;
 mod compose;
 mod control;
 mod flow;

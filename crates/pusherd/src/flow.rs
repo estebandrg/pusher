@@ -671,6 +671,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
     if let Some(done) = crate::still::command(store, runner, name, body) {
         return Some(done); // still.render, still.render_variants, photo_template.create, photo_variant.add, photo_variants.generate
     }
+    if let Some(done) = crate::fish::command(store, name, body) {
+        return Some(done); // fish.*, voice.*
+    }
     if !OURS.contains(&name) {
         return None;
     }
@@ -753,6 +756,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     "roles": Role::ALL.iter().map(|r| json!({"role": r.as_str(), "label": r.label()})).collect::<Vec<_>>(),
                     "providers": Provider::ALL.iter().map(|p| json!({"provider": p.as_str(), "installed": on_path(p.program())})).collect::<Vec<_>>(),
                     "assignments": assigned.iter().map(|a| json!({"role": a.role.as_str(), "provider": a.provider.as_str(), "model": a.model})).collect::<Vec<_>>(),
+                    "fish": crate::fish::command(store, "fish.status", "{}").and_then(Result::ok).unwrap_or_else(|| json!({"has_key": false, "model": crate::fish::DEFAULT_MODEL})),
                 }))
             }
             "models.set" => {
@@ -1458,6 +1462,7 @@ mod tests {
         assert_eq!(got["assignments"], json!([{"role": "planner", "provider": "opencode", "model": "opencode/x"}]));
         assert_eq!(got["roles"].as_array().unwrap().len(), 4);
         assert!(got["providers"][0]["installed"].is_boolean());
+        assert!(got["fish"]["has_key"].is_boolean() && got["fish"]["model"].is_string(), "models.get reports only has_key and the default Fish model: {got}");
         assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "claude"})).unwrap()["models"], json!(["haiku", "sonnet", "opus"]));
     }
 
