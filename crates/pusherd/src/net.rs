@@ -30,6 +30,7 @@ pub struct PublishJob {
     pub file: PathBuf,
     pub title: String,
     pub opts: PostOptions,
+    pub mode: crate::publish::PostMode,
 }
 
 /// What a network call can come back with.
@@ -151,7 +152,7 @@ impl Network for TikTok {
         tiktok::refresh_profile(store, id, now)
     }
     fn run_publish(&self, job: PublishJob) {
-        crate::publish::run(job.store, job.id, job.slot_id, job.account_id, job.file, job.opts);
+        crate::publish::run(job.store, job.id, job.slot_id, job.account_id, job.file, job.opts, job.mode);
     }
     fn follow(&self, store: &Shared, p: &crate::store::Publish) {
         if let Some(publish_id) = &p.publish_id {
@@ -237,8 +238,16 @@ pub fn readiness(a: &Account) -> Value {
            "missing": missing.iter().map(|(c, m)| json!({"code": c, "message": m})).collect::<Vec<_>>(), "limits": n.limits()});
     if n.id() == "tiktok" {
         r["photo"] = photo_readiness(a, has_scope(a.scopes.as_deref(), n.publish_scope()));
+        r["draft"] = draft_readiness(a);
     }
     r
+}
+
+/// What a TikTok account still needs to send a video as a draft (the `video.upload` permission), apart from `missing`.
+fn draft_readiness(a: &Account) -> Value {
+    let permission = has_scope(a.scopes.as_deref(), "video.upload");
+    let missing = if permission { vec![] } else { vec![json!({"code": "upload_permission", "message": crate::publish::DRAFT_SCOPE_ERROR})] };
+    json!({"can_publish": a.auth_state == "linked" && permission, "missing": missing})
 }
 
 /// What a TikTok account still needs for photo posts (carousels), apart from `missing`: videos do not depend on it.

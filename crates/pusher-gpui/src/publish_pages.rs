@@ -184,13 +184,15 @@ impl PusherApp {
         cx.notify();
     }
 
-    fn do_publish(&mut self, v: &VariantView, cx: &mut Context<Self>) {
+    /// `draft`: send it to the owner's TikTok inbox (no privacy or caption; they add a trending sound in the app) instead of posting it.
+    fn do_publish(&mut self, v: &VariantView, draft: bool, cx: &mut Context<Self>) {
         let s = &self.studio;
         let handle = v.slot.as_ref().map(|x| x.account.clone()).unwrap_or_default();
         let found = account_for_handle(&s.accounts, &handle);
         let network = found.map_or("tiktok".to_owned(), |a| a.network.clone());
         let label = found.map_or_else(|| "TikTok".to_owned(), |a| a.network_label());
-        let (Some(slot), Some(privacy)) = (v.slot_id, effective_privacy(&network, s.pub_privacy.as_deref())) else { return };
+        let privacy = if draft { Some("SELF_ONLY".to_owned()) } else { effective_privacy(&network, s.pub_privacy.as_deref()) };
+        let (Some(slot), Some(privacy)) = (v.slot_id, privacy) else { return };
         if !s.pub_consent {
             self.studio.message = Some((Tone::Bad, "Confirm that you want to post this video first.".into()));
             cx.notify();
@@ -198,12 +200,15 @@ impl PusherApp {
         }
         let mut body = consent_fields(&network, &privacy, &s.pub_caption, s.pub_allow, s.pub_ai);
         body["id"] = json!(slot);
-        self.pub_call("slot.publish", body, "Publish", |a| { a.studio.pub_open = None; a.studio.pub_consent = false; }, cx);
-        self.follow_publish(slot, label, cx);
+        if draft {
+            body["mode"] = json!("draft");
+        }
+        self.pub_call("slot.publish", body, if draft { "Send as draft" } else { "Publish" }, |a| { a.studio.pub_open = None; a.studio.pub_consent = false; }, cx);
+        self.follow_publish(slot, label, draft, cx);
     }
 
     /// Check the post's progress until the network decides, refreshing the card as it goes.
-    fn follow_publish(&mut self, slot: i64, label: String, cx: &mut Context<Self>) {
+    fn follow_publish(&mut self, slot: i64, label: String, draft: bool, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             for _ in 0..400 {
@@ -215,7 +220,7 @@ impl PusherApp {
                 if this.update(cx, |app, cx| {
                     app.studio_reload(cx);
                     if done {
-                        app.studio.message = Some(if status == "complete" { (Tone::Good, format!("Published on {label}.")) } else { (Tone::Bad, "Publishing failed. The card says why.".into()) });
+                        app.studio.message = Some(if status == "complete" && draft { (Tone::Good, "Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it.".to_owned()) } else if status == "complete" { (Tone::Good, format!("Published on {label}.")) } else { (Tone::Bad, "Publishing failed. The card says why.".into()) });
                     }
                 }).is_err() || done {
                     return;
@@ -441,8 +446,16 @@ impl PusherApp {
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(button(SharedString::from(format!("pub-go-{id}")), "Publish now", true).opacity(if blocker.is_some() { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let ok = effective_privacy(&net_for_click, app.studio.pub_privacy.as_deref()).is_some() && app.studio.pub_consent;
-                    if publish_blocker(&vp, ok, app.daemon_online).is_none() { app.do_publish(&vp, cx); }
+                    if publish_blocker(&vp, ok, app.daemon_online).is_none() { app.do_publish(&vp, false, cx); }
                 })))
+                .children(tiktok.then(|| {
+                    let vd = v.clone();
+                    let ready = s.pub_consent && v.slot_id.is_some() && self.daemon_online;
+                    button(SharedString::from(format!("pub-draft-{id}")), "Send as draft", false).opacity(if ready { 1.0 } else { 0.5 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                        if app.studio.pub_consent && vd.slot_id.is_some() && app.daemon_online { app.do_publish(&vd, true, cx); }
+                    }))
+                }))
                 .children(blocker.map(|b| div().text_size(px(12.0)).text_color(muted(0.6)).child(b))))
+            .children(tiktok.then(|| div().text_size(px(11.0)).text_color(muted(0.5)).child("Trending sounds cannot be added through TikTok's API. “Send as draft” puts the video in your TikTok inbox so you add a sound in the app and post it there (needs the Upload videos permission).")))
     }
 }

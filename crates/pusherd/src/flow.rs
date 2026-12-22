@@ -447,8 +447,9 @@ pub(crate) fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) 
 /// The owner's consent to post a slot automatically, validated and normalised
 /// (all six keys present). Same limits as `slot.publish`.
 pub(crate) fn parse_auto_publish(v: &Value) -> Result<Value, String> {
-    let o = only(v.as_object().ok_or("auto_publish must be an object")?, &["privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"])?;
-    let privacy = text(o, "privacy_level")?;
+    let o = only(v.as_object().ok_or("auto_publish must be an object")?, &["privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label", "mode"])?;
+    let mode = crate::publish::PostMode::from_args(o)?;
+    let privacy = privacy_of(o, mode)?;
     if !pusher_core::tiktok::PRIVACY_LEVELS.contains(&privacy) {
         return Err("Choose who can see the post.".into());
     }
@@ -463,8 +464,25 @@ pub(crate) fn parse_auto_publish(v: &Value) -> Result<Value, String> {
         None | Some(Value::Null) => Ok(d),
         Some(x) => x.as_bool().ok_or_else(|| format!("{k} must be true or false")),
     };
-    Ok(json!({"privacy_level": privacy, "caption": caption, "disable_comment": flag("disable_comment", false)?, "disable_duet": flag("disable_duet", false)?,
-              "disable_stitch": flag("disable_stitch", false)?, "ai_label": flag("ai_label", true)?}))
+    let mut out = json!({"privacy_level": privacy, "caption": caption, "disable_comment": flag("disable_comment", false)?, "disable_duet": flag("disable_duet", false)?,
+              "disable_stitch": flag("disable_stitch", false)?, "ai_label": flag("ai_label", true)?});
+    if mode == crate::publish::PostMode::Draft {
+        out["mode"] = json!("draft"); // a direct post stays exactly as it was stored before drafts existed
+    }
+    Ok(out)
+}
+
+/// `privacy_level` of a publish request. A draft carries none (the owner chooses in the app), so it is optional there.
+pub(crate) fn privacy_of<'a>(o: &'a serde_json::Map<String, Value>, mode: crate::publish::PostMode) -> Result<&'a str, String> {
+    if mode == crate::publish::PostMode::Draft && !o.contains_key("privacy_level") {
+        return Ok("SELF_ONLY");
+    }
+    text(o, "privacy_level")
+}
+
+/// The mode stored with an auto-published slot.
+pub(crate) fn post_mode(auto: &Value) -> crate::publish::PostMode {
+    crate::publish::PostMode::parse(auto["mode"].as_str()).unwrap_or(crate::publish::PostMode::Direct)
 }
 
 /// The post options stored with an auto-published slot (validated when stored).
@@ -1190,9 +1208,10 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({}))
             }
             "slot.publish" => {
-                only(o, &["id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"])?;
+                only(o, &["id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label", "mode"])?;
+                let mode = crate::publish::PostMode::from_args(o)?;
                 let opts = pusher_core::tiktok::PostOptions {
-                    privacy_level: text(o, "privacy_level")?.to_owned(),
+                    privacy_level: privacy_of(o, mode)?.to_owned(),
                     caption: opt_text(o, "caption")?.to_owned(),
                     disable_comment: opt_flag(o, "disable_comment", false)?,
                     disable_duet: opt_flag(o, "disable_duet", false)?,
@@ -1201,7 +1220,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     ai_label: opt_flag(o, "ai_label", true)?,
                 };
                 mine(store, ws, Owned::Slot, int(o, "id")?, "There is no such slot.")?;
-                Ok(json!({"publish": crate::publish::start(store, int(o, "id")?, opts, clock())?}))
+                Ok(json!({"publish": crate::publish::start_mode(store, int(o, "id")?, opts, mode, clock())?}))
             }
             "publish.status" => {
                 only(o, &["slot_id"])?;
@@ -1212,7 +1231,13 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 }
                 match lock(store).latest_publish(int(o, "slot_id")?).map_err(|e| e.to_string())? {
                     None => Ok(json!({"status": "none"})),
-                    Some(p) => Ok(json!({"id": p.id, "status": p.status, "publish_id": p.publish_id, "privacy": p.privacy, "error": p.error, "retry": p.retry, "updated_at": p.updated_at})),
+                    Some(p) => {
+                        let mut v = json!({"id": p.id, "status": p.status, "publish_id": p.publish_id, "privacy": p.privacy, "error": p.error, "retry": p.retry, "updated_at": p.updated_at, "mode": p.mode});
+                        if p.mode == "draft" && p.status == "complete" {
+                            v["message"] = json!(crate::publish::draft_message());
+                        }
+                        Ok(v)
+                    }
                 }
             }
             "board.get" => {

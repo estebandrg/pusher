@@ -1070,3 +1070,43 @@ fn voice_music_sfx_and_captions_asked_in_the_chat_become_a_voiceover_and_the_var
     }
     drop(f);
 }
+
+// ------------------------------------------------------- S5 (TikTok drafts) --
+
+#[test]
+fn a_draft_goes_through_the_confirmation_card_and_an_invalid_mode_is_refused_with_nothing_sent() {
+    let e = env();
+    let tt = tiktok_fake();
+    let account = linked_tiktok(&e, &tt);
+    let slot = {
+        let s = lock(&e.store);
+        let slot = s.add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@cuenta".into(), at: 5, local_hour: 1, title: "t".into(), project_dir: e.base.clone(), output: e.base.join("x.mp4") }).unwrap();
+        slot
+    };
+    let _ = account;
+    // The catalog and the prompt tell the model about the mode.
+    let text = crate::agent_commands::prompt_section();
+    assert!(text.contains("mode?: direct|draft"), "{text}");
+    // A draft (no privacy_level needed) only prepares a card that says it is a draft.
+    let (_, st) = chat(&e, "quiero un sonido en tendencia", Plan::new(done_after(1, vec![pusher("slot.publish", json!({"id": slot, "mode": "draft"}))])));
+    assert_eq!(st[0]["status"], "done", "{st:#?}");
+    let summary = st[0]["data"]["pending"]["summary"].as_str().unwrap().to_owned();
+    assert!(summary.contains("as a draft") && summary.contains(&format!("#{slot}")), "{summary}");
+    // A mode that does not exist is refused before asking, and direct still needs its privacy.
+    let bad = ["publish", "Draft", ""];
+    let (_, st) = chat(&e, "sube", Plan::new(done_after(1, bad.iter().map(|m| pusher("slot.publish", json!({"id": slot, "privacy_level": "SELF_ONLY", "mode": m}))).collect())));
+    for s in &st {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("mode must be \"direct\" or \"draft\"") && s["data"].get("pending").is_none(), "{s}");
+    }
+    assert_eq!(call(&e, "slot.publish", json!({"id": slot, "mode": 5})).unwrap_err(), "mode must be \"direct\" or \"draft\".");
+    assert_eq!(call(&e, "slot.publish", json!({"id": slot, "privacy_level": "SELF_ONLY", "mode": "inbox"})).unwrap_err(), "mode must be \"direct\" or \"draft\".");
+    assert!(call(&e, "slot.publish", json!({"id": slot})).unwrap_err().contains("privacy_level must be a string"), "a direct post still needs the privacy choice");
+    assert_eq!(call(&e, "publish.status", json!({"slot_id": slot})).unwrap()["status"], "none", "nothing started");
+    // The stored consent keeps the mode only for drafts.
+    assert_eq!(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY"})).unwrap().get("mode"), None);
+    let d = flow::parse_auto_publish(&json!({"mode": "draft"})).unwrap();
+    assert_eq!((d["mode"].as_str(), flow::post_mode(&d)), (Some("draft"), crate::publish::PostMode::Draft));
+    assert!(flow::parse_auto_publish(&json!({"privacy_level": "SELF_ONLY", "mode": "x"})).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(tt.seen.lock().unwrap().is_empty(), "nothing reached TikTok");
+}

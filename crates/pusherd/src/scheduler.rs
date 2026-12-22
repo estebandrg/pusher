@@ -71,13 +71,13 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
             continue;
         }
         store.mark_auto_tried(slot.id, now, None)?; // once, whatever happens next
-        to_publish.push((slot.id, crate::flow::post_options(&auto)));
+        to_publish.push((slot.id, crate::flow::post_options(&auto), crate::flow::post_mode(&auto)));
     }
     let _ = store.sync_variants_from_slots();
     }
     // Outside the store lock: starting a publish takes it again.
-    for (id, opts) in to_publish {
-        match crate::publish::start(shared, id, opts, now) {
+    for (id, opts, mode) in to_publish {
+        match crate::publish::start_mode(shared, id, opts, mode, now) {
             Ok(_) => pass.published += 1,
             Err(e) => {
                 eprintln!("pusherd: slot {id} not published automatically: {e}");

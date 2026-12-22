@@ -94,6 +94,7 @@ impl Store {
         conn.execute_batch(accounts::SCHEMA)?;
         accounts::migrate(&conn)?;
         conn.execute_batch(publish::SCHEMA)?;
+        publish::migrate(&conn)?;
         conn.execute_batch(metrics::SCHEMA)?;
         ai::migrate(&conn)?;
         workspaces::migrate(&conn)?;

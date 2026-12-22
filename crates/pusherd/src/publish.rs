@@ -37,6 +37,48 @@ pub(crate) fn api_json(url: &str, access: &str, json: &str, allow_http: bool) ->
     Ok(body)
 }
 
+/// How a ready video goes to TikTok. TikTok's API cannot add a trending sound,
+/// so a draft lets the owner add one in the app before posting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostMode {
+    Direct,
+    Draft,
+}
+
+pub const DRAFT_SCOPE_ERROR: &str = "This account was linked without the “Upload videos” permission (video.upload), which sending a video as a draft needs. Unlink it and link it again with that permission on.";
+
+/// What the owner is told once TikTok has a draft.
+pub fn draft_message() -> &'static str {
+    "Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it."
+}
+
+impl PostMode {
+    /// `None` is the default, `direct`.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("direct") => Ok(Self::Direct),
+            Some("draft") => Ok(Self::Draft),
+            Some(_) => Err("mode must be \"direct\" or \"draft\".".into()),
+        }
+    }
+
+    /// The optional `mode` of a request: absent or null is `direct`; anything but a known string is refused.
+    pub fn from_args(o: &serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        match o.get("mode") {
+            None | Some(serde_json::Value::Null) => Ok(Self::Direct),
+            Some(serde_json::Value::String(s)) => Self::parse(Some(s)),
+            Some(_) => Self::parse(Some("?")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Draft => "draft",
+        }
+    }
+}
+
 fn require_publish_scope(stored: &Stored) -> Result<(), String> {
     if stored.scope.split(',').any(|s| s == "video.publish") {
         Ok(())
@@ -65,6 +107,11 @@ fn content_type(path: &Path) -> &'static str {
 /// Begin posting a ready slot. Returns the attempt's id at once; the work
 /// continues on a thread and is followed through `publish.status`.
 pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Result<i64, String> {
+    start_mode(store, slot_id, opts, PostMode::Direct, now)
+}
+
+/// `start`, as a direct post or as a draft in the owner's TikTok inbox.
+pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMode, now: i64) -> Result<i64, String> {
     let (slot, account) = {
         let s = lock(store);
         let slot = s.get_slot(slot_id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
@@ -83,14 +130,17 @@ pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Resul
     if !tt::PRIVACY_LEVELS.contains(&opts.privacy_level.as_str()) {
         return Err("Choose who can see the post.".into());
     }
-    if opts.caption.encode_utf16().count() > tt::MAX_CAPTION_UTF16 {
+    if mode == PostMode::Direct && opts.caption.encode_utf16().count() > tt::MAX_CAPTION_UTF16 {
         return Err(format!("The caption is longer than {} characters.", tt::MAX_CAPTION_UTF16));
     }
     let net = crate::net::of(&account.network);
+    if mode == PostMode::Draft && net.id() != "tiktok" {
+        return Err("Sending as a draft exists only for TikTok.".into());
+    }
     net.validate_publish(&opts)?;
     net.check_publish(&account)?;
-    let id = lock(store).begin_publish(slot_id, account.id, &opts.privacy_level, &opts.caption, now)?;
-    let job = crate::net::PublishJob { store: store.clone(), id, slot_id, account_id: account.id, file: slot.output.clone(), title: slot.title.clone(), opts };
+    let id = lock(store).begin_publish_mode(slot_id, account.id, &opts.privacy_level, &opts.caption, mode.as_str(), now)?;
+    let job = crate::net::PublishJob { store: store.clone(), id, slot_id, account_id: account.id, file: slot.output.clone(), title: slot.title.clone(), opts, mode };
     std::thread::spawn(move || net.run_publish(job));
     Ok(id)
 }
@@ -99,18 +149,20 @@ pub(crate) fn fail(store: &Shared, id: i64, message: &str, retry: bool) {
     let _ = lock(store).set_publish(id, "failed", None, Some(message), retry, crate::scheduler::unix_now());
 }
 
-pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: std::path::PathBuf, opts: PostOptions) {
+pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: std::path::PathBuf, opts: PostOptions, mode: PostMode) {
     let set = |status: &str, publish_id: Option<&str>| {
         let _ = lock(&store).set_publish(id, status, publish_id, None, false, crate::scheduler::unix_now());
     };
     let now = crate::scheduler::unix_now();
-    // 1. What this creator may do, checked against the owner's choices.
-    let info = match creator_info(&store, account_id, now) {
-        Ok(i) => i,
-        Err(e) => return fail(&store, id, &e, false),
-    };
-    if let Err(e) = tt::validate_post(&opts, &info) {
-        return fail(&store, id, &e, false);
+    // 1. What this creator may do, checked against the owner's choices (a draft carries none).
+    if mode == PostMode::Direct {
+        let info = match creator_info(&store, account_id, now) {
+            Ok(i) => i,
+            Err(e) => return fail(&store, id, &e, false),
+        };
+        if let Err(e) = tt::validate_post(&opts, &info) {
+            return fail(&store, id, &e, false);
+        }
     }
     let size = match std::fs::metadata(&file) {
         Ok(m) => m.len(),
@@ -126,8 +178,16 @@ pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: s
         Err(e) => return fail(&store, id, &e, true),
     };
     let ep = endpoints();
-    let body = tt::init_body(&opts, size, chunk_size, ranges.len() as u64);
-    let init = match api_json(&ep.publish_init, &stored.access_token, &body, ep.allow_http).map_err(|e| e.to_string()).and_then(|b| tt::parse_init(&b).map_err(|e| describe(&e))) {
+    let (url, body) = match mode {
+        PostMode::Direct => (&ep.publish_init, tt::init_body(&opts, size, chunk_size, ranges.len() as u64)),
+        PostMode::Draft => {
+            if !stored.scope.split(',').any(|s| s == "video.upload") {
+                return fail(&store, id, DRAFT_SCOPE_ERROR, false);
+            }
+            (&ep.publish_inbox_init, draft_init_body(size, chunk_size, ranges.len() as u64))
+        }
+    };
+    let init = match api_json(url, &stored.access_token, &body, ep.allow_http).map_err(|e| e.to_string()).and_then(|b| tt::parse_init(&b).map_err(|e| describe(&e))) {
         Ok(i) => i,
         Err(e) => return fail(&store, id, &e, false),
     };
@@ -142,6 +202,11 @@ pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: s
     set("processing", None);
     // 4. Follow it until TikTok says what happened.
     follow(&store, id, slot_id, account_id, &init.publish_id);
+}
+
+/// The inbox init takes no `post_info`: the owner chooses everything in the app.
+fn draft_init_body(size: u64, chunk_size: u64, chunk_count: u64) -> String {
+    serde_json::json!({"source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk_size, "total_chunk_count": chunk_count}}).to_string()
 }
 
 fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64)], id: i64, allow_http: bool) -> Result<(), (String, bool)> {
@@ -188,6 +253,7 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
             return; // another thread already follows this attempt
         }
     }
+    let draft = lock(store).get_publish(id).ok().flatten().is_some_and(|p| p.mode == "draft");
     let done = || {
         POLLING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).remove(&id);
     };
@@ -221,6 +287,14 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
             Ok((PostState::Failed(reason), _)) => {
                 let (text, retry) = tt::explain_failure(&reason);
                 fail(store, id, &text, retry);
+                return done();
+            }
+            // A draft is done once it is in the owner's inbox; nothing is posted, so nothing is measured.
+            Ok((PostState::Draft, _)) if draft => {
+                let s = lock(store);
+                let _ = s.set_publish(id, "complete", None, None, false, now);
+                let _ = s.transition_slot(slot_id, SlotState::Published, Some(&format!("Sent to the TikTok inbox as a draft ({publish_id}).")));
+                let _ = s.sync_variants_from_slots();
                 return done();
             }
             Ok((PostState::Draft, _)) | Ok((PostState::Processing(_), _)) => {}
@@ -270,6 +344,8 @@ mod tests {
         evil_upload_url: bool,
         script: Vec<String>,
         init_bodies: Vec<Value>,
+        /// Bodies sent to the inbox (draft) init endpoint.
+        inbox_bodies: Vec<Value>,
         uploads: Vec<(u64, u64, u64, u64, String)>,
         upload_sum: u64,
         statuses_asked: u32,
@@ -363,6 +439,11 @@ mod tests {
                     json_reply(json!({"data": {"publish_id": "v_pub_file~v2-1.42", "upload_url": url}, "error": {"code": "ok", "message": ""}}))
                 }
             }
+        } else if first.starts_with("POST /v2/post/publish/inbox/video/init/") {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            g.inbox_bodies.push(v);
+            let url = format!("{}/upload/?upload_id=2&upload_token=t", g.base);
+            json_reply(json!({"data": {"publish_id": "v_inbox_file~v2-1.77", "upload_url": url}, "error": {"code": "ok", "message": ""}}))
         } else if first.starts_with("PUT /upload/") {
             let range = header("content-range").unwrap_or_default();
             let ct = header("content-type").unwrap_or_default();
@@ -581,6 +662,86 @@ mod tests {
         e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
         start(&e.store, slot, opts("SELF_ONLY"), now).unwrap();
         wait_publish(&e, slot, "complete");
+    }
+
+    #[test]
+    fn a_draft_goes_to_the_inbox_endpoint_without_post_info_uploads_the_chunks_and_ends_as_sent_to_the_inbox() {
+        // Only the upload permission: a draft does not need the publish one.
+        let e = env("user.info.basic,video.upload");
+        let size: u64 = 70 << 20;
+        let (slot, _) = ready_slot(&e, size);
+        e.tt.state.lock().unwrap().script = vec!["PROCESSING_UPLOAD".into(), "SEND_TO_USER_INBOX".into()];
+        let id = start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "complete");
+        assert_eq!((p.id, p.publish_id.as_deref(), p.mode.as_str()), (id, Some("v_inbox_file~v2-1.77"), "draft"));
+        assert_eq!(p.error, None);
+        let g = e.tt.state.lock().unwrap();
+        assert!(g.init_bodies.is_empty(), "the direct post endpoint is not used");
+        assert_eq!(g.inbox_bodies.len(), 1);
+        let init = &g.inbox_bodies[0];
+        assert!(init.get("post_info").is_none(), "the inbox init has no post_info: {init}");
+        assert_eq!((init["source_info"]["source"].as_str(), init["source_info"]["chunk_size"].as_u64(), init["source_info"]["total_chunk_count"].as_u64()), (Some("FILE_UPLOAD"), Some(32 << 20), Some(2)));
+        assert_eq!(g.uploads.len(), 2);
+        assert_eq!((g.uploads[1].0, g.uploads[1].1, g.uploads[1].2), (32 << 20, size - 1, size));
+        assert!(g.statuses_asked >= 2);
+        drop(g);
+        let slot_row = lock(&e.store).get_slot(slot).unwrap().unwrap();
+        assert_eq!(slot_row.state, SlotState::Published);
+        assert!(slot_row.reason.unwrap().contains("draft"), "the slot says it went as a draft");
+        assert!(lock(&e.store).pending_posts_due(i64::MAX).unwrap().is_empty(), "a draft has no post to measure");
+        assert_eq!(draft_message(), "Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it.");
+    }
+
+    #[test]
+    fn a_draft_needs_the_upload_permission_and_says_so_without_sending_anything() {
+        let e = env("user.info.basic,video.publish");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "failed");
+        assert_eq!(p.error.as_deref(), Some(DRAFT_SCOPE_ERROR));
+        assert!(DRAFT_SCOPE_ERROR.contains("video.upload") && DRAFT_SCOPE_ERROR.contains("link it again"));
+        let g = e.tt.state.lock().unwrap();
+        assert!(g.inbox_bodies.is_empty() && g.init_bodies.is_empty() && g.uploads.is_empty());
+        drop(g);
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Ready);
+    }
+
+    #[test]
+    fn an_unknown_mode_is_refused_and_a_direct_post_is_unchanged() {
+        assert_eq!(PostMode::parse(None).unwrap(), PostMode::Direct);
+        assert_eq!(PostMode::parse(Some("direct")).unwrap(), PostMode::Direct);
+        assert_eq!(PostMode::parse(Some("draft")).unwrap(), PostMode::Draft);
+        for bad in ["", "Draft", "inbox", "publish"] {
+            assert_eq!(PostMode::parse(Some(bad)).unwrap_err(), "mode must be \"direct\" or \"draft\".");
+        }
+        // A direct post still uses the post endpoint with post_info and treats the inbox state as unfinished.
+        let e = env("user.info.basic,video.publish,video.upload");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Direct, crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "complete");
+        assert_eq!(p.mode, "direct");
+        let g = e.tt.state.lock().unwrap();
+        assert!(g.inbox_bodies.is_empty());
+        assert_eq!(g.init_bodies[0]["post_info"]["privacy_level"], "SELF_ONLY");
+    }
+
+    #[test]
+    fn a_draft_on_another_network_is_refused_before_anything_starts() {
+        let e = env("user.info.basic,video.upload");
+        let (_, file) = ready_slot(&e, 1 << 20);
+        let slot = {
+            let s = lock(&e.store);
+            s.add_account_on("youtube", "@canal", "", 0, 1).unwrap();
+            let slot = s.add_slot(DEFAULT_WORKSPACE, &NewSlot { account: "@canal".into(), at: 5, local_hour: 1, title: "t".into(), project_dir: e.dir.clone(), output: file }).unwrap();
+            s.transition_slot(slot, SlotState::Creating, None).unwrap();
+            s.transition_slot(slot, SlotState::Ready, None).unwrap();
+            let acc = s.account_for_slot(slot, "@canal").unwrap().unwrap().id;
+            s.set_linked(acc, &pusher_core::tiktok::Profile { open_id: "y".into(), ..Default::default() }, "youtube.upload", 1).unwrap();
+            slot
+        };
+        assert_eq!(start_mode(&e.store, slot, opts("SELF_ONLY"), PostMode::Draft, 0).unwrap_err(), "Sending as a draft exists only for TikTok.");
+        assert!(lock(&e.store).latest_publish(slot).unwrap().is_none());
     }
 
     #[test]

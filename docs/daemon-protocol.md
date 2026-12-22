@@ -99,8 +99,8 @@ Same line protocol: `<command> <json>` and `ok <json>` or `error: <reason>`. An 
 | `account.creator_info` | `id` | **TikTok only**: what TikTok lets this account post (`privacy_options`, interaction limits, longest video) |
 | `variant.schedule` | `id`, `account_id`, `at` (unix s), `local_hour`, optional `auto_publish` | `{slot_id, seconds, account}`; composes the video, takes a slot (owner rules apply). The slot remembers `account_id` |
 | `variant.unschedule` | `id` | cancels the slot; the variant is approved again |
-| `slot.publish` | `id`, `privacy_level`, `caption`, and TikTok's `disable_comment`, `disable_duet`, `disable_stitch`, `ai_label` | `{publish}`; only a rendered (`ready`) slot of a linked account |
-| `publish.status` | `slot_id` | latest attempt: `preparing`, `uploading`, `processing`, `complete`, `failed` (with `error` and `retry`) |
+| `slot.publish` | `id`, `privacy_level`, `caption`, and TikTok's `disable_comment`, `disable_duet`, `disable_stitch`, `ai_label`, optional `mode` (`"direct"` default, or `"draft"`; see TikTok drafts) | `{publish}`; only a rendered (`ready`) slot of a linked account. `privacy_level` is required for `direct` and optional (ignored) for `draft`; any other `mode` is refused with `mode must be "direct" or "draft".` before anything is sent |
+| `publish.status` | `slot_id` | latest attempt: `preparing`, `uploading`, `processing`, `complete`, `failed` (with `error` and `retry`), plus `mode` (`direct` or `draft`); a completed draft also carries `message` |
 
 `account.list` rows carry, besides the fields they always had, `network` and **`readiness`**:
 
@@ -151,7 +151,7 @@ Verified by `scripts/check-tiktok-link.sh` and `scripts/check-publish-flow.sh` (
 
 ## Automatic publishing (opt-in per slot)
 
-`auto_publish` is `{"privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"}`: `privacy_level` is required and one of `PUBLIC_TO_EVERYONE`, `MUTUAL_FOLLOW_FRIENDS`, `FOLLOWER_OF_CREATOR`, `SELF_ONLY`; `caption` is at most 2200 UTF-16 units (default empty); the flags default to `false`, and `ai_label` to `true`. It is the owner's consent, given when scheduling, and is stored with the slot. Unknown fields and bad values are errors and store nothing.
+`auto_publish` is `{"privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label", "mode"}` (`mode` is `"direct"`, the default and left out of what is stored, or `"draft"`, see TikTok drafts; a draft needs no `privacy_level`): `privacy_level` is required and one of `PUBLIC_TO_EVERYONE`, `MUTUAL_FOLLOW_FRIENDS`, `FOLLOWER_OF_CREATOR`, `SELF_ONLY`; `caption` is at most 2200 UTF-16 units (default empty); the flags default to `false`, and `ai_label` to `true`. It is the owner's consent, given when scheduling, and is stored with the slot. Unknown fields and bad values are errors and store nothing.
 
 | Command | Fields | Reply |
 |---------|--------|-------|
@@ -161,6 +161,10 @@ Verified by `scripts/check-tiktok-link.sh` and `scripts/check-publish-flow.sh` (
 **Variant statuses.** `draft`, `approved`, `discarded` (set by the owner with `variant.set_status`), then `scheduling`, `scheduled`, `rendering`, `ready`, `published` (set by the daemon). `scheduling` is transient: the variant is held by one `variant.schedule`, `plan.accept` or campaign call while its video is composed, so two callers can never give one variant two slots; a second caller is refused with `This variant is already being scheduled.`. It becomes `scheduled` when the slot is taken, or goes back to `approved` if composing or the rules fail. `variants.list` shows it; `variant.set_status` refuses it (`The owner can set draft, approved or discarded.`) and refuses to change a variant while it is held (`This variant is being scheduled; try again in a moment.`). A variant left in `scheduling` by a daemon that stopped is `approved` again when pusherd starts.
 
 The scheduler (every second) starts `publish` for a **ready** slot with consent once `now >= at`, if it has no running or complete attempt. Rules:
+
+### TikTok drafts (`mode: "draft"`)
+
+TikTok's API cannot add a trending sound to a video. With `mode: "draft"` (in `slot.publish`, or inside `auto_publish` so the scheduled slot does it) the rendered video is sent to the owner's TikTok **inbox** instead of being posted: `POST /v2/post/publish/inbox/video/init/` (scope `video.upload`, no `post_info`; the caption, privacy and interaction flags are chosen in the app), the same chunked `FILE_UPLOAD` and the same status follow-up as a direct post. The attempt is `complete` when TikTok reports `SEND_TO_USER_INBOX`; `publish.status` then has `mode: "draft"` and `message`: `Sent to your TikTok inbox as a draft. Open TikTok, add a trending sound and post it.` The owner gets a notification and finishes in the app. The slot becomes `published` with the reason `Sent to the TikTok inbox as a draft (<publish_id>).`; no post is tracked or measured, since nothing is posted yet. Only TikTok has drafts (`Sending as a draft exists only for TikTok.` otherwise). An account linked without `video.upload` fails the attempt before anything is sent with `This account was linked without the “Upload videos” permission (video.upload), which sending a video as a draft needs. Unlink it and link it again with that permission on.`; `account.list` rows of TikTok accounts carry `readiness.draft` (`{can_publish, missing}`, code `upload_permission`) next to `readiness.photo`. Agent: `slot.publish` with `mode: "draft"` still waits for the owner's confirmation card (it sends the video to TikTok), which says it is a draft.
 
 - One automatic attempt per consent. If it fails, or cannot start (the account is not linked, the file is missing), it is **not** retried by itself; the reason is put in the slot's `reason` or `publish.error`, and the owner decides (retry with `slot.publish`, reschedule, cancel). Rescheduling a slot re-arms it.
 - A slot is not marked `missed` while it has a running or complete attempt. A ready slot with no attempt (or only failed ones) still becomes `missed` after the 5 min grace, and a missed slot never publishes.

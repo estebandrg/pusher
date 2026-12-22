@@ -99,8 +99,8 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("variant.schedule", Ws, NOW, false, "{id, account_id, at: unix seconds, local_hour: 0-23, auto_publish?}", "{slot_id,…}"),
     c("variant.unschedule", Ws, ASK, false, "{id}", "{}"),
     c("slots.overview", Ws, NOW, false, "{from?, to?: unix seconds}", "{slots:[…]}"),
-    c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, …} | null}", "{}"),
-    c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?}: posts a rendered slot now", "{publish}"),
+    c("slot.set_auto_publish", Ws, ASK, false, "{id, auto_publish: {privacy_level, caption?, mode?: direct|draft, …} | null}: mode draft sends the video to the TikTok inbox at its time instead of posting it", "{}"),
+    c("slot.publish", Ws, ASK, false, "{id, privacy_level, caption?, disable_comment?, disable_duet?, disable_stitch?, ai_label?, mode?: direct|draft}: posts a rendered slot now; mode draft (default direct, privacy_level optional) sends it to the owner's TikTok inbox as a draft so they add a trending sound in the app (needs the video.upload permission)", "{publish}"),
     c("publish.status", Ws, NOW, false, "{slot_id}", "{status,publish_id,privacy,error,retry}"),
     c("slot.list", Ws, NOW, false, "{from?, to?}", "{slots}"),
     c("slot.get", Ws, NOW, false, "{id}", "slot"),
@@ -387,7 +387,7 @@ fn fields(name: &str) -> Option<&'static [&'static str]> {
         "models.test" => &["workspace", "provider", "model"],
         "slot.cancel" | "slot.mark_published" | "campaign.remove" | "experiment.cancel" | "variant.unschedule" => &["workspace", "id"],
         "slot.set_auto_publish" => &["workspace", "id", "auto_publish"],
-        "slot.publish" => &["workspace", "id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label"],
+        "slot.publish" => &["workspace", "id", "privacy_level", "caption", "disable_comment", "disable_duet", "disable_stitch", "ai_label", "mode"],
         "account.remove" | "account.clear_oauth" | "account.unlink" => &["id"],
         "account.update" => &["id", "note", "hue"],
         "account.link_start" => &["id", "scopes"],
@@ -455,12 +455,16 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
         }
         "slot.publish" => {
             let id = owned(Owned::Slot, "id", "There is no such slot.")?;
-            let privacy = flow::text(args, "privacy_level")?;
+            let mode = crate::publish::PostMode::from_args(args)?;
+            let privacy = flow::privacy_of(args, mode)?;
             for k in ["disable_comment", "disable_duet", "disable_stitch", "ai_label"] {
                 flow::opt_flag(args, k, false)?;
             }
             flow::opt_text(args, "caption")?;
-            format!("Post slot #{id} on its account now with privacy {privacy}")
+            match mode {
+                crate::publish::PostMode::Direct => format!("Post slot #{id} on its account now with privacy {privacy}"),
+                crate::publish::PostMode::Draft => format!("Send slot #{id} to its TikTok account's inbox as a draft (nothing is posted; the owner adds a sound and posts it in the app)"),
+            }
         }
         "slot.set_auto_publish" => {
             let id = owned(Owned::Slot, "id", "There is no such slot.")?;

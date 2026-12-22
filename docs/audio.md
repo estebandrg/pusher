@@ -53,6 +53,13 @@ From the chat, the owner can say it in plain words and the agent runs the comman
 
 The agent looks the voice up if it is unsure (`voice.search`), runs `variant.voiceover {variant, voice: "Ana"}`, picks a track in `lofi/` with `library.list` and calls `variant.set_audio {variant, music: {file: "lofi/<track>.mp3"}, sfx: [{file: "<folder>/whoosh.wav", at: 2}], captions: true}`. Another request can use another voice: nothing fixes one.
 
+## Trending TikTok sounds
+
+TikTok's API cannot add a trending sound. There are two ways to a video with music, and Pusher never mixes commercial music into the mp4:
+
+1. **Royalty-free music mixed in.** Put music you may use in the media library and set it with `variant.set_audio {music}`. It is part of the mp4, ducked under the voice, and the video is posted as it is.
+2. **Draft plus a sound in the app.** Send the video to the owner's TikTok inbox with `slot.publish {id, mode: "draft"}` (or `mode: "draft"` inside `auto_publish`). TikTok notifies the owner, who opens the app, adds a trending sound, writes the caption and posts. In the app's publish panel this is the "Send as draft" button; the chat agent does it when the owner asks for a trending sound, after the usual confirmation card. It needs the `video.upload` permission (link the account again if it lacks it). Details: `daemon-protocol.md`, TikTok drafts.
+
 ## Not done here
 
-Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, a screen to edit the settings in the app (the Flow page only shows them), and TikTok drafts (task T5).
+Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, a screen to edit the settings in the app (the Flow page only shows them).
