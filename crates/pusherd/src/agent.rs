@@ -227,7 +227,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> 
         "generate_variants" => generate_variants(ctx, a),
         "set_variant_status" => set_variant_status(ctx, a),
         "schedule" => schedule(ctx, a),
-        "unschedule" => unschedule(ctx, a),
+        "unschedule" => unschedule(ctx, step, a),
         "add_account" => add_account(ctx, a),
         "create_campaign" => create_campaign(ctx, a),
         "pause_campaign" => set_campaign_state(ctx, a, "campaign.pause"),
@@ -467,15 +467,13 @@ fn schedule(ctx: &Ctx, a: &Value) -> Out {
     Ok((Some(format!("{} at {date} {time}", item["account"].as_str().unwrap_or(""))), data))
 }
 
-fn unschedule(ctx: &Ctx, a: &Value) -> Out {
+/// The same confirmed action as `pusher variant.unschedule`: nothing is cancelled until the owner confirms.
+fn unschedule(ctx: &Ctx, step: i64, a: &Value) -> Out {
     let id = arg_int(a, "variant_id")?;
     mine(&ctx.store, ctx.ws, Owned::Variant, id, "There is no such variant.")?;
-    let st = lock(&ctx.store);
-    let v = st.get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?;
-    let slot = v.slot_id.ok_or("This variant is not scheduled.")?;
-    st.transition_slot(slot, SlotState::Cancelled, Some("Unscheduled by the owner."))?;
-    st.sync_variants_from_slots().map_err(|e| e.to_string())?;
-    Ok((Some("Unscheduled".into()), json!({"variant_id": id, "slot_id": slot})))
+    let slot = lock(&ctx.store).get_variant(id).map_err(|e| e.to_string())?.ok_or("There is no such variant.")?.slot_id;
+    slot.ok_or("This variant is not scheduled.")?;
+    crate::agent_commands::run(ctx, step, &json!({"command": "variant.unschedule", "args": {"id": id}}))
 }
 
 fn add_account(ctx: &Ctx, a: &Value) -> Out {

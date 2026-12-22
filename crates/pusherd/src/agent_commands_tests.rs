@@ -878,3 +878,94 @@ fn the_carousel_needs_the_photo_address_then_the_owners_confirmation_to_post() {
     let (_, st) = chat(&e, "como va el post de tiktok", Plan::new(done_after(1, vec![pusher("publish.photos_status", json!({"job": job}))])));
     assert_eq!(st[0]["data"]["result"]["state"], "done");
 }
+
+// ------------------------------------------------------------ L15 probes --
+
+#[test]
+fn still_html_that_hides_a_file_url_is_refused_and_normal_pages_still_render() {
+    let e = env();
+    ffmpeg_image(&e.lib.join("a.jpg"), 40, 40);
+    let lib = e.lib.display();
+    let hidden = [
+        "<img src=\"fi\nle:///etc/passwd\">",
+        "<img src=\"fi\tle:///etc/passwd\">",
+        "<img src=\"fi\rle:///etc/passwd\">",
+        "<img src=\"&#102;ile:///etc/passwd\">",
+        "<img src=\"&#x66;ile:///etc/passwd\">",
+        "<img src=\"&#X46;ILE:///etc/passwd\">",
+        "<img src=\"file&colon;///etc/passwd\">",
+        "<img src=\"file&colon;&sol;&sol;&sol;etc&sol;passwd\">",
+        "<img src=\"fi&Tab;le:///etc/passwd\">",
+        "<img src=\"fi&NewLine;le:///etc/passwd\">",
+        "<img src=\"fi&#10;le:///etc/passwd\">",
+        "<div style=\"background:url(\\66 ile:///etc/passwd)\"></div>",
+        "<div style=\"background:url(\\000066ile:///etc/passwd)\"></div>",
+        "<div style=\"background:url(file\\:///etc/passwd)\"></div>",
+        "<div style=\"background:url('f\\69le:///etc/passwd')\"></div>",
+        "<img src=\"&#47;etc&#47;passwd\">",
+    ];
+    let one = |html: &str| pusher("still.render", json!({"html": html, "folder": "out", "format": "png", "size": "100x100"}));
+    let mut calls: Vec<_> = hidden.iter().map(|h| one(h)).collect();
+    calls.push(pusher("photo_template.create", json!({"name": "H", "count": 1, "photos": ["a.jpg"], "html": "<img src=\"fi\nle:///etc/passwd\">{{photo1}}"})));
+    calls.push(pusher("photo_template.create", json!({"name": "H2", "count": 1, "photos": ["a.jpg"], "html": "<img src=\"&#102;ile:///etc/passwd\">{{photo1}}"})));
+    calls.push(pusher("photo_template.create", json!({"name": "H3", "count": 1, "photos": ["a.jpg"], "html": "<div style=\"background:url(\\66 ile:///etc/passwd)\"></div>{{photo1}}"})));
+    let n = calls.len();
+    let mut seen = 0;
+    while !calls.is_empty() {
+        let rest = calls.split_off(calls.len().min(8));
+        let (_, st) = chat(&e, "foto", Plan::new(done_after(1, std::mem::replace(&mut calls, rest))));
+        for s in &st {
+            assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("media library"), "case {seen}: {s}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, n);
+    assert!(e.engine.pages.lock().unwrap().is_empty(), "no page reached the engine");
+    // Normal pages still render.
+    let plan = Plan::new(done_after(1, vec![
+        one("<h1>Hola &amp; adiós &#233; &quot;x&quot;</h1>"),
+        one(&format!("<img src=\"{lib}/a.jpg\"><img src=\"https://example.com/x.png\"><div style=\"background:url(data:image/png;base64,AAAA)\"></div>")),
+        one("<img src=\"{{photo1}}\"><a href=\"#top\">x</a><img src=\"img/relative.png\">"),
+    ]));
+    let (_, st) = chat(&e, "foto", plan);
+    assert!(st.iter().all(|s| s["status"] == "done"), "{st:#?}");
+    assert_eq!(e.engine.pages.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn the_dedicated_unschedule_waits_for_the_owners_confirmation() {
+    use pusher_core::slots::SlotState;
+    let e = env();
+    std::fs::write(e.lib.join("m.png"), b"png").unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "T", "", &[e.lib.join("m.png").to_string_lossy().into_owned()], 1).unwrap();
+    let v = lock(&e.store).add_variants(t, &[("V".into(), json!({"hook": "h", "beats": ["a"], "media": []}))], 1).unwrap()[0];
+    lock(&e.store).set_variant_status(v, "approved").unwrap();
+    let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, a).unwrap();
+    let done = flow::schedule_variant(&e.store, DEFAULT_WORKSPACE, v, a, crate::scheduler::unix_now() + 86_400, 9, None, crate::scheduler::unix_now()).unwrap();
+    let slot = done["slot_id"].as_i64().unwrap();
+    let state = || lock(&e.store).get_slot(slot).unwrap().unwrap().state;
+    assert_ne!(state(), SlotState::Cancelled);
+    let (_, st) = chat(&e, "desprograma", Plan::new(done_after(1, vec![("unschedule", json!({"variant_id": v}))])));
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting", "{st:#?}");
+    assert_ne!(state(), SlotState::Cancelled, "nothing is cancelled before the owner confirms");
+    let id = pending_id(&st[0]);
+    assert_eq!(confirm(&e, &id).unwrap()["state"], "confirmed");
+    assert_eq!(state(), SlotState::Cancelled);
+}
+
+#[test]
+fn padded_confirm_names_are_refused_and_an_empty_auto_publish_asks_nothing() {
+    let e = env();
+    let (_, st) = chat(&e, "confirma", Plan::new(done_after(1, vec![
+        pusher(" agent.confirm ", json!({"id": "x"})),
+        pusher("agent.confirm\n", json!({"id": "x"})),
+        pusher("\tagent.cancel", json!({"id": "x"})),
+        pusher("variant.schedule", json!({"id": 1, "account_id": 1, "at": 1, "local_hour": 10, "auto_publish": {}})),
+    ])));
+    for s in &st[..3] {
+        assert!(s["status"] == "failed" && s["detail"].as_str().unwrap().contains("is not available to the agent"), "{s}");
+    }
+    assert_eq!(st[3]["status"], "failed", "{}", st[3]);
+    assert!(st[3]["data"].get("pending").is_none(), "{}", st[3]);
+}

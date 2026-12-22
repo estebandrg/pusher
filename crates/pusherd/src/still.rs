@@ -550,15 +550,106 @@ pub(crate) fn render_variants(store: &Shared, engine: &dyn Engine, library: &Pat
 
 // -------------------------------------------------------- page references --
 
+/// The page as a browser would read its text: HTML character references (decimal, hex and the named
+/// ones that stand for ASCII) and CSS escapes (`\66 `, `\000066`, `\:`) decoded. Done twice so a
+/// reference hidden behind another one is found too.
+fn normalize(html: &str) -> String {
+    let mut s = html.to_owned();
+    for _ in 0..2 {
+        s = css_unescape(&decode_entities(&s));
+    }
+    s
+}
+
+fn named_entity(name: &str) -> Option<char> {
+    Some(match name {
+        "colon" => ':', "sol" => '/', "bsol" => '\\', "Tab" => '\t', "NewLine" => '\n', "period" => '.', "comma" => ',', "semi" => ';',
+        "lpar" => '(', "rpar" => ')', "quot" | "QUOT" => '"', "amp" | "AMP" => '&', "lt" | "LT" => '<', "gt" | "GT" => '>', "apos" => '\'',
+        "lowbar" | "UnderBar" => '_', "hyphen" | "dash" => '-', "excl" => '!', "num" => '#', "dollar" => '$', "percnt" => '%', "ast" | "midast" => '*',
+        "plus" => '+', "equals" => '=', "quest" => '?', "commat" => '@', "lsqb" | "lbrack" => '[', "rsqb" | "rbrack" => ']', "Hat" => '^',
+        "grave" | "DiacriticalGrave" => '`', "lcub" | "lbrace" => '{', "rcub" | "rbrace" => '}', "vert" | "verbar" | "VerticalLine" => '|',
+        "nbsp" | "NonBreakingSpace" => ' ',
+        _ => return None,
+    })
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let (decoded, used) = if let Some(num) = tail.strip_prefix('#') {
+            let hex = num.starts_with(['x', 'X']);
+            let digits = if hex { &num[1..] } else { num };
+            let n = digits.find(|c: char| !c.is_digit(if hex { 16 } else { 10 })).unwrap_or(digits.len());
+            let value = u32::from_str_radix(&digits[..n.min(8)], if hex { 16 } else { 10 }).ok().and_then(char::from_u32);
+            let semi = usize::from(digits[n..].starts_with(';'));
+            (value.filter(|_| n > 0), 1 + usize::from(hex) + n + semi)
+        } else {
+            let n = tail.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(tail.len());
+            if tail[n..].starts_with(';') { (named_entity(&tail[..n]), n + 1) } else { (None, 0) }
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[used..];
+            }
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn css_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) {
+            hex.extend(chars.next());
+        }
+        if hex.is_empty() {
+            match chars.next() {
+                Some('\n') | None => {}
+                Some(other) => out.push(other),
+            }
+        } else {
+            if chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')) {
+                chars.next();
+            }
+            out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+        }
+    }
+    out
+}
+
 /// What a page may read from this computer: its own library photos, and nothing else. The owner's
 /// files are reached through the `{{photoN}}` placeholders; a model's page cannot name `file:` URLs,
 /// absolute paths outside the library, or climb out of its folder with `..`.
 pub(crate) fn check_page_references(html: &str, library: &Path) -> Result<(), String> {
     let refuse = |what: &str| Err(format!("The page reads {what}, which is not in the media library. Use library photos through the {{{{photo1}}}} placeholders, or https addresses."));
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("file:") || lower.contains("file&") {
+    if html.to_ascii_lowercase().contains("file&") {
         return refuse("a local file (file:)");
     }
+    // What a browser would read: character references and CSS escapes decoded.
+    let decoded = normalize(html);
+    // Browsers drop tabs, newlines and other control characters inside a URL, so `fi<TAB>le:` is `file:`.
+    let squeezed: String = decoded.chars().filter(|c| !c.is_ascii_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    if squeezed.contains("file:") {
+        return refuse("a local file (file:)");
+    }
+    // For the address checks, control characters become spaces so that attribute boundaries survive.
+    let html: &str = &decoded.chars().map(|c| if c.is_ascii_control() { ' ' } else { c }).collect::<String>();
+    let lower = html.to_ascii_lowercase();
     let lib = fs::canonicalize(library).unwrap_or_else(|_| library.to_path_buf());
     let mut found: Vec<&str> = Vec::new();
     // url( … ) and @import
