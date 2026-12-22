@@ -19,7 +19,7 @@ mod workspaces;
 pub use workspaces::{DEFAULT as DEFAULT_WORKSPACE, Owned, Workspace};
 pub use accounts::Account;
 pub use campaigns::{Campaign, Occurrence};
-pub use experiments::{Arm, ExpPost, Experiment};
+pub use experiments::{Arm, ExpPost, Experiment, NO_DRAFT as NO_DRAFT_FOR_EXPERIMENT};
 pub use metrics::{MeasuredPost, Snapshot};
 pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, Variant};
@@ -282,6 +282,9 @@ impl Store {
         let slot = self.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
         if !matches!(slot.state, SlotState::Planned | SlotState::Ready) {
             return Err(format!("Automatic publishing can only change while the slot is planned or ready; this one is {}.", slot.state.as_str()));
+        }
+        if auto.is_some_and(|a| crate::flow::post_mode(a) == crate::publish::PostMode::Draft) && self.slot_in_experiment(id).map_err(|e| e.to_string())? {
+            return Err(experiments::NO_DRAFT.into());
         }
         let text = auto.map(|v| v.to_string());
         self.conn

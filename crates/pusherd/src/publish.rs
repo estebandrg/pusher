@@ -118,6 +118,9 @@ pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMod
         let account = s.account_for_slot(slot_id, &slot.account)?.ok_or_else(|| format!("{} is not a registered account.", slot.account))?;
         (slot, account)
     };
+    if mode == PostMode::Draft && lock(store).slot_in_experiment(slot_id).map_err(|e| e.to_string())? {
+        return Err(crate::store::NO_DRAFT_FOR_EXPERIMENT.into());
+    }
     // A video already in the owner's inbox may be sent again or posted directly; a posted one is done.
     if !matches!(slot.state, SlotState::Ready | SlotState::SentToInbox) {
         return Err(format!("Only a rendered video can be published. This one is {}.", slot.state.as_str()));

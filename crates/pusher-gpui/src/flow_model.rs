@@ -266,7 +266,7 @@ pub fn variant_phase(v: &VariantView) -> (&'static str, u32) {
     if let Some(p) = &v.publish {
         match p.status.as_str() {
             "preparing" | "uploading" | "processing" => return ("publishing", PEACH),
-            "failed" if v.status == "ready" => return ("publish failed", ACCENT_STRONG),
+            "failed" if matches!(v.status.as_str(), "ready" | "sent_to_inbox") => return ("publish failed", ACCENT_STRONG),
             _ => {}
         }
     }
@@ -1196,6 +1196,11 @@ mod tests {
             "publish": {"status": "complete", "error": null, "retry": false, "privacy": "SELF_ONLY", "mode": "draft"}}]}));
         assert_eq!(v[0].publish.as_ref().map(|p| p.mode.as_str()), Some("draft"));
         assert_eq!(variant_phase(&v[0]).0, "in TikTok inbox");
+        // A failed resend or direct attempt on the draft says so, like for a ready video; a draft never shows "publishing" wrongly.
+        let failed = PublishInfo { status: "failed".into(), error: Some("TikTok refused".into()), retry: true, mode: "draft".into() };
+        assert_eq!(variant_phase(&variant_with("sent_to_inbox", Some(slot_info("sent_to_inbox", true)), Some(failed))).0, "publish failed");
+        let sending = PublishInfo { status: "uploading".into(), error: None, retry: false, mode: "draft".into() };
+        assert_eq!(variant_phase(&variant_with("sent_to_inbox", Some(slot_info("sent_to_inbox", true)), Some(sending))).0, "publishing");
         assert_eq!(parse_variants(&json!({"variants": [{"id": 1, "template_id": 1, "publish": {"status": "failed"}}]}))[0].publish.as_ref().map(|p| p.mode.as_str()), Some("direct"), "an older daemon sends no mode: it was a direct post");
         // The video is still there to publish for real, or to send again.
         assert_eq!(publish_blocker(&v[0], true, true), None);

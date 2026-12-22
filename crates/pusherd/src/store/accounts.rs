@@ -210,10 +210,11 @@ impl Store {
         }
     }
 
-    /// Slots of this account (by id, or by handle when made without one) that are still going to happen.
+    /// Slots of this account (by id, or by handle when made without one) that are still going to happen
+    /// or sit in the owner's TikTok inbox as a draft that can be sent again.
     pub fn open_slots_for_account(&self, a: &Account) -> rusqlite::Result<i64> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM slots WHERE (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready')",
+            "SELECT COUNT(*) FROM slots WHERE (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready','sent_to_inbox')",
             params![a.id, a.handle],
             |r| r.get(0),
         )
@@ -222,7 +223,7 @@ impl Store {
     /// Like `open_slots_for_account`, only the slots of one workspace.
     pub fn open_slots_for_account_in(&self, workspace: i64, a: &Account) -> rusqlite::Result<i64> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM slots WHERE workspace_id = ?3 AND (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready')",
+            "SELECT COUNT(*) FROM slots WHERE workspace_id = ?3 AND (account_id = ?1 OR (account_id IS NULL AND account = ?2)) AND state IN ('planned','creating','ready','sent_to_inbox')",
             params![a.id, a.handle, workspace],
             |r| r.get(0),
         )
@@ -244,7 +245,7 @@ impl Store {
     #[allow(dead_code)]
     pub fn open_slots_for(&self, handle: &str) -> rusqlite::Result<i64> {
         self.conn.query_row(
-            "SELECT COUNT(*) FROM slots WHERE account = ?1 AND state IN ('planned','creating','ready')",
+            "SELECT COUNT(*) FROM slots WHERE account = ?1 AND state IN ('planned','creating','ready','sent_to_inbox')",
             [handle],
             |r| r.get(0),
         )
@@ -402,6 +403,21 @@ mod tests {
         assert_eq!(s.get_account(3).unwrap().unwrap().network, "tiktok");
         s.add_account_on("instagram", "@a", "", 0, 2).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_draft_waiting_in_the_inbox_still_keeps_the_account_and_a_posted_one_does_not() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.add_account("@a", "", 0, 1).unwrap();
+        s.conn.execute("INSERT INTO slots (account, at, local_hour, title, project_dir, output, state) VALUES ('@a', 1, 1, 't', '/p', '/o', 'sent_to_inbox')", []).unwrap();
+        let account = s.get_account(a).unwrap().unwrap();
+        assert_eq!(s.open_slots_for_account(&account).unwrap(), 1);
+        assert_eq!(s.open_slots_for_account_in(crate::store::DEFAULT_WORKSPACE, &account).unwrap(), 1);
+        assert_eq!(s.open_slots_for("@a").unwrap(), 1);
+        assert!(s.remove_account(a).unwrap_err().contains("1 planned slot"), "a resendable draft keeps the account");
+        assert!(s.get_account(a).unwrap().is_some());
+        s.conn.execute("UPDATE slots SET state = 'published'", []).unwrap();
+        s.remove_account(a).unwrap();
     }
 
     #[test]

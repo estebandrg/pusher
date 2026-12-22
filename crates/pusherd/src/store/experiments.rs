@@ -44,6 +44,9 @@ pub struct Arm {
     pub variant_ids: Vec<i64>,
 }
 
+/// Why an experiment's post is never sent as a draft.
+pub const NO_DRAFT: &str = "Experiment posts must be published directly so they can be measured.";
+
 /// An experiment as stored. Lists are kept as JSON text in the table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Experiment {
@@ -154,6 +157,11 @@ impl Store {
     pub fn set_experiment_cancelled(&self, id: i64, now: i64) -> rusqlite::Result<()> {
         self.conn.execute("UPDATE experiments SET cancelled_at = COALESCE(cancelled_at, ?2) WHERE id = ?1", params![id, now])?;
         Ok(())
+    }
+
+    /// Whether the slot is one of an experiment's posts (those are measured, so they cannot be drafts).
+    pub fn slot_in_experiment(&self, slot: i64) -> rusqlite::Result<bool> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM experiment_posts WHERE slot_id = ?1)", [slot], |r| r.get(0))
     }
 
     /// Remember a variants job started by `experiment.promote`.
