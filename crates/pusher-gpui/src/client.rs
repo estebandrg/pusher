@@ -223,7 +223,7 @@ mod workspace_tests {
                         "chat.agent", "agent.get", "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check"] {
             assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
         }
-        for command in ["models.get", "models.set", "usage.get", "workspace.list", "account.link_start"] {
+        for command in ["models.get", "models.set", "models.set_key", "models.clear_key", "usage.get", "workspace.list", "account.link_start"] {
             assert_eq!(workspace_body(7, command, &json!({})), json!({}));
         }
     }

@@ -17,20 +17,30 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum Provider {
     Claude,
     Opencode,
+    /// HTTP, not a CLI: only the photos-creator role uses it.
+    Openai,
 }
 
 impl Provider {
+    /// The providers that run as a CLI. `Openai` is not one of them.
     pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Opencode];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
             Provider::Opencode => "opencode",
+            Provider::Openai => "openai",
         }
     }
 
+    /// Any provider by name, the HTTP one included.
     pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.as_str() == s)
+        Self::ALL.into_iter().chain([Provider::Openai]).find(|p| p.as_str() == s)
+    }
+
+    /// Whether the provider is run as a subprocess.
+    pub fn is_cli(self) -> bool {
+        self != Provider::Openai
     }
 
     /// The executable name looked up on `PATH`.
@@ -53,16 +63,18 @@ pub enum Role {
     TemplateAnalyst,
     VariantWriter,
     Planner,
+    PhotosCreator,
 }
 
 impl Role {
-    pub const ALL: [Role; 3] = [Role::TemplateAnalyst, Role::VariantWriter, Role::Planner];
+    pub const ALL: [Role; 4] = [Role::TemplateAnalyst, Role::VariantWriter, Role::Planner, Role::PhotosCreator];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Role::TemplateAnalyst => "template_analyst",
             Role::VariantWriter => "variant_writer",
             Role::Planner => "planner",
+            Role::PhotosCreator => "photos-creator",
         }
     }
 
@@ -71,6 +83,7 @@ impl Role {
             Role::TemplateAnalyst => "Template analyst",
             Role::VariantWriter => "Variant writer",
             Role::Planner => "Planner",
+            Role::PhotosCreator => "Photos creator",
         }
     }
 
@@ -84,6 +97,33 @@ pub struct Assignment {
     pub role: Role,
     pub provider: Provider,
     pub model: String,
+}
+
+/// OpenAI image model ids start with this.
+pub const IMAGE_MODEL_PREFIX: &str = "gpt-image-";
+/// Image models worth suggesting (gpt-image-1 is shut down).
+pub const IMAGE_MODELS: [&str; 2] = ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"];
+
+/// Whether the role is done over HTTP rather than by a model CLI.
+pub fn role_is_http(role: Role) -> bool {
+    role == Role::PhotosCreator
+}
+
+/// Check a role/provider/model choice: the photos-creator takes only OpenAI
+/// image models; every other role takes only CLI providers.
+pub fn valid_assignment(role: Role, provider: Provider, model: &str) -> Result<(), String> {
+    valid_model(model)?;
+    if role_is_http(role) {
+        if provider != Provider::Openai {
+            return Err("The Photos creator uses OpenAI: choose the openai provider.".into());
+        }
+        if !model.starts_with(IMAGE_MODEL_PREFIX) {
+            return Err(format!("The Photos creator needs an OpenAI image model (an id starting {IMAGE_MODEL_PREFIX}), for example {}.", IMAGE_MODELS[0]));
+        }
+    } else if !provider.is_cli() {
+        return Err("OpenAI is only for the Photos creator; choose claude or opencode for this role.".into());
+    }
+    Ok(())
 }
 
 /// A model id is passed as one argument; keep it to characters real ids use.
@@ -112,6 +152,9 @@ pub struct Request {
 impl Request {
     pub fn new(provider: Provider, model: &str, prompt: &str, schema: Option<Value>) -> Result<Self, String> {
         valid_model(model)?;
+        if !provider.is_cli() {
+            return Err("This provider is not a CLI: it cannot run a prompt.".into());
+        }
         if prompt.trim().is_empty() {
             return Err("The prompt is empty.".into());
         }
@@ -144,7 +187,12 @@ impl Request {
                 a.push(self.model.clone());
                 a
             }
+            // `Request::new` refuses it; nothing here ever runs it.
+            Provider::Openai => Vec::new(),
         };
+        if argv.is_empty() {
+            return argv;
+        }
         let prompt = match (self.provider, &self.schema) {
             // opencode has no schema flag: ask for it, then check the shape here.
             (Provider::Opencode, Some(schema)) => format!(
@@ -419,6 +467,7 @@ pub fn parse(provider: Provider, stdout: &str, schema: Option<&Value>) -> Result
     match provider {
         Provider::Claude => parse_claude(stdout, schema),
         Provider::Opencode => parse_opencode(stdout, schema),
+        Provider::Openai => Err(ModelError::Failed("OpenAI is not a CLI provider.".into())),
     }
 }
 
@@ -462,6 +511,32 @@ mod tests {
         }
         assert!(Request::new(Provider::Claude, "haiku", "  ", None).is_err());
         assert!(Request::new(Provider::Claude, "haiku", &"x".repeat(MAX_PROMPT_BYTES + 1), None).is_err());
+    }
+
+    #[test]
+    fn photos_creator_is_an_openai_http_role_and_existing_roles_are_unchanged() {
+        assert_eq!(Role::parse("photos-creator"), Some(Role::PhotosCreator));
+        assert_eq!(Role::PhotosCreator.label(), "Photos creator");
+        let old: Vec<_> = Role::ALL[..3].iter().map(|r| (r.as_str(), r.label())).collect();
+        assert_eq!(old, [("template_analyst", "Template analyst"), ("variant_writer", "Variant writer"), ("planner", "Planner")]);
+        assert_eq!(Provider::ALL, [Provider::Claude, Provider::Opencode]);
+        assert_eq!(Provider::parse("openai"), Some(Provider::Openai));
+        assert!(!Provider::Openai.is_cli() && Provider::Claude.is_cli());
+        // No CLI request is ever built for it.
+        assert!(Request::new(Provider::Openai, "gpt-image-2.6-flare", "draw", None).is_err());
+        assert!(parse(Provider::Openai, "{}", None).is_err());
+    }
+
+    #[test]
+    fn assignments_follow_the_role_rules() {
+        for m in IMAGE_MODELS.into_iter().chain(["gpt-image-9"]) {
+            assert!(valid_assignment(Role::PhotosCreator, Provider::Openai, m).is_ok(), "{m}");
+        }
+        assert!(valid_assignment(Role::PhotosCreator, Provider::Openai, "gpt-5").unwrap_err().contains("image model"));
+        assert!(valid_assignment(Role::PhotosCreator, Provider::Claude, "gpt-image-2.6-flare").unwrap_err().contains("openai"));
+        assert!(valid_assignment(Role::Planner, Provider::Openai, "gpt-image-2.6-flare").is_err());
+        assert!(valid_assignment(Role::Planner, Provider::Claude, "sonnet").is_ok());
+        assert!(valid_assignment(Role::VariantWriter, Provider::Opencode, "opencode/x").is_ok());
     }
 
     #[test]

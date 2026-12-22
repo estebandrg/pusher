@@ -554,9 +554,9 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 
 /// `None` when `name` is not a flow command.
 pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Option<Result<Value, String>> {
-    const OURS: [&str; 61] = [
+    const OURS: [&str; 63] = [
         "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
-        "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
+        "models.get", "models.set", "models.set_key", "models.clear_key", "models.test", "models.suggest", "template.create", "template.list", "template.get",
         "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
         "account.add", "account.list", "account.update", "account.remove", "account.set_oauth", "account.clear_oauth", "board.get", "usage.daily",
         "account.link_start", "account.link_status", "account.link_cancel", "account.unlink", "account.refresh_profile",
@@ -650,6 +650,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                     "roles": Role::ALL.iter().map(|r| json!({"role": r.as_str(), "label": r.label()})).collect::<Vec<_>>(),
                     "providers": Provider::ALL.iter().map(|p| json!({"provider": p.as_str(), "installed": on_path(p.program())})).collect::<Vec<_>>(),
                     "assignments": assigned.iter().map(|a| json!({"role": a.role.as_str(), "provider": a.provider.as_str(), "model": a.model})).collect::<Vec<_>>(),
+                    // Whether a key is saved, never the key.
+                    "has_key": {"openai": data_dir().map(|d| crate::openai::has_key(&d)).unwrap_or(false)},
+                    "image_models": models::IMAGE_MODELS,
                 }))
             }
             "models.set" => {
@@ -657,14 +660,29 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let role = Role::parse(text(o, "role")?).ok_or("unknown role")?;
                 let provider = Provider::parse(text(o, "provider")?).ok_or("unknown provider")?;
                 let model = text(o, "model")?.trim().to_owned();
-                models::valid_model(&model)?;
+                models::valid_assignment(role, provider, &model)?;
                 lock(store).set_assignment(&Assignment { role, provider, model }).map_err(|e| e.to_string())?;
                 Ok(json!({}))
+            }
+            "models.set_key" => {
+                only(o, &["provider", "key"])?;
+                if text(o, "provider")? != "openai" {
+                    return Err("Only the openai provider takes an API key.".into());
+                }
+                crate::openai::set_key(&data_dir()?, text(o, "key")?).map(|()| json!({"has_key": true}))
+            }
+            "models.clear_key" => {
+                only(o, &["provider"])?;
+                if text(o, "provider")? != "openai" {
+                    return Err("Only the openai provider takes an API key.".into());
+                }
+                crate::openai::clear_key(&data_dir()?).map(|()| json!({"has_key": false}))
             }
             "models.suggest" => {
                 only(o, &["provider"])?;
                 match Provider::parse(text(o, "provider")?).ok_or("unknown provider")? {
                     Provider::Claude => Ok(json!({"models": ["haiku", "sonnet", "opus"]})),
+                    Provider::Openai => Ok(json!({"models": models::IMAGE_MODELS})),
                     Provider::Opencode => {
                         let raw = crate::runner::run_argv(&["opencode".into(), "models".into()], std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?;
                         let list: Vec<&str> = raw.stdout.lines().map(str::trim).filter(|l| models::valid_model(l).is_ok()).take(300).collect();
@@ -675,6 +693,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "models.test" => {
                 only(o, &["provider", "model"])?;
                 let provider = Provider::parse(text(o, "provider")?).ok_or("unknown provider")?;
+                if !provider.is_cli() {
+                    return Err("OpenAI is not a model CLI; the Photos creator is checked when it makes photos.".into());
+                }
                 let model = text(o, "model")?.trim().to_owned();
                 models::valid_model(&model)?;
                 let a = Assignment { role: Role::Planner, provider, model };
@@ -1077,7 +1098,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &[])?;
                 let jobs = lock(store).board_jobs(ws, 80).map_err(|e| e.to_string())?;
                 let one = |j: &crate::store::BoardJob| json!({"id": j.id, "kind": j.kind, "state": j.state, "error": j.error, "provider": j.provider, "model": j.model, "label": j.label, "created_at": j.created_at, "updated_at": j.updated_at});
-                let mut columns: Vec<Value> = Role::ALL.iter().map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
+                let mut columns: Vec<Value> = Role::ALL.iter().filter(|r| !models::role_is_http(**r)).map(|r| r.as_str()).chain(["connection_test"]).map(|role| {
                     let mine: Vec<&crate::store::BoardJob> = jobs.iter().filter(|j| j.role.as_deref() == Some(role)).collect();
                     let (active, rest): (Vec<_>, Vec<_>) = mine.into_iter().partition(|j| j.state == "queued" || j.state == "running");
                     json!({"role": role, "active": active.into_iter().map(one).collect::<Vec<_>>(), "recent": rest.into_iter().take(4).map(one).collect::<Vec<_>>()})
@@ -1256,6 +1277,7 @@ mod tests {
 
     #[test]
     fn model_settings_are_validated_and_listed_with_the_installed_state() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let s = store();
         let fake = Fake::new(vec![]);
         assert!(call(&s, &fake, "models.set", json!({"role": "planner", "provider": "gpt", "model": "x"})).is_err());
@@ -1266,9 +1288,45 @@ mod tests {
         call(&s, &fake, "models.set", json!({"role": "planner", "provider": "opencode", "model": "opencode/x"})).unwrap();
         let got = call(&s, &fake, "models.get", json!({})).unwrap();
         assert_eq!(got["assignments"], json!([{"role": "planner", "provider": "opencode", "model": "opencode/x"}]));
-        assert_eq!(got["roles"].as_array().unwrap().len(), 3);
+        assert_eq!(got["roles"].as_array().unwrap().len(), 4);
         assert!(got["providers"][0]["installed"].is_boolean());
         assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "claude"})).unwrap()["models"], json!(["haiku", "sonnet", "opus"]));
+    }
+
+    #[test]
+    fn the_photos_creator_takes_only_openai_image_models_and_the_key_is_never_returned() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pusher-photos-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_data_dir(dir.clone());
+        let s = store();
+        let fake = Fake::new(vec![]);
+        let set = |role: &str, provider: &str, model: &str| call(&s, &fake, "models.set", json!({"role": role, "provider": provider, "model": model}));
+        assert!(set("photos-creator", "claude", "gpt-image-2.6-flare").unwrap_err().contains("openai"));
+        assert!(set("photos-creator", "openai", "gpt-5").unwrap_err().contains("image model"));
+        assert!(set("planner", "openai", "gpt-image-2.6-flare").is_err(), "other roles stay on the CLIs");
+        assert!(call(&s, &fake, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().is_empty(), "refused choices store nothing");
+        set("photos-creator", "openai", "gpt-image-2.6-sunburst").unwrap();
+        set("planner", "claude", "haiku").unwrap();
+        let got = call(&s, &fake, "models.get", json!({})).unwrap();
+        assert!(got["roles"].as_array().unwrap().iter().any(|r| r["role"] == "photos-creator" && r["label"] == "Photos creator"));
+        assert!(got["assignments"].as_array().unwrap().contains(&json!({"role": "photos-creator", "provider": "openai", "model": "gpt-image-2.6-sunburst"})));
+        assert_eq!(got["has_key"]["openai"], false);
+        assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "openai"})).unwrap()["models"], json!(["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]));
+        assert!(call(&s, &fake, "models.test", json!({"provider": "openai", "model": "gpt-image-2.6-flare"})).is_err(), "no CLI is ever run for openai");
+
+        assert!(call(&s, &fake, "models.set_key", json!({"provider": "claude", "key": "sk-x"})).is_err());
+        assert!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "a b"})).is_err());
+        assert_eq!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "sk-live-SECRET"})).unwrap(), json!({"has_key": true}));
+        let got = call(&s, &fake, "models.get", json!({})).unwrap();
+        assert_eq!(got["has_key"]["openai"], true);
+        assert!(!got.to_string().contains("SECRET"), "the key is never returned");
+        assert_eq!(std::fs::metadata(dir.join("openai/key")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(call(&s, &fake, "models.clear_key", json!({"provider": "openai"})).unwrap(), json!({"has_key": false}));
+        assert_eq!(call(&s, &fake, "models.get", json!({})).unwrap()["has_key"]["openai"], false);
+        assert!(call(&s, &fake, "models.set_key", json!({"provider": "openai", "key": "k", "extra": 1})).unwrap_err().contains("unknown field"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
