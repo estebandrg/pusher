@@ -44,6 +44,8 @@ pub struct VariantView {
     pub caption: String,
     pub media: Vec<String>,
     pub status: String,
+    /// One line about the variant's voice, music, effects and captions; empty when it has none.
+    pub audio: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +97,23 @@ pub fn parse_templates(reply: &Value) -> Vec<TemplateView> {
     }).collect()
 }
 
+/// "Voice: hola.mp3 · Music: bed.mp3 · 1 effect · Captions" from a variant's `audio` settings (empty for none).
+pub fn audio_summary(audio: &Value) -> String {
+    let name = |v: &Value| v["file"].as_str().map(|f| f.rsplit('/').next().unwrap_or(f).to_owned());
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(name(&audio["voice"]).map(|n| format!("Voice: {n}")));
+    parts.extend(name(&audio["music"]).map(|n| format!("Music: {n}")));
+    match audio["sfx"].as_array().map_or(0, Vec::len) {
+        0 => {}
+        1 => parts.push("1 effect".into()),
+        n => parts.push(format!("{n} effects")),
+    }
+    if audio["captions"].as_bool().unwrap_or(false) {
+        parts.push("Captions".into());
+    }
+    parts.join(" · ")
+}
+
 pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
     reply["variants"].as_array().into_iter().flatten().filter_map(|v| {
         let brief = v.get("brief").cloned().unwrap_or(Value::Null);
@@ -108,6 +127,7 @@ pub fn parse_variants(reply: &Value) -> Vec<VariantView> {
             caption: text(&brief, "caption"),
             media: strings(&brief, "media"),
             status: text(v, "status"),
+            audio: audio_summary(&v["audio"]),
             slot_id: v.get("slot_id").and_then(Value::as_i64),
             slot: v.get("slot").filter(|s| !s.is_null()).map(|s| SlotInfo {
                 state: text(s, "state"),
@@ -892,6 +912,17 @@ pub fn agent_model() -> AgentModel {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_variants_audio_settings_become_one_line_and_none_is_empty() {
+        let full = json!({"voice": {"file": "voiceovers/hola.mp3", "words_file": "voiceovers/hola.words.json"}, "music": {"file": "lofi/bed.mp3", "volume": 0.3},
+            "sfx": [{"file": "fx/a.wav", "at": 2.0, "volume": 1.0}, {"file": "fx/b.wav", "at": 3.0, "volume": 1.0}], "captions": true});
+        assert_eq!(audio_summary(&full), "Voice: hola.mp3 · Music: bed.mp3 · 2 effects · Captions");
+        assert_eq!(audio_summary(&json!({"voice": null, "music": null, "sfx": [{"file": "x.wav"}], "captions": false})), "1 effect");
+        assert_eq!(audio_summary(&Value::Null), "");
+        let v = parse_variants(&json!({"variants": [{"id": 1, "template_id": 1, "audio": full}, {"id": 2, "template_id": 1, "audio": null}]}));
+        assert_eq!((v[0].audio.starts_with("Voice: hola.mp3"), v[1].audio.as_str()), (true, ""));
+    }
+
+    #[test]
     fn the_example_post_time_is_the_next_full_hour_in_the_owners_zone() {
         let tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
         let at = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
@@ -925,7 +956,7 @@ mod tests {
     }
 
     fn variant(template_id: i64, status: &str) -> VariantView {
-        VariantView { metrics: Value::Null, slot_id: None, slot: None, publish: None, id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+        VariantView { metrics: Value::Null, slot_id: None, slot: None, publish: None, id: 1, template_id, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into(), audio: String::new() }
     }
 
     #[test]
@@ -1108,7 +1139,7 @@ mod tests {
     }
 
     fn variant_with(status: &str, slot: Option<SlotInfo>, publish: Option<PublishInfo>) -> VariantView {
-        VariantView { metrics: Value::Null, slot_id: slot.as_ref().map(|_| 1), slot, publish, id: 1, template_id: 1, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into() }
+        VariantView { metrics: Value::Null, slot_id: slot.as_ref().map(|_| 1), slot, publish, id: 1, template_id: 1, title: "v".into(), hook: String::new(), beats: vec![], caption: String::new(), media: vec![], status: status.into(), audio: String::new() }
     }
 
     fn slot_info(state: &str, exists: bool) -> SlotInfo {

@@ -7,16 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// The test base is process-wide: tests that point the client at a fake run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-const KEY: &str = "fish-test-SECRET-123";
-const ID_A: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const KEY: &str = "fish-test-SECRET-123";
+pub(crate) const ID_A: &str = "0123456789abcdef0123456789abcdef";
 const ID_B: &str = "fedcba9876543210fedcba9876543210";
 // "hello" / "world" as base64 stand in for audio bytes.
 const B64_HELLO: &str = "aGVsbG8=";
 const B64_WORLD: &str = "d29ybGQ=";
 
-type Route = (String, u16, &'static str, String);
+pub(crate) type Route = (String, u16, &'static str, String);
 
-struct Fake {
+pub(crate) struct Fake {
     _g: MutexGuard<'static, ()>,
     seen: Arc<Mutex<Vec<String>>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -32,7 +32,7 @@ impl Drop for Fake {
 }
 
 /// A loopback server: each request gets the first route whose text is inside its request line.
-fn fake(routes: Vec<Route>) -> Fake {
+pub(crate) fn fake(routes: Vec<Route>) -> Fake {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = l.local_addr().unwrap().port();
@@ -71,12 +71,12 @@ fn fake(routes: Vec<Route>) -> Fake {
 }
 
 impl Fake {
-    fn requests(&self) -> Vec<String> {
+    pub(crate) fn requests(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
 }
 
-fn dirs() -> (PathBuf, PathBuf) {
+pub(crate) fn dirs() -> (PathBuf, PathBuf) {
     use std::sync::atomic::{AtomicI64, Ordering};
     static N: AtomicI64 = AtomicI64::new(0);
     let root = std::env::temp_dir().join(format!("pusher-fish-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
@@ -86,15 +86,15 @@ fn dirs() -> (PathBuf, PathBuf) {
     (data, lib)
 }
 
-fn cleanup(data: &Path) {
+pub(crate) fn cleanup(data: &Path) {
     let _ = std::fs::remove_dir_all(data.parent().unwrap());
 }
 
-fn voice_item(id: &str, title: &str) -> Value {
+pub(crate) fn voice_item(id: &str, title: &str) -> Value {
     json!({"_id": id, "title": title, "description": "d", "tags": ["calm"], "languages": ["es"], "author": {"nickname": "ana"}, "samples": []})
 }
 
-fn list(items: Vec<Value>) -> String {
+pub(crate) fn list(items: Vec<Value>) -> String {
     json!({"total": items.len(), "has_more": false, "items": items}).to_string()
 }
 
@@ -104,7 +104,7 @@ fn event(seq: u64, offset: f64, audio: &str, duration: f64, words: &[(&str, f64,
     format!("event: audio\ndata: {data}\n\n")
 }
 
-fn two_chunk_stream() -> String {
+pub(crate) fn two_chunk_stream() -> String {
     // seq 0 arrives twice (the later one wins) and seq 1 arrives between them.
     let mut s = event(0, 0.0, "eHh4", 0.5, &[("Hola", 0.0, 0.4)]);
     s += &event(1, 1.0, B64_WORLD, 0.7, &[("adiós", 0.1, 0.6)]);
@@ -113,7 +113,7 @@ fn two_chunk_stream() -> String {
     s
 }
 
-fn tts_route(body: String) -> Route {
+pub(crate) fn tts_route(body: String) -> Route {
     ("POST /v1/tts/stream/with-timestamp".to_owned(), 200, "text/event-stream", body)
 }
 

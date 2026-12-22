@@ -2,7 +2,7 @@
 //! one model request. Commands return a job id at once; the work runs on a
 //! thread and the GUI polls `ai.job`, so no request waits minutes on a socket.
 
-use crate::store::{DEFAULT_WORKSPACE, Owned, Store, Template, UsageEntry, Workspace};
+use crate::store::{DEFAULT_WORKSPACE, Owned, Store, Template, UsageEntry, Variant, Workspace};
 use pusher_core::models::{self, Assignment, ModelError, ModelRunner, Provider, Request, Role, Usage};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -93,14 +93,14 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 47] = [
+const SCOPED: [&str; 50] = [
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
     "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
     "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
     "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
-    "photos.create", "publish.photos", "publish.photos_status",
+    "photos.create", "publish.photos", "publish.photos_status", "variant.get", "variant.set_audio", "variant.voiceover",
 ];
 const SCOPED_PLANS: [&str; 5] = ["plan.get", "plan.accept", "agent.get", "agent.confirm", "agent.cancel"];
 
@@ -434,7 +434,7 @@ fn media_paths(o: &serde_json::Map<String, Value>) -> Result<Vec<String>, String
     }
     Ok(list)
 }
-fn int(o: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
+pub(crate) fn int(o: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
     o.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
 }
 pub(crate) fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
@@ -519,7 +519,12 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         media = template.media.iter().map(std::path::PathBuf::from).collect(); // the model picked none: use the template's own
     }
     let dir = root;
-    let (project, plan) = crate::compose::build_project(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, &crate::compose::probe)?;
+    // A variant with audio settings gets voice, music, effects and captions; one without renders as it always did.
+    let audio_plan = match &variant.audio {
+        Some(settings) => Some(crate::variant_audio::plan_for(&crate::still::workspace_dirs(store, ws)?.0, settings)?),
+        None => None,
+    };
+    let (project, plan) = crate::compose::build_project_with_audio(&dir.join("projects"), id, variant.brief["hook"].as_str().unwrap_or(""), &pick("beats"), &media, audio_plan.as_ref(), &crate::compose::probe)?;
     if let Err(e) = std::fs::create_dir_all(dir.join("renders")) {
         let _ = std::fs::remove_dir_all(&project);
         return Err(e.to_string());
@@ -588,6 +593,17 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
+/// A variant as the app and the agent see it: where it is in its slot and in TikTok, its metrics and its audio settings.
+pub(crate) fn variant_row(st: &Store, v: &Variant) -> Value {
+    let slot = v.slot_id.and_then(|id| st.get_slot(id).ok().flatten());
+    let publish = v.slot_id.and_then(|id| st.latest_publish(id).ok().flatten());
+    json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id,
+           "slot": slot.map(|s| json!({"state": s.state.as_str(), "at": s.at, "account": s.account, "reason": s.reason, "output_exists": s.output.is_file()})),
+           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
+           "metrics": crate::metrics::row_metrics(st, v.slot_id),
+           "audio": v.audio})
+}
+
 fn template_json(t: &Template) -> Value {
     json!({"id": t.id, "name": t.name, "notes": t.notes, "media": t.media, "status": t.status,
            "analysis": t.analysis, "error": t.error, "created_at": t.created_at, "kind": t.kind,
@@ -599,7 +615,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 74] = [
+pub(crate) const OURS: [&str; 77] = [
     "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
     "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
     "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
@@ -611,6 +627,7 @@ pub(crate) const OURS: [&str; 74] = [
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
 "photos.create", "publish.photos", "publish.photos_status", "agent.confirm", "agent.cancel",
+"variant.get", "variant.set_audio", "variant.voiceover",
 ];
 
 /// A `publish.photos` request, every field read with its type checked (a wrong one is an error naming it).
@@ -857,17 +874,10 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &["template_id"])?;
                 let st = lock(store);
                 let list = st.list_variants(ws, o.get("template_id").and_then(Value::as_i64)).map_err(|e| e.to_string())?;
-                let rows = list.iter().map(|v| {
-                    // Where the variant is in its slot and in TikTok, so a card can show it.
-                    let slot = v.slot_id.and_then(|id| st.get_slot(id).ok().flatten());
-                    let publish = v.slot_id.and_then(|id| st.latest_publish(id).ok().flatten());
-                    json!({"id": v.id, "template_id": v.template_id, "title": v.title, "brief": v.brief, "status": v.status, "slot_id": v.slot_id,
-                           "slot": slot.map(|s| json!({"state": s.state.as_str(), "at": s.at, "account": s.account, "reason": s.reason, "output_exists": s.output.is_file()})),
-                           "publish": publish.map(|p| json!({"status": p.status, "error": p.error, "retry": p.retry, "privacy": p.privacy})),
-                           "metrics": crate::metrics::row_metrics(&st, v.slot_id)})
-                }).collect::<Vec<_>>();
+                let rows = list.iter().map(|v| variant_row(&st, v)).collect::<Vec<_>>();
                 Ok(json!({"variants": rows}))
             }
+            "variant.get" | "variant.set_audio" | "variant.voiceover" => crate::variant_audio::command(store, ws, name, o),
             "variant.set_status" => {
                 only(o, &["id", "status"])?;
                 let status = text(o, "status")?;

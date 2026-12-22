@@ -643,4 +643,4 @@ fn command_in(store: &Shared, data: &Path, name: &str, body: &str) -> Result<Val
 
 #[cfg(test)]
 #[path = "fish_tests.rs"]
-mod tests;
+pub(crate) mod tests;

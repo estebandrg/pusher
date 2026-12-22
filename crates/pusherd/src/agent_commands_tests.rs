@@ -996,3 +996,77 @@ fn padded_confirm_names_are_refused_and_an_empty_auto_publish_asks_nothing() {
     assert_eq!(st[3]["status"], "failed", "{}", st[3]);
     assert!(st[3]["data"].get("pending").is_none(), "{}", st[3]);
 }
+
+// ------------------------------------------------------- voice and audio --
+
+/// A variant of a video template in the default workspace, with a hook and two beats.
+fn video_variant(e: &Env) -> i64 {
+    let img = e.lib.join("neon.png");
+    std::fs::write(&img, b"png").unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "Night", "", &[img.to_string_lossy().into_owned()], 1).unwrap();
+    lock(&e.store).add_variants(t, &[("Hola".into(), json!({"hook": "Para de scrollear", "beats": ["Paso uno", "Paso dos"], "media": []}))], 1).unwrap()[0]
+}
+
+#[test]
+fn the_fish_commands_are_allowed_or_denied_by_name_and_the_key_stays_the_owners() {
+    for name in ["voice.search", "voice.get", "voice.create", "fish.status", "variant.get", "variant.set_audio", "variant.voiceover"] {
+        let c = crate::agent_commands::find(name).unwrap_or_else(|| panic!("{name} is not in the catalog"));
+        assert!(!c.confirm, "{name} spends credit but publishes nothing: no click");
+    }
+    assert!(crate::agent_commands::find("voice.create").unwrap().long && crate::agent_commands::find("variant.voiceover").unwrap().long);
+    for name in crate::fish::OURS {
+        assert!(crate::agent_commands::find(name).is_some() || crate::agent_commands::DENIED.iter().any(|(n, _)| *n == name), "{name}");
+    }
+    let e = env();
+    let (_, st) = chat(&e, "guardá esta key", Plan::new(done_after(1, vec![
+        pusher("fish.set_key", json!({"key": "sk-abc"})),
+        pusher("fish.clear_key", json!({})),
+        pusher("fish.set_model", json!({"model": "s1"})),
+    ])));
+    for s in &st {
+        assert_eq!(s["status"], "failed");
+        assert!(s["detail"].as_str().unwrap().contains("is not available to the agent"), "{}", s["detail"]);
+    }
+    assert!(!crate::fish::has_key(&e.base), "nothing was saved");
+    assert_eq!(crate::fish::default_model(&e.base), "s3-pro");
+}
+
+#[test]
+fn voice_music_sfx_and_captions_asked_in_the_chat_become_a_voiceover_and_the_variants_audio_settings() {
+    let e = env();
+    let v = video_variant(&e);
+    crate::fish::set_key(&e.base, crate::fish::tests::KEY).unwrap();
+    for (rel, bytes) in [("lofi/bed.mp3", "x"), ("fx/whoosh.wav", "x")] {
+        std::fs::create_dir_all(e.lib.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(e.lib.join(rel), bytes).unwrap();
+    }
+    let f = crate::fish::tests::fake(vec![
+        ("GET /model?".to_owned(), 200, "application/json", crate::fish::tests::list(vec![crate::fish::tests::voice_item(crate::fish::tests::ID_A, "Ana")])),
+        crate::fish::tests::tts_route(crate::fish::tests::two_chunk_stream()),
+    ]);
+    let plan = Plan::new(done_after(1, vec![
+        pusher("voice.search", json!({"query": "Ana", "language": "es"})),
+        pusher("variant.voiceover", json!({"variant": v, "voice": "Ana", "language": "es"})),
+        pusher("variant.set_audio", json!({"variant": v, "music": {"file": "lofi/bed.mp3", "volume": 0.3}, "sfx": [{"file": "fx/whoosh.wav", "at": 2}], "captions": true})),
+        pusher("variant.get", json!({"id": v})),
+    ]));
+    let (_, st) = chat(&e, "hacé la voz con la voz Ana, música de la carpeta lofi, un whoosh al segundo 2 y subtítulos", plan.clone());
+    assert!(st.iter().all(|s| s["status"] == "done"), "{st:#?}");
+    assert_eq!(st[0]["data"]["result"]["voices"][0]["title"], "Ana");
+    assert_eq!(st[1]["data"]["command"], "variant.voiceover");
+    assert_eq!(st[1]["data"]["result"]["voice"]["title"], "Ana");
+    let want = json!({"voice": {"file": "voiceovers/para-de-scrollear-paso-uno-paso.mp3", "words_file": "voiceovers/para-de-scrollear-paso-uno-paso.words.json"},
+        "music": {"file": "lofi/bed.mp3", "volume": 0.3}, "sfx": [{"file": "fx/whoosh.wav", "at": 2.0, "volume": 1.0}], "captions": true});
+    assert_eq!(st[2]["data"]["result"]["audio"], want);
+    assert_eq!(st[3]["data"]["result"]["audio"], want);
+    assert_eq!(lock(&e.store).get_variant(v).unwrap().unwrap().audio, Some(want));
+    assert!(e.lib.join("voiceovers/para-de-scrollear-paso-uno-paso.mp3").is_file());
+    let tts = f.requests().into_iter().find(|r| r.starts_with("POST /v1/tts")).unwrap();
+    assert!(tts.contains("Para de scrollear. Paso uno. Paso dos."), "the variant's own script is spoken: {tts}");
+    assert!(!st[1]["data"].to_string().contains(crate::fish::tests::KEY));
+    let prompt = plan.prompts.lock().unwrap()[0].clone();
+    for want in ["the voice is chosen per request", "voice.search first", "Turn captions on only when the owner asks", "sound files of the media library", "· variant.voiceover ", "· voice.search ", "· variant.set_audio "] {
+        assert!(prompt.contains(want), "{want}");
+    }
+    drop(f);
+}

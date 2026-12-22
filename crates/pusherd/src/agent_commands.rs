@@ -77,6 +77,14 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("photo_template.create", Ws, NOW, false, "{name, notes?, folder?: library folder | photos?: [library photo paths], count, html?: page with {{photo1}}…, gap?, background?, text_position?, width?, height?}", "{id, photos, count}"),
     c("photo_variant.add", Ws, NOW, false, "{template_id, variants:[{title?, text}] | title?, text}", "{ids}"),
     c("photo_variants.generate", Ws, NOW, false, "{template_id, count (1-10), guidance?}: the Variant writer writes the texts", "{job}: follow with ai.job"),
+    // --- voices and audio in videos (they spend Fish Audio credit but publish nothing) ---
+    c("fish.status", Global, NOW, false, "{}", "{has_key, model, models}: whether the owner saved a Fish Audio key, and the default model"),
+    c("voice.search", Ws, NOW, false, "{query?: part of the voice's name, language?: \"es\", mine?: only the owner's own voices, page?}", "{voices:[{id,title,description,tags,languages,author}], total, has_more}"),
+    c("voice.get", Ws, NOW, false, "{id: a Fish voice id (32 hex)}", "{id,title,…}"),
+    c("voice.create", Ws, NOW, true, "{text, voice: the voice's name or id, model?, format?: mp3|wav|opus (mp3), speed?: 0.5-2, language?, folder?: library folder, name?}: speaks the text with Fish Audio (spends credit) and saves the audio plus its word timings in the library", "{audio, words_file, duration, voice:{id,title}, model}"),
+    c("variant.get", Ws, NOW, false, "{id}", "{id,title,brief,status,slot,audio,…}: audio is null or {voice,music,sfx,captions}"),
+    c("variant.set_audio", Ws, NOW, false, "{variant, voice?: {file, words_file?} | null, music?: {file, volume?: 0-3.98 (0.35)} | null, sfx?: [{file, at: seconds, volume?: 0-3.98 (1)}], captions?: true|false}: changes only the fields you name (each of voice, music and sfx is replaced whole; null or [] clears it); files are library paths of sound files; the voice's words_file defaults to its .words.json; only before the variant is scheduled", "{variant, audio}"),
+    c("variant.voiceover", Ws, NOW, true, "{variant, voice: the voice's name or id, text?: what to say (default: the variant's hook then its beats), model?, speed?: 0.5-2, language?}: makes the voice with Fish Audio (spends credit) into the library folder voiceovers/ and attaches it to the variant; the video then lasts as long as the voice", "{variant, audio, voice:{id,title}, duration, spoken}"),
     // --- TikTok photo posts ---
     c("publish.photos", Ws, ASK, false, "{account_id, photos:[library JPEG/WebP paths, 1-35, in order], title?, description?, privacy_level (e.g. SELF_ONLY, PUBLIC_TO_EVERYONE), cover_index?, disable_comment?, auto_add_music?, brand_content_toggle?, brand_organic_toggle?, ai_label? (true)}: refused with what is missing when the account has no verified photo address", "{job}: follow with publish.photos_status"),
     c("publish.photos_status", Ws, NOW, false, "{job}", "{job, state: running|done|failed, error, publish_id, post_ids}"),
@@ -164,6 +172,9 @@ pub(crate) const DENIED: &[(&str, &str)] = &[
     ("rules.check", "variant.schedule applies the rules itself"),
     ("agent.confirm", "only the owner confirms an action, with the button on its card"),
     ("agent.cancel", "only the owner cancels an action, with the button on its card"),
+    ("fish.set_key", "the Fish Audio key is the owner's: they save it in Models"),
+    ("fish.clear_key", "the Fish Audio key is the owner's: they remove it in Models"),
+    ("fish.set_model", "the owner picks the default Fish model in Models; pass model to voice.create or variant.voiceover for one request"),
     ("ping", "daemon control"),
     ("enqueue", "daemon control"),
     ("status", "daemon control"),
@@ -188,7 +199,11 @@ Rules: delete always goes to the trash (library.delete) and can be restored (lib
 Commands marked [needs the owner's confirmation] (publishing and auto_publish, emptying the trash, removing or cancelling, changing an account's keys or links, marking a post as published, changing models) do NOT run when you call them: \
 the daemon checks the arguments, shows the owner a card with what will happen and a Confirmar/Cancelar pair, and answers waiting for the owner's confirmation. Only the owner's click runs it; you cannot confirm or cancel, and it expires in 30 minutes. \
 Do not call it again: say in your reply exactly what is waiting and that the owner confirms it on the card. TikTok posts need an explicit privacy_level, and only SELF_ONLY for an app that is not audited. \
-If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. Not allowed: ",
+If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. \
+Audio in videos: the voice is chosen per request, by the name or id the owner gives (use voice.search first when you are not sure which voice they mean, and say which one you used); never assume a fixed voice. \
+variant.voiceover makes the voice of a variant from its own script (or the text you give) with Fish Audio, which spends the owner's credit, so do it once per request; \
+variant.set_audio adds music, sound effects and captions. Turn captions on only when the owner asks for them. Music and sound effects are sound files of the media library (find them with library.list; a folder the owner names holds the music); \
+an effect's `at` is the second of the video where it starts. All of this must be set before the variant is scheduled. If no Fish key is saved, say that the owner adds it in Models. Not allowed: ",
     );
     out.push_str(&DENIED.iter().take(2).map(|(n, why)| format!("{n} ({why})")).collect::<Vec<_>>().join("; "));
     out.push_str(" and daemon control.\nCommands (args → result):\n");
@@ -655,13 +670,13 @@ mod tests {
     #[test]
     fn every_daemon_command_is_allowed_or_denied() {
         let net = ["account.link_finish", "network.list"];
-        let known = flow::OURS.iter().chain(crate::still::OURS.iter()).chain(net.iter());
+        let known = flow::OURS.iter().chain(crate::still::OURS.iter()).chain(crate::fish::OURS.iter()).chain(net.iter());
         for name in known {
             assert!(find(name).is_some() || DENIED.iter().any(|(n, _)| n == name), "{name} is neither in agent_commands::COMMANDS nor in DENIED");
         }
         for c in COMMANDS {
             let slot = c.name.starts_with("slot.") && !flow::OURS.contains(&c.name);
-            assert!(slot || flow::OURS.contains(&c.name) || crate::still::OURS.contains(&c.name) || net.contains(&c.name), "{} is not a daemon command", c.name);
+            assert!(slot || flow::OURS.contains(&c.name) || crate::still::OURS.contains(&c.name) || crate::fish::OURS.contains(&c.name) || net.contains(&c.name), "{} is not a daemon command", c.name);
         }
     }
 }

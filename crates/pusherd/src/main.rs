@@ -24,6 +24,7 @@ mod still;
 mod store;
 mod tiktok;
 mod tiktok_photo;
+mod variant_audio;
 mod worker;
 mod youtube;
 

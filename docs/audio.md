@@ -39,6 +39,20 @@ Only when `captions` is true. Words are grouped into lines of at most 4 words an
 
 Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrames' +12 dB cap). Effects must start at 0 or later and before the video ends; the voice must fit the video; captions need a voice with words. Every audio file must be a sound file ffprobe can read. A render of a page with `<audio>` clips is rejected if the mp4 has no audio stream (`a:0`).
 
+## How to use it
+
+Each variant has its own audio settings (`variant.set_audio`, shown by `variant.get` and `variants.list` as `audio`; the Flow page's variant card shows them as one line). They are applied when the variant is scheduled, so they must be set before (`variant.unschedule` to change a scheduled one). A variant with no settings renders as it always did.
+
+1. **Voice.** `variant.voiceover {variant, voice, text?, model?, speed?, language?}` speaks the variant's hook and beats (or `text`) with Fish Audio, using the voice named in the request (a title, or the 32-hex id; `voice.search` finds them), saves `voiceovers/<words>.mp3` and its `.words.json` in the media library and attaches both. It spends Fish credit (needs the key saved in Models).
+2. **Music, effects, captions.** `variant.set_audio {variant, music?: {file, volume?}, sfx?: [{file, at, volume?}], captions?}` with sound files of the library. Only the named fields change. Captions are off unless asked.
+3. **Schedule.** `variant.schedule` builds the video with the voice, ducked music, effects at their seconds and, if asked, captions.
+
+From the chat, the owner can say it in plain words and the agent runs the commands:
+
+> hacé la voz con la voz Ana, música de la carpeta lofi, un whoosh al segundo 2 y subtítulos
+
+The agent looks the voice up if it is unsure (`voice.search`), runs `variant.voiceover {variant, voice: "Ana"}`, picks a track in `lofi/` with `library.list` and calls `variant.set_audio {variant, music: {file: "lofi/<track>.mp3"}, sfx: [{file: "<folder>/whoosh.wav", at: 2}], captions: true}`. Another request can use another voice: nothing fixes one.
+
 ## Not done here
 
-Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, and the wiring from variants, Fish Audio and the agent (task T4).
+Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, a screen to edit the settings in the app (the Flow page only shows them), and TikTok drafts (task T5).

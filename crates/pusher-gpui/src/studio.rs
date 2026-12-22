@@ -931,6 +931,7 @@ impl PusherApp {
             .children((!v.hook.is_empty()).then(|| div().text_size(px(12.5)).text_color(muted(0.9)).child(format!("Hook: {}", v.hook))))
             .children((!v.beats.is_empty()).then(|| div().text_size(px(12.0)).text_color(muted(0.75)).child(v.beats.iter().enumerate().map(|(i, b)| format!("{}. {b}", i + 1)).collect::<Vec<_>>().join("\n"))))
             .children((!v.media.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(format!("Media: {}", v.media.iter().map(|m| base_name(m)).collect::<Vec<_>>().join(", ")))))
+            .children((!v.audio.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(v.audio.clone())))
             .child(div().flex().gap(px(6.0))
                 .child(act("approve", "Approve", "approved", true, cx))
                 .child(act("discard", "Discard", "discarded", false, cx)))
