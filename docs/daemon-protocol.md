@@ -241,7 +241,7 @@ A campaign is a standing instruction in a workspace ("post a new variant of this
 
 **Preview.** `occurrences` lists, in order, what the next extension would do for the occurrences not handled yet (a past one is not listed): `local_date, local_time, account_id, account, at, local_hour, variant_id, variant_title, verdict (ok | skipped), reason`. Variants and slots are simulated in order, against the real calendar (the posting rule looks at every workspace), so a clash shows as `skipped` with the rule's reason; the variant it would have used stays free for the next row. At most 100 rows; `total` counts all.
 
-**Planner.** The Planner prompt lists the workspace's active campaigns (name, cadence, times, zone, accounts) so its proposals do not clash with them. A campaign is never created from chat.
+**Planner.** The Planner prompt lists the workspace's active campaigns (name, cadence, times, zone, accounts) so its proposals do not clash with them. The chat agent (`chat.agent`) can create, pause and resume campaigns and create an experiment (preview first, then create) or read its status, through the tools `create_campaign`, `pause_campaign`, `resume_campaign`, `create_experiment` and `experiment_status`; each runs the same checks as the `campaign.*` / `experiment.*` commands.
 
 **Posting rule.** The existing rule (never the same hour twice in a row on one account) also applies to campaign slots, and still skips an occurrence that clashes with another slot. Campaigns that could only ever clash with themselves are refused at creation (see `time_mode`). A daily `rotate` campaign at 18:00 and 21:00 alternates the hours and is never skipped by its own rule.
 

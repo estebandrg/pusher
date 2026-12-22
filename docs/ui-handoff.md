@@ -7,7 +7,7 @@ For the agent working on `crates/pusher-gpui`. The daemon side is done in the br
 | Workspaces | `feat/workspaces` (571d5ce) | done, verified |
 | Metrics | `feat/metrics` (on top of `feat/workspaces`; protocol in 808c97e) | protocol final; daemon-side learning (planner prompt) in progress, no GUI impact |
 | Campaigns | `feat/campaigns` (on top of `feat/metrics`) | daemon done; GUI is section 3 |
-| Accounts on TikTok, YouTube, Instagram | `feat/consolidate` (27f9576) | daemon done, verified against local fakes only; GUI is section 4 |
+| Accounts on TikTok, YouTube, Instagram | `feat/consolidate` (27f9576) | daemon and GUI done in `feat/consolidate` (accounts_model.rs, accounts_ui.rs, publish_pages.rs); verified against local fakes only |
 | Experiments | `feat/experiments` (on top of `feat/campaigns`) | daemon done; GUI is section 5 |
 
 Get the daemon with `git merge feat/workspaces` (later `feat/metrics`) into the GUI branch. Branch `feat/workspaces` started at `c83cc78`; it only touches `crates/pusherd`, docs, `scripts/check-daemon-slots.sh` and `odd/tasks/`, so it should merge cleanly with GUI work.
@@ -96,7 +96,7 @@ Full contract: "Campaigns" section of `docs/daemon-protocol.md`. A campaign is a
 6. **Remove**: confirm with a choice: "Keep the planned slots" (`cancel_future: false`) or "Also cancel its planned slots" (`cancel_future: true`, only slots not yet rendering are cancelled; show `cancelled`).
 7. **Preview**: list `occurrences` with date/time, account, variant title and verdict; show `reason` for `skipped` rows. `total` can exceed the 100 rows returned.
 8. **Calendar** needs nothing new: campaign slots appear in `slots.overview` with their variant and, if the campaign has consent, `auto_publish`.
-9. **Chat**: no change; the Planner knows the active campaigns. Campaigns are not created from chat yet.
+9. **Chat**: the Planner knows the active campaigns, and the chat agent creates, pauses and resumes campaigns and creates experiments; the transcript shows each as a card (`chat_cards.rs`).
 
 ## 4. Accounts on TikTok, YouTube and Instagram
 
