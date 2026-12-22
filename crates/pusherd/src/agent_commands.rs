@@ -163,6 +163,7 @@ pub(crate) const DENIED: &[(&str, &str)] = &[
     ("chat.plan", "the owner's calendar planner; plan with your own tools (variant.schedule, create_campaign)"),
     ("plan.get", "belongs to the calendar planner"),
     ("plan.accept", "belongs to the calendar planner"),
+    ("agent.stop", "only the owner stops the chat"),
     ("agent.get", "that is this chat's own progress"),
     ("workspace.create", "the owner creates workspaces in Workspaces"),
     ("workspace.remove", "the owner removes workspaces in Workspaces"),
@@ -340,6 +341,13 @@ pub(crate) fn cancel(store: &flow::Shared, ws: i64, id: &str) -> Result<Value, S
     Ok(json!({"state": "cancelled"}))
 }
 
+pub(crate) fn cancel_turn(store: usize, ws: i64, job: i64) {
+    for p in pending_list().iter_mut().filter(|p| p.store == store && p.ws == ws && p.job == job && p.state == "waiting") {
+        p.state = "cancelled";
+        p.body.clear();
+    }
+}
+
 /// Keep an action for the owner: the card shows `summary`, the click runs `command` with `body`.
 fn prepare_pending(ctx: &Ctx, step: i64, command: &str, body: String, summary: String) -> Out {
     let now = crate::scheduler::unix_now();
@@ -347,6 +355,7 @@ fn prepare_pending(ctx: &Ctx, step: i64, command: &str, body: String, summary: S
     let id = new_id()?;
     {
         let mut list = pending_list();
+        crate::stop::check()?;
         list.push(Pending { id: id.clone(), store: crate::agent::store_key(&ctx.store), ws: ctx.ws, job: ctx.job, step, command: command.to_owned(), body, summary: summary.clone(), expires_at, state: "waiting" });
         prune(&mut list);
     }
@@ -551,12 +560,13 @@ fn call_once(store: &flow::Shared, runner: &flow::Runner, name: &str, body: &str
 fn call_long(ctx: &Ctx, step: i64, name: &str, body: String) -> Result<Value, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (store, runner, cmd) = (ctx.store.clone(), ctx.runner.clone(), name.to_owned());
-    std::thread::spawn(move || {
+    crate::stop::spawn(move || {
         let _ = tx.send(call_once(&store, &runner, &cmd, &body));
     });
     let started = Instant::now();
     let limit = Duration::from_secs(LONG_WAIT_SECS.load(Ordering::Relaxed));
     loop {
+        crate::stop::check()?;
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(done) => return done,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(format!("{name} stopped without an answer.")),
@@ -651,6 +661,7 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
         return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
     }
     let body = Value::Object(args).to_string();
+    crate::stop::check()?;
     let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner, &name, &body) };
     let result = done.map_err(|e| {
         Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) }

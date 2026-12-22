@@ -66,7 +66,9 @@ impl Engine for HyperFramesEngine {
     fn capture(&self, project: &Path, out_dir: &Path) -> Result<PathBuf, String> {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let log = fs::File::create(out_dir.join("snapshot.log")).map_err(|e| e.to_string())?;
-        let mut child = Command::new(&self.cli)
+        use std::os::unix::process::CommandExt;
+        crate::stop::check()?;
+        let mut child = Command::new(&self.cli).process_group(0)
             .arg("snapshot")
             .arg(project)
             .args(["--at", "0", "--no-end", "--keep", "-o"])
@@ -81,7 +83,8 @@ impl Engine for HyperFramesEngine {
         let status = loop {
             match child.try_wait().map_err(|e| e.to_string())? {
                 Some(s) => break s,
-                None if started.elapsed() > self.timeout => {
+                None if crate::stop::stopped() || started.elapsed() > self.timeout => {
+                    crate::runner::kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("The still timed out and was stopped.".into());

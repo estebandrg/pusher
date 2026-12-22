@@ -1,4 +1,5 @@
 mod agent;
+mod stop;
 mod agent_commands;
 mod agent_video;
 mod campaigns;

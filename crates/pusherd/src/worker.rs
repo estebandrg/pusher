@@ -11,13 +11,16 @@ fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
 /// Runs the oldest queued job, if any. Returns its id. A render failure is
 /// recorded on the job and is not an error of the loop.
 pub fn run_next(store: &Mutex<Store>, renderer: &dyn Renderer) -> rusqlite::Result<Option<i64>> {
-    let Some((id, job)) = lock(store).claim_next()? else {
-        return Ok(None);
-    };
-    // The lock is not held while rendering, so the control channel stays responsive.
-    match renderer.render(&job) {
-        Ok(_) => lock(store).mark_ready(id)?,
-        Err(e) => lock(store).mark_failed(id, &e.to_string())?,
+    let mut db = lock(store);
+    let Some((id, job)) = db.claim_next()? else { return Ok(None) };
+    let token = crate::agent::render_token(std::ptr::from_ref(store) as usize, id);
+    drop(db);
+    let result = crate::stop::scope(token.clone(), || renderer.render(&job));
+    let db = lock(store);
+    if token.is_some_and(|t| t.stopped()) { return Ok(Some(id)); }
+    match result {
+        Ok(_) => db.mark_ready(id)?,
+        Err(e) => db.mark_failed(id, &e.to_string())?,
     }
     Ok(Some(id))
 }

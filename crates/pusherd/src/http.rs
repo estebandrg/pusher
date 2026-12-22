@@ -5,8 +5,7 @@
 //! and read the response headers (YouTube's upload session is a `Location`).
 
 use pusher_core::oauth::redact;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub enum Body<'a> {
     None,
@@ -134,19 +133,9 @@ pub fn parse_output(out: &str) -> Result<Response, String> {
 /// Send `req`. A transport failure is an error with secrets cut out.
 pub fn send(req: &Request<'_>) -> Result<Response, String> {
     let config = config(req)?;
-    let mut child = Command::new("curl")
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("curl is required and could not start ({e})"))?;
-    child.stdin.take().expect("piped").write_all(config.as_bytes()).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut err = String::new();
-    child.stdout.take().expect("piped").read_to_end(&mut out).map_err(|e| e.to_string())?;
-    child.stderr.take().expect("piped").read_to_string(&mut err).ok();
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let result = crate::stop::run(Command::new("curl").args(["--config", "-"]), Some(config.as_bytes()))
+        .map_err(|e| format!("curl request failed ({e})"))?;
+    let (status, out, err) = (result.status, result.stdout, String::from_utf8_lossy(&result.stderr));
     if !status.success() {
         let why: String = redact(err.trim()).chars().take(200).collect();
         return Err(if why.is_empty() { format!("curl exited with {status}") } else { why });

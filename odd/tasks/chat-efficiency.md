@@ -1,0 +1,16 @@
+# Agent cost and cancellation
+feat/consolidate · ask-on-risk · forecast 1,200 authored lines · timeout 600 cargo test --offline --locked --workspace -- --test-threads=2
+Local only; inline per owner ("Hace todo vos aca, sin sub agentes"). No real paid inference. Preserve pending uncommitted changes.
+## Specs
+S1 “un stop en chat para cortar todo.” Stop the active request and its outstanding work, not unrelated jobs or already completed effects. Test ownership, late completions and child termination.
+S2 “Caché de voz” and “Correcciones incrementales”: reuse identical voice requests within a run; repair the failed composition without rewriting it. Test changed inputs and ambiguous edits.
+S3 “Contexto inteligente”, “Tools”, “Finalización automática” and “enrutamiento inteligente de modelos como opción configurable”: reduce repeated context/lookups, finish only proven results, leave routing optional. Test controls and fallbacks.
+S4 “Métricas: mostrar el consumo por petición, herramienta, reintento y video generado.” Report known usage and distinguish unavailable costs from zero. Test snapshots.
+## Tasks
+T1 S1 inline · active · request-scoped Stop
+T2 S2 inline · pending · voice reuse and targeted repairs
+T3 S3 inline · pending · smaller planner rounds and configurable routing
+T4 S4 inline · pending · request and action usage
+## Log
+L1 “Perfecto implementa. ademas de ello me gustaria un stop en chat para cortar todo.”
+L2 Existing agent.cancel only dismisses a confirmation. Renderer and model processes outlive UI polling. The planner currently repeats the entire catalog, history and results, and Fish runs before a composition check. Clone-local RDD off.

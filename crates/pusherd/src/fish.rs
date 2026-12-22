@@ -157,22 +157,11 @@ fn explain(status: u16, body: &str, key: &str) -> String {
 /// curl with the configuration on stdin and a response limit big enough for a long voiceover
 /// (the shared client caps at 4 MiB).
 fn run_curl(req: &Request<'_>) -> Result<http::Response, String> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     let config = http::config(req).map_err(|_| "The request could not be built.".to_owned())?.replace("max-filesize = 4194304", "max-filesize = 268435456");
-    let mut child = Command::new("curl")
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("curl is required and could not start ({e})"))?;
-    child.stdin.take().expect("piped").write_all(config.as_bytes()).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut err = String::new();
-    child.stdout.take().expect("piped").read_to_end(&mut out).map_err(|e| e.to_string())?;
-    child.stderr.take().expect("piped").read_to_string(&mut err).ok();
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let result = crate::stop::run(Command::new("curl").args(["--config", "-"]), Some(config.as_bytes()))
+        .map_err(|e| format!("curl request failed ({e})"))?;
+    let (status, out, err) = (result.status, result.stdout, String::from_utf8_lossy(&result.stderr));
     if !status.success() {
         let why: String = pusher_core::oauth::redact(err.trim()).chars().take(200).collect();
         return Err(if why.is_empty() { format!("curl exited with {status}") } else { why });

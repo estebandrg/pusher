@@ -750,6 +750,7 @@ impl PusherApp {
             match key.key.as_str() {
                 "enter" if key.modifiers.shift => self.input.insert("\n"),
                 "enter" => self.submit(cx),
+                "escape" if self.chat_agent.runs.contains_key(&self.current) => self.stop_chat(cx),
                 key if self.input.edit(key, &mut self.media.selected) => {}
                 "space" => self.input.insert(" "),
                 "escape" => {} // Never treat Escape as discard.

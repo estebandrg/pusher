@@ -49,6 +49,7 @@ pub fn agent_schema() -> Value {
 
 #[derive(Clone)]
 struct Run {
+    stop: crate::stop::Token,
     state: &'static str,
     reply: Option<String>,
     error: Option<String>,
@@ -67,11 +68,11 @@ fn register(key: (usize, i64)) {
     let mut g = RUNS.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     if map.len() >= 64 {
-        if let Some(old) = map.keys().filter(|k| k.0 == key.0).min_by_key(|k| k.1).copied() {
+        if let Some(old) = map.keys().filter(|k| k.0 == key.0 && map[k].state != "running").min_by_key(|k| k.1).copied() {
             map.remove(&old);
         }
     }
-    map.insert(key, Run { state: "running", reply: None, error: None, steps: Vec::new() });
+    map.insert(key, Run { stop: Default::default(), state: "running", reply: None, error: None, steps: Vec::new() });
 }
 
 // ---------------------------------------------------------------- context --
@@ -125,6 +126,7 @@ impl Ctx {
 
     fn begin(&self, tool: &str, title: &str, detail: Option<&str>, data: Value) -> i64 {
         with_run(self.key(), |r| {
+            if r.stop.stopped() { return 0; }
             let id = r.steps.len() as i64 + 1;
             r.steps.push(json!({"id": id, "tool": tool, "title": title, "status": "running", "detail": detail, "data": data}));
             id
@@ -134,6 +136,7 @@ impl Ctx {
 
     pub(crate) fn update(&self, step: i64, status: &str, detail: Option<&str>, data: Option<Value>) {
         with_run(self.key(), |r| {
+            if r.stop.stopped() { return; }
             if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
                 s["status"] = json!(status);
                 s["detail"] = json!(detail);
@@ -150,6 +153,7 @@ impl Ctx {
 
     fn update_data(&self, step: i64, data: Value) {
         with_run(self.key(), |r| {
+            if r.stop.stopped() { return; }
             if let Some(s) = r.steps.iter_mut().find(|s| s["id"] == json!(step)) {
                 s["data"] = data;
             }
@@ -157,12 +161,14 @@ impl Ctx {
     }
 
     fn end(&self, reply: Option<String>, error: Option<String>) {
-        with_run(self.key(), |r| {
+        let s = lock(&self.store);
+        if with_run(self.key(), |r| {
+            if r.stop.stopped() { return false; }
             r.state = if error.is_some() { "failed" } else { "done" };
             r.reply = reply;
             r.error = error.clone();
-        });
-        let s = lock(&self.store);
+            true
+        }) != Some(true) { return; }
         let _ = match &error {
             Some(e) => s.set_ai_job(self.job, "failed", Some(e), (self.now)()),
             None => s.set_ai_job(self.job, "done", None, (self.now)()),
@@ -380,12 +386,16 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
         return Err(fail(&mut data, format!("Could not create {}: {e}", ctx.renders_dir.display())));
     }
     let job = RenderJob { project_dir: dir, output: output.clone(), quality: Quality::Looks, width: 1080, height: 1920 };
-    let id = match lock(&ctx.store).enqueue(&job) {
+    let mut store = lock(&ctx.store);
+    crate::stop::check()?;
+    let id = match store.enqueue(&job) {
         Ok(id) => id,
         Err(e) => return Err(fail(&mut data, e.to_string())),
     };
     data["render_job"] = json!(id);
     data["render_state"] = json!("queued");
+    ctx.set_data(step, data.clone());
+    drop(store);
     // Wait for the render and report what the file really holds, so the answer can be checked against the request.
     match crate::agent_video::wait_for_render(ctx, id, ctx.render_wait) {
         Err(e) => {
@@ -824,6 +834,11 @@ Trending TikTok sounds cannot be added through the API. When the owner wants a t
 
 /// The worker behind `chat.agent`: at most `MAX_ROUNDS` model rounds.
 pub(crate) fn run(ctx: &Ctx) {
+    let token = with_run(ctx.key(), |r| r.stop.clone());
+    crate::stop::scope(token, || run_loop(ctx));
+}
+
+fn run_loop(ctx: &Ctx) {
     let outcome = (|| -> Result<String, String> {
         let a = assignment_for(&ctx.store, Role::Planner)?;
         let schema = agent_schema();
@@ -831,12 +846,14 @@ pub(crate) fn run(ctx: &Ctx) {
         let mut videos = 0usize;
         let mut reply = String::new();
         for round in 1..=MAX_ROUNDS {
+            crate::stop::check()?;
             let think = ctx.begin("think", "Thinking", Some(&format!("{round}/{MAX_ROUNDS}")), json!({}));
             let answer = prompt(ctx, round, &transcript).and_then(|p| {
                 run_recorded(&ctx.store, ctx.runner.as_ref(), &a, a.role.as_str(), &p, &schema, "agent", Some(ctx.job), (ctx.now)())
                     .map_err(|e| e.to_string())
                     .and_then(|v| check_shape(&v, &schema).map(|()| v).map_err(|e| format!("The agent's answer is not valid: {e}")))
             });
+            crate::stop::check()?;
             let value = match answer {
                 Ok(v) => v,
                 Err(e) => {
@@ -852,6 +869,7 @@ pub(crate) fn run(ctx: &Ctx) {
             }
             transcript.push(format!("Round {round}, you said: {}", clip(&reply, 400)));
             for (n, action) in actions.iter().enumerate() {
+                crate::stop::check()?;
                 let tool = action["tool"].as_str().unwrap_or("").to_owned();
                 let args = action["args"].clone();
                 let step = ctx.begin(&tool, &step_title(&tool, &args), None, json!({}));
@@ -1033,16 +1051,60 @@ pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Inpu
 /// `hyperframes check --json` with the pinned CLI, in the project directory.
 pub fn hf_check(dir: &Path) -> Result<(), Vec<String>> {
     let cli = flow::hyperframes_cli().map_err(|e| vec![e])?;
-    let out = std::process::Command::new(&cli)
+    let out = crate::stop::output(std::process::Command::new(&cli)
         .args(["check", "--json"])
-        .current_dir(dir)
-        .output()
+        .current_dir(dir))
         .map_err(|e| vec![format!("could not run {}: {e}", cli.display())])?;
     match crate::hyperframes::parse_check(&String::from_utf8_lossy(&out.stdout)) {
         Ok(()) => Ok(()),
         Err(pusher_core::render::RenderError::CheckFailed(msgs)) => Err(msgs),
         Err(e) => Err(vec![e.to_string()]),
     }
+}
+
+// Caller holds the store lock: registering the render id, claiming a job and
+// stopping a turn cannot race through the queued -> rendering transition.
+pub(crate) fn render_token(store: usize, id: i64) -> Option<crate::stop::Token> {
+    let runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    runs.as_ref()?.iter().find_map(|((key, _), run)| {
+        (*key == store && run.steps.iter().any(|s| s["tool"] == "create_video"
+            && s["data"]["render_job"].as_i64() == Some(id))).then(|| run.stop.clone())
+    })
+}
+
+pub(crate) fn stop(store: &Shared, ws: i64, job: i64) -> Result<Value, String> {
+    mine(store, ws, Owned::AiJob, job, "There is no such agent run.")?;
+    let key = store_key(store);
+    let db = lock(store);
+    let stopped = with_run((key, job), |r| -> Result<bool, String> {
+        if r.stop.stopped() { return Ok(true); }
+        if r.state != "running" { return Ok(false); }
+        r.stop.stop();
+        for step in &mut r.steps {
+            if step["tool"] == "create_video" {
+                if let Some(id) = step["data"]["render_job"].as_i64() {
+                    if let Some((state, _)) = db.state(id).map_err(|e| e.to_string())?
+                        && matches!(state.as_str(), "rendering" | "queued") {
+                        db.mark_failed(id, "Stopped.").map_err(|e| e.to_string())?;
+                    }
+                } else if step["status"] == "running" {
+                    step["data"]["render_state"] = json!("failed");
+                    step["data"]["render_error"] = json!("Stopped.");
+                }
+            }
+            if step["status"] == "running" {
+                step["status"] = json!("done");
+                step["detail"] = json!("Stopped.");
+            }
+        }
+        r.state = "done";
+        r.reply = Some("Stopped.".into());
+        db.set_ai_job(job, "done", None, crate::scheduler::unix_now()).map_err(|e| e.to_string())?;
+        Ok(true)
+    }).ok_or("There is no active agent run.")??;
+    drop(db);
+    if stopped { crate::agent_commands::cancel_turn(key, ws, job); }
+    Ok(json!({"stopped":stopped}))
 }
 
 /// `agent.get`: the steps so far; render states are read fresh from the jobs table.
@@ -1196,6 +1258,32 @@ pub(super) mod tests {
         assert!(prompt.contains("Markdown") && prompt.contains("pipe table"));
         assert!(prompt.contains("Answer with JSON"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_is_scoped_and_late_completions_cannot_resume_the_run() {
+        let s = store();
+        let runner = Script::new(vec![act("never", vec![("create_video", circle())])]);
+        let base = scratch("stop");
+        let c = ctx(&s, runner.clone(), &base, ok_check());
+        let other = ctx(&s, runner.clone(), &base, ok_check());
+        let ws = lock(&s).create_workspace("Elsewhere", None, 1).unwrap();
+        let client: flow::Runner = runner.clone();
+        let stop = |workspace| flow::command(&s, &client, "agent.stop", &json!({"workspace":workspace,"job":c.job}).to_string()).unwrap();
+        assert!(stop(ws).is_err());
+        let step = c.begin("create_video", "Video", None, json!({}));
+        let render = lock(&s).enqueue(&RenderJob { project_dir: base.clone(), output: base.join("stop.mp4"), quality: Quality::Looks, width:1080,height:1920 }).unwrap();
+        c.set_data(step, json!({"render_job":render}));
+        assert_eq!(stop(DEFAULT_WORKSPACE).unwrap()["stopped"], true);
+        assert_eq!(stop(DEFAULT_WORKSPACE).unwrap()["stopped"], true);
+        c.update(step, "done", None, None);
+        run(&c);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(get(&s,c.job).unwrap()["reply"], "Stopped.");
+        assert_eq!(get(&s,other.job).unwrap()["state"], "running");
+        assert!(lock(&s).claim_next().unwrap().is_none());
+        assert_eq!(get(&s,c.job).unwrap()["steps"][0]["data"]["render_state"], "failed");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -27,6 +27,8 @@ const DECIDE: Duration = Duration::from_secs(60);
 /// Only the active reply lives here. Saved replies own their video state.
 pub(crate) struct AgentRun {
     pub job: Option<i64>,
+    pub stopping: bool,
+    pub stop_error: bool,
     pub run: Run,
     started: Instant,
 }
@@ -35,6 +37,8 @@ impl AgentRun {
     fn new() -> Self {
         Self {
             job: None,
+            stopping: false,
+            stop_error: false,
             run: Run { state: RunState::Running, reply: None, error: None, steps: Vec::new() },
             started: Instant::now(),
         }
@@ -138,6 +142,7 @@ impl PusherApp {
                 match started {
                     Ok(job) => {
                         r.job = Some(job);
+                        if r.stopping { app.request_stop(sid, job, cx); }
                         app.agent_poll(sid, job, cx);
                     }
                     Err(e) => {
@@ -154,6 +159,35 @@ impl PusherApp {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn stop_chat(&mut self, cx: &mut Context<Self>) {
+        let sid = self.current;
+        let Some(r) = self.chat_agent.runs.get_mut(&sid) else { return };
+        if r.stopping { return; }
+        r.stopping = true;
+        r.stop_error = false;
+        // The submit response may not yet contain the daemon's job id.
+        if let Some(job) = r.job { self.request_stop(sid, job, cx); }
+        cx.notify();
+    }
+
+    fn request_stop(&self, sid: u64, job: i64, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                client.call("agent.stop", &json!({"job":job}), CALL)
+            }).await;
+            if result.is_err() {
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(r) = app.chat_agent.runs.get_mut(&sid).filter(|r| r.job == Some(job)) {
+                        r.stopping = false;
+                        r.stop_error = true;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     /// Only poll the agent until it replies. Video jobs have their own lifetime.

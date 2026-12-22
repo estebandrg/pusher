@@ -133,7 +133,7 @@ fn workspace_body(id: i64, name: &str, body: &serde_json::Value) -> serde_json::
         "template.analyze" | "variants.generate" | "variants.list" | "variant.set_status" |
         "variant.schedule" | "variant.unschedule" | "ai.job" | "account.add" |
         "metrics.post" | "metrics.overview" | "account.list" | "board.get" | "slots.overview" | "publish.status" |
-        "chat.plan" | "plan.get" | "plan.accept" | "rules.check" | "chat.agent" | "agent.get" | "agent.confirm" | "agent.cancel" |
+        "chat.plan" | "plan.get" | "plan.accept" | "rules.check" | "chat.agent" | "agent.get" | "agent.stop" | "agent.confirm" | "agent.cancel" |
         "voice.search" | "voice.get" | "voice.create" | "variant.get" | "variant.set_audio" | "variant.voiceover"
     ) {
         scoped["workspace"] = id.into();
@@ -221,7 +221,7 @@ mod workspace_tests {
     #[test]
     fn scopes_campaign_commands_but_not_global_settings() {
         for command in ["chat.plan", "account.list", "account.add", "slot.add", "plan.accept",
-                        "chat.agent", "agent.get", "agent.confirm", "agent.cancel", "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check", "voice.search", "voice.get", "voice.create", "variant.get", "variant.set_audio", "variant.voiceover"] {
+                        "chat.agent", "agent.get", "agent.stop", "agent.confirm", "agent.cancel", "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check", "voice.search", "voice.get", "voice.create", "variant.get", "variant.set_audio", "variant.voiceover"] {
             assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
         }
         for command in ["models.get", "models.set", "fish.set_key", "fish.clear_key", "fish.set_model", "fish.status", "usage.get", "workspace.list", "account.link_start"] {

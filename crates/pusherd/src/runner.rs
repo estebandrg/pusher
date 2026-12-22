@@ -23,8 +23,8 @@ fn read_capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Str
     })
 }
 
-fn kill_group(pid: u32) {
-    let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).stderr(Stdio::null()).status();
+pub(crate) fn kill_group(pid: u32) {
+    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
 }
 
 /// Output of a finished process.
@@ -38,6 +38,7 @@ pub struct Raw {
 /// Launch `argv` in a scratch directory, stdin closed, in its own process
 /// group. At the deadline the whole group is killed, so no CLI helper lingers.
 pub fn run_argv(argv: &[String], timeout: Duration) -> Result<Raw, ModelError> {
+    crate::stop::check().map_err(ModelError::Failed)?;
     let (program, args) = argv.split_first().ok_or_else(|| ModelError::Missing("no command".into()))?;
     let scratch = std::env::temp_dir().join(format!("pusher-ai-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
     std::fs::create_dir_all(&scratch).map_err(|e| ModelError::Failed(format!("cannot create a scratch directory: {e}")))?;
@@ -65,10 +66,11 @@ pub fn run_argv(argv: &[String], timeout: Duration) -> Result<Raw, ModelError> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if crate::stop::stopped() || Instant::now() >= deadline => {
                 kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
+                crate::stop::check().map_err(ModelError::Failed)?;
                 return Err(ModelError::Timeout);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),

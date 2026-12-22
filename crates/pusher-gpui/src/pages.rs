@@ -98,13 +98,23 @@ impl PusherApp {
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))
             .child(chat_stage::paperclip());
 
-        let send = chat_stage::face_button_base("chat-send")
+        let send = if let Some(run) = self.chat_agent.runs.get(&self.current) {
+            chat_stage::face_button_base("chat-stop")
+                .aria_label("Stop current request").h(px(36.)).px_3().gap_2().rounded(px(12.))
+                .bg(ui::wash(0xffadc0, tokens::ACCENT)).text_color(rgb(tokens::BG))
+                .hover(|d| d.bg(rgb(0xffb6ce))).opacity(if run.stopping { 0.7 } else { 1. })
+                .child(div().size(px(12.)).rounded(px(3.)).bg(rgb(tokens::BG)))
+                .child(if run.stopping { "Stopping…" } else if run.stop_error { "Retry stop" } else { "Stop" })
+                .on_click(cx.listener(|app, _, _, cx| app.stop_chat(cx)))
+        } else {
+            chat_stage::face_button_base("chat-send")
             .aria_label("Send note")
             .size(px(36.0)).rounded(px(12.0))
             .bg(if can_send { ui::wash(0xffadc0, tokens::ACCENT) } else { ui::wash(0x433140, 0x302631) })
             .hover(move |style| style.bg(rgb(if can_send { 0xffa3c6 } else { tokens::PANEL_BORDER })))
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.submit(cx)))
-            .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })));
+            .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })))
+        };
 
         let card = chat_cards::column(compact).flex().flex_col().flex_none().gap_2()
             .px_4().pt_4().pb_3().rounded(px(21.)).border_1()

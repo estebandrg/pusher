@@ -107,18 +107,16 @@ impl HyperFramesRenderer {
 
 impl Renderer for HyperFramesRenderer {
     fn render(&self, job: &RenderJob) -> Result<RenderOutput, RenderError> {
-        let check = Command::new(&self.cli)
+        let check = crate::stop::output(Command::new(&self.cli)
             .args(["check", "--json"])
-            .current_dir(&job.project_dir)
-            .output()
+            .current_dir(&job.project_dir))
             .map_err(|e| cmd_err("check", e))?;
         parse_check(&String::from_utf8_lossy(&check.stdout))?;
 
-        let render = Command::new(&self.cli)
+        let render = crate::stop::output(Command::new(&self.cli)
             .args(["render", "--quality", job.quality.as_cli_arg(), "-o"])
             .arg(&job.output)
-            .current_dir(&job.project_dir)
-            .output()
+            .current_dir(&job.project_dir))
             .map_err(|e| cmd_err("render", e))?;
         if !render.status.success() {
             let err = String::from_utf8_lossy(&render.stderr);

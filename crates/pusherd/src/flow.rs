@@ -102,7 +102,7 @@ const SCOPED: [&str; 50] = [
     "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
     "photos.create", "publish.photos", "publish.photos_status", "variant.get", "variant.set_audio", "variant.voiceover",
 ];
-const SCOPED_PLANS: [&str; 5] = ["plan.get", "plan.accept", "agent.get", "agent.confirm", "agent.cancel"];
+const SCOPED_PLANS: [&str; 6] = ["agent.stop", "plan.get", "plan.accept", "agent.get", "agent.confirm", "agent.cancel"];
 
 /// Take `workspace` out of a request, checking it exists.
 pub(crate) fn take_workspace(store: &Mutex<Store>, o: &mut serde_json::Map<String, Value>) -> Result<Option<i64>, String> {
@@ -634,11 +634,12 @@ fn template_json(t: &Template) -> Value {
 }
 
 fn spawn<F: FnOnce() + Send + 'static>(f: F) {
-    std::thread::spawn(f);
+    crate::stop::spawn(f);
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 77] = [
+pub(crate) const OURS: [&str; 78] = [
+    "agent.stop",
     "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
     "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
     "template.analyze", "variants.generate", "variants.list", "variant.set_status", "usage.summary", "ai.job",
@@ -1181,6 +1182,10 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, &["message", "time_zone", "history", "renders_dir", "media", "accounts"])?;
                 let input = crate::agent::parse_input(o)?;
                 crate::agent::start(store, runner, ws, input)
+            }
+            "agent.stop" => {
+                only(o, &["job"])?;
+                crate::agent::stop(store, ws, int(o, "job")?)
             }
             "agent.get" => {
                 only(o, &["job"])?;

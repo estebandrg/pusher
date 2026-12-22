@@ -234,6 +234,7 @@ pub(crate) fn measure_output(path: &Path) -> Result<Value, String> {
 pub(crate) fn wait_for_render(ctx: &Ctx, id: i64, wait: Duration) -> Result<Option<()>, String> {
     let start = std::time::Instant::now();
     loop {
+        crate::stop::check()?;
         let state = flow::lock(&ctx.store).state(id).map_err(|e| e.to_string())?;
         match state {
             Some((s, error)) => match s.as_str() {
