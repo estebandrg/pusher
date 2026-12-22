@@ -8,7 +8,7 @@ use crate::tokens::{self, hex_a, muted};
 use crate::ui::{self, glass_card, icon, icon_tile, section_header};
 use crate::{Frame, PusherApp, reveal};
 use gpui::{
-    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight,
+    AnyElement, Animation, AnimationExt as _, ClickEvent, Context, CursorStyle, Div, FontWeight, HighlightStyle, StyledText,
     MouseButton, div, prelude::*, px,
     rgb,
 };
@@ -68,19 +68,18 @@ impl PusherApp {
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::on_input_key))
-            .children(focused.then(|| div().mt(px(2.0)).flex_none().w(px(2.0))
-                .h(px(17.0)).rounded_full().bg(rgb(tokens::ACCENT))))
             .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(112.0))
                 .overflow_y_scroll().track_scroll(&self.draft_scroll)
                 .whitespace_normal()
-                .text_color(if self.input.is_empty() { muted(0.75) } else { rgb(tokens::TEXT).into() })
-                .child(if self.input.is_empty() {
-                    if compact { "What should we create?".into() } else { "Ask for a video, a template, variants or a schedule…".into() }
-                } else if self.input.ends_with('\n') {
-                    // Keep the last blank line visible so Shift+Enter gives feedback.
-                    format!("{}\u{200b}", self.input)
+                .text_color(if self.input.is_empty() && !focused { muted(0.75) } else { rgb(tokens::TEXT).into() })
+                .child(if self.input.is_empty() && !focused {
+                    let hint = if compact { "What should we create?" } else { "Ask for a video, a template, variants or a schedule…" };
+                    StyledText::new(hint)
                 } else {
-                    self.input.clone()
+                    // The caret is the last glyph of the text, so it follows every character typed.
+                    let (text, caret) = logic::draft_with_caret(&self.input, focused);
+                    let accent = HighlightStyle { color: Some(rgb(tokens::ACCENT).into()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+                    StyledText::new(text).with_highlights(caret.map(|r| (r, accent)))
                 }));
 
         let attach = chat_stage::face_button("chat-open-library")

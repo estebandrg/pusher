@@ -180,6 +180,20 @@ pub fn bounce(phase: f32, index: usize, count: usize) -> f32 {
     }
 }
 
+/// What the chat draft shows: the text, then (while focused) the caret as the last glyph so
+/// it always follows the end of the text, with its byte range for coloring. Unfocused, a
+/// trailing new line gets a zero-width space so the blank last line stays visible.
+pub fn draft_with_caret(input: &str, focused: bool) -> (String, Option<std::ops::Range<usize>>) {
+    if focused {
+        let at = input.len();
+        (format!("{input}|"), Some(at..at + 1))
+    } else if input.ends_with('\n') {
+        (format!("{input}\u{200b}"), None)
+    } else {
+        (input.to_string(), None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +354,17 @@ mod tests {
             let v = bounce(i as f32 / 100.0, 2, 3);
             assert!((0.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn the_draft_caret_sits_after_the_last_character_typed() {
+        // Focused: the caret is the last thing drawn, after the text, on a new line after Shift+Enter.
+        assert_eq!(draft_with_caret("hola", true), ("hola|".to_string(), Some(4..5)));
+        assert_eq!(draft_with_caret("hola\n", true), ("hola\n|".to_string(), Some(5..6)));
+        assert_eq!(draft_with_caret("ñandú", true), ("ñandú|".to_string(), Some(7..8)), "byte range, not chars");
+        // Unfocused: only the text; a trailing new line keeps a visible blank line.
+        assert_eq!(draft_with_caret("hola", false), ("hola".to_string(), None));
+        assert_eq!(draft_with_caret("hola\n", false), ("hola\n\u{200b}".to_string(), None));
     }
 
 }
