@@ -888,7 +888,7 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     let rounds = profile.rounds();
     let (width, height) = profile.dimensions();
     let narration = if profile.provider() == "kokoro" {
-        format!("Kokoro offline, voice=default uses {}. Omit model. Timings are estimates. Never ask for a Fish key.",profile.get("speaker"))
+        format!("Kokoro offline, voice=default uses {}. Omit model. Word timing: {}. Never ask for a Fish key.",profile.get("speaker"),profile.get("alignment"))
     } else { "Fish Audio (spends credit): name a title or 32-hex voice id.".to_owned() };
     let attached = if ctx.media.is_empty() {
         String::new()

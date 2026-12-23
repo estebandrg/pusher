@@ -20,6 +20,7 @@ pub const SPEAKERS: &[&str] = &[
 pub const OPTIONS: &[OptionSpec] = &[
     ("voice", "Narration", &["fish", "kokoro"]),
     ("speaker", "Local voice", SPEAKERS),
+    ("alignment", "Word timing", &["estimated", "whisper"]),
     (
         "freedom",
         "Creative freedom",

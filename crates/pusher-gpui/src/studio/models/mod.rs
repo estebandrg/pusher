@@ -145,7 +145,7 @@ impl PusherApp {
                     editor = editor.child(self.models_fish(cx));
                 } else if narration == "kokoro" {
                     editor = editor.child(div().px_5().text_size(px(13.)).text_color(muted(0.8))
-                        .child("Offline · Requires kokoro-onnx and local v1.0 weights. Spanish: ef_dora, em_alex, em_santa. Word timings are estimated. No Fish credits used."));
+                        .child("Offline · Requires kokoro-onnx and local v1.0 weights. Spanish: ef_dora, em_alex, em_santa. Whisper timing requires a separate local model. No Fish credits used."));
                 }
             } else {
                 let usage = s.usage.iter().filter(|u| u.role == role).fold((0,0), |(c,t),u| (c+u.calls,t+u.input+u.output+u.cache));

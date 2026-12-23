@@ -227,7 +227,7 @@ fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64,
         let profile = pusher_core::creative::Profile::load(&data, ctx.ws)?;
         let model = if profile.provider() == "fish" { Some(model.unwrap_or_else(|| fish::default_model(&data))) } else { model };
         let r = fish::CreateRequest { text: text.clone(), voice, model, format: "mp3".into(), speed, language: opt("language")?, folder: variant_audio::VOICE_FOLDER.into(), name: String::new() };
-        let key = json!([profile.provider(),profile.get("speaker"),voice_key(&r)]).to_string();
+        let key = json!([profile.provider(),profile.get("speaker"),profile.get("alignment"),voice_key(&r)]).to_string();
         let cached = turn.voices.get(&key).filter(|v| variant_audio::parse_voice(library,
             &json!({"file":v["audio"], "words_file":v["words_file"]})).is_ok());
         let (made, reused) = if let Some(made) = cached {

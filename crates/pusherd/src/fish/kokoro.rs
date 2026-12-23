@@ -98,10 +98,27 @@ pub(super) fn create(
         ));
     }
     let python = std::env::var("PUSHER_KOKORO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let alignment = if profile.get("alignment") == "whisper" {
+        let model = std::env::var_os("PUSHER_WHISPER_MODEL").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p|PathBuf::from(p).join(".local/share/pusher-whisper/model")))
+            .filter(|p|p.is_absolute() && p.join("model.bin").is_file())
+            .ok_or("Whisper timing requires a local faster-whisper model. Set PUSHER_WHISPER_MODEL or choose Estimated in Models → Voiceover.")?;
+        let interpreter = std::env::var("PUSHER_WHISPER_PYTHON").unwrap_or_else(|_| python.clone());
+        Some(vec![
+            interpreter,
+            "-c".into(),
+            include_str!("whisper.py").into(),
+            model.display().to_string(),
+            lang.into(),
+        ])
+    } else {
+        None
+    };
     synthesize(
         library,
         r,
         voice,
+        alignment,
         vec![
             python,
             "-c".into(),
@@ -119,6 +136,7 @@ fn synthesize(
     library: &Path,
     r: &CreateRequest,
     voice: Value,
+    alignment: Option<Vec<String>>,
     mut argv: Vec<String>,
 ) -> Result<Value, String> {
     use std::os::unix::fs::DirBuilderExt;
@@ -135,6 +153,12 @@ fn synthesize(
     fs::write(path.join("script.txt"), r.text.trim()).map_err(|e| e.to_string())?;
     argv.push(path.display().to_string());
     run(argv)?;
+    if let Some(mut align) = alignment {
+        align.push(path.display().to_string());
+        run(align).map_err(|e| {
+            format!("Whisper alignment failed. Verify faster-whisper and the local model: {e}")
+        })?;
+    }
     let side: Value =
         serde_json::from_slice(&fs::read(path.join("timing.json")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -143,6 +167,7 @@ fn synthesize(
     {
         return Err("Kokoro returned no timings.".into());
     }
+    pusher_core::audio::parse_sidecar(&side.to_string())?;
     let file = path.join(format!("voice.{}", r.format));
     if r.format != "wav" {
         run(vec![
@@ -188,6 +213,7 @@ with wave.open(str(p / 'voice.wav'), 'wb') as w:
         &lib,
         &req,
         get("ef_dora").unwrap(),
+        None,
         vec!["python3".into(), "-c".into(), fixture.into()],
     )
     .unwrap();
@@ -205,4 +231,33 @@ with wave.open(str(p / 'voice.wav'), 'wb') as w:
         .is_ok()
     );
     super::tests::cleanup(&data);
+}
+
+#[test]
+fn whisper_aligns_original_words_and_rejects_unrelated_speech() {
+    let test = r#"
+import sys, types, runpy, tempfile, pathlib, json
+from types import SimpleNamespace as NS
+class Whisper:
+    def __init__(self, model, **kw):
+        assert kw['local_files_only'] and kw['device']=='cpu'
+    def transcribe(self, wav, **options):
+        assert options['word_timestamps'] and options['language']=='es'
+        return [NS(words=[NS(start=.12,end=.37,word=' hola'),NS(start=.47,end=.84,word=' mundo')])], None
+sys.modules['faster_whisper']=NS(WhisperModel=Whisper)
+with tempfile.TemporaryDirectory() as td:
+    d=pathlib.Path(td)
+    (d/'timing.json').write_text(json.dumps(dict(duration=1,words=[dict(text='¡Hola'),dict(text='mundo!')])))
+    sys.argv=['align',td,'es',td]
+    exec(PROGRAM, {})
+    result=json.loads((d/'timing.json').read_text())
+    assert result['words'][1]==dict(text='mundo!',start=.47,end=.84)
+    assert result['timing']=='whisper'
+    (d/'timing.json').write_text(json.dumps(dict(duration=1,words=[dict(text='unexpected')])))
+    try: exec(PROGRAM,{})
+    except ValueError: pass
+    else: raise AssertionError("unrelated speech accepted")
+"#;
+    let source = format!("PROGRAM={}\n{test}", json!(include_str!("whisper.py")));
+    run(vec!["python3".into(), "-c".into(), source]).unwrap();
 }

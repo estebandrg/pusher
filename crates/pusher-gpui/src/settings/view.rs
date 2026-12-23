@@ -819,7 +819,7 @@ impl PusherApp {
             Err(e) => return body.child(hint(e.clone())),
         };
         for &(key, label, values) in pusher_core::creative::OPTIONS {
-            if voice != matches!(key, "voice" | "speaker") || (key == "speaker" && profile.provider() != "kokoro") {
+            if voice != matches!(key, "voice" | "speaker" | "alignment") || (matches!(key,"speaker" | "alignment") && profile.provider() != "kokoro") {
                 continue;
             }
             let mut choices = div().flex().flex_wrap().gap_2();
@@ -827,6 +827,8 @@ impl PusherApp {
                 let caption = match value {
                     "fish" => "Fish Audio · Cloud",
                     "kokoro" => "Kokoro · Local",
+                    "whisper" => "Whisper · Local",
+                    "estimated" => "Estimated",
                     other => other,
                 };
                 choices = choices.child(
