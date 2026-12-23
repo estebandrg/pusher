@@ -773,20 +773,31 @@ pub fn short_day(day: i64) -> String {
 
 // ------------------------------------------------------------- workflow --
 
-pub const STAGES: [&str; 5] = ["Draft", "Analysed", "Variants", "Scheduled", "Published"];
+pub const STAGES: [&str; 5] = ["Draft", "Analysed", "Variants", "Release", "Published"];
 
-/// Stages that exist today. The rest are shown dimmed as "next".
-pub const LIVE_STAGES: usize = 3;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Queue { All, Review, Approved, Release, Discarded }
 
-/// How far a template has got: 0 draft, 1 analysed, 2 has variants.
-pub fn stage(template: &TemplateView, variants: &[VariantView]) -> usize {
-    if variants.iter().any(|v| v.template_id == template.id && v.status != "discarded") {
-        2
-    } else if template.analysis.is_some() && template.status != "analyzing" {
-        1
-    } else {
-        0
+impl Queue {
+    pub fn accepts(self, v: &VariantView) -> bool {
+        self == Self::All || self == match v.status.as_str() {
+            "discarded" => Self::Discarded,
+            "approved" => Self::Approved,
+            "scheduled" | "rendering" | "ready" | "sent_to_inbox" | "published" => Self::Release,
+            _ => Self::Review,
+        }
     }
+
+    pub fn count(self, items: &[VariantView]) -> usize {
+        items.iter().filter(|v| self.accepts(v)).count()
+    }
+}
+
+/// Furthest milestone actually reached by a non-discarded branch of this template.
+pub fn stage(template: &TemplateView, variants: &[VariantView]) -> usize {
+    variants.iter().filter(|v| v.template_id == template.id && v.status != "discarded")
+        .map(|v| if v.status == "published" { 4 } else if Queue::Release.accepts(v) { 3 } else { 2 })
+        .max().unwrap_or_else(|| usize::from(template.analysis.is_some() && template.status != "analyzing"))
 }
 
 /// Why the Analyse button cannot be used, or `None` when it can.
@@ -1008,6 +1019,21 @@ mod tests {
     }
 
     #[test]
+    fn flow_desk_keeps_the_inbox_separate_from_published_work() {
+        let template = template(1, "analyzed", true);
+        let mut items = vec![variant(1, "draft"), variant(1,"discarded"), variant(2, "published")];
+        assert_eq!(stage(&template, &items), 2);
+        assert_eq!(Queue::Review.count(&items), 1);
+        assert_eq!(Queue::Release.count(&items), 1);
+        items.push(variant(1,"sent_to_inbox"));
+        assert_eq!(stage(&template, &items), 3);
+        items.push(variant(1,"published"));
+        assert_eq!(stage(&template, &items), 4);
+        assert_eq!(Queue::Release.count(&items), 3);
+        assert_eq!(Queue::All.count(&items), 5);
+    }
+
+    #[test]
     fn a_template_moves_through_the_stages_and_discarded_variants_do_not_count() {
         let draft = template(1, "draft", false);
         assert_eq!(stage(&draft, &[]), 0);
@@ -1018,7 +1044,7 @@ mod tests {
         assert_eq!(stage(&analysed, &[variant(1, "discarded")]), 1);
         assert_eq!(stage(&analysed, &[variant(1, "discarded"), variant(1, "approved")]), 2);
         assert_eq!(STAGES.len(), 5);
-        assert!(LIVE_STAGES < STAGES.len(), "scheduled and published are still to come");
+        assert_eq!(STAGES[4], "Published");
     }
 
     #[test]

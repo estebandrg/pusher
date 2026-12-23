@@ -35,6 +35,11 @@ impl PusherApp {
         let library_visible = self.media.open || (self.page == Page::Studio && self.studio.tab == Tab::Media);
         let candidates: Vec<_> = if library_visible {
             self.media.entries().iter().collect()
+        } else if self.page == Page::Studio && self.studio.tab == Tab::Templates {
+            let covers: std::collections::HashSet<_> = self.studio.templates.iter()
+                .flat_map(|t| t.media.iter().map(Path::new))
+                .collect();
+            self.media.entries().iter().filter(|p| covers.contains(p.as_path())).collect()
         } else {
             self.recent.iter().map(|(path, _)| path).collect()
         };
@@ -123,9 +128,11 @@ impl PusherApp {
 
     pub(crate) fn studio_media(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
-        let total = self.media.entries().len();
+        let entries = self.media.entries().iter()
+            .filter(|p| s.asset_kind.is_none_or(|kind| crate::drawer::kind_of(p).0 == kind));
+        let total = entries.clone().count();
         let shown = s.media_shown.max(MEDIA_PAGE).min(total);
-        let tiles: Vec<_> = self.media.entries().iter().take(shown).map(|p| {
+        let tiles: Vec<_> = entries.take(shown).map(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let on = s.media_selected.as_ref() == Some(p);
             let pick = p.clone();
@@ -160,15 +167,12 @@ impl PusherApp {
 
         ui::panel().id("media-pane").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).p(px(12.0)).overflow_y_scroll()
             .child(div().flex().items_center().gap(px(8.0))
-                .child(div().flex_1().text_size(px(12.0)).text_color(muted(0.65)).child("Select a file to preview it."))
+                .child(div().flex_1().text_size(px(13.)).text_color(muted(0.75)).child(format!("Library · {total} files")))
                 .child(crate::decisions::icon_action("flow-open-library", "folder-open", "Open media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                     if !app.media.open { app.toggle_media(cx); }
                 }))))
             .children(big)
-            .children(tiles.is_empty().then(|| ui::glass_card().flex().flex_col().items_center().gap_2().p_4()
-                .child(crate::postcards::film())
-                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Your media collection"))
-                .child(div().text_size(px(12.5)).text_color(muted(0.7)).child("Import videos, images and audio from the library."))))
+            .children(tiles.is_empty().then(|| ui::empty_state("folder-open","No matching files","Import media from the library or choose another filter.")))
             .child(div().flex().flex_wrap().gap(px(10.0)).children(tiles))
             .children((shown < total).then(|| button("flow-media-more", "Show more", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.studio.media_shown = app.studio.media_shown.max(MEDIA_PAGE) + MEDIA_PAGE;

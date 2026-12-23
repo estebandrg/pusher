@@ -1,4 +1,4 @@
-//! The Board (what each role is doing and on what) and the Accounts page
+//! The Accounts page
 //! (a registry of accounts on TikTok, YouTube and Instagram, each card driven by
 //! the daemon's readiness for its network). The form and the cards live in
 //! `accounts_ui`; their pure rules in `accounts_model`.
@@ -32,52 +32,6 @@ pub(super) fn channel_avatar(handle: &str, hue: u32, network: &str) -> Div {
 }
 
 impl PusherApp {
-    // ------------------------------------------------------------- board --
-
-    pub(crate) fn board_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let now = crate::studio::now_secs();
-        let cols: Vec<_> = s.board.iter().map(|c| {
-            let busy = !c.active.is_empty();
-            let assigned = s.assignments.iter().find(|a| a.role == c.role);
-            let cards = c.active.iter().map(|j| {
-                div().flex().flex_col().gap(px(3.0)).p(px(10.0)).rounded_md().border_1().border_color(hex_a(tokens::PEACH, 0x66)).bg(hex_a(tokens::PEACH, 0x10))
-                    .child(div().flex().items_center().gap(px(6.0)).child(ui::pulse_dot(tokens::PEACH, 8.0, true)).child(div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(j.label.clone())))
-                    .child(div().font_family("monospace").text_size(px(11.5)).text_color(muted(0.7)).child(format!("{}/{}", j.provider, j.model)))
-                    .child(div().text_size(px(11.5)).text_color(muted(0.55)).child(format!("{} for {}", if j.state == "queued" { "waiting" } else { "working" }, ago(now, j.created_at))))
-            });
-            let recent = c.recent.iter().map(|j| {
-                let ok = j.state == "done";
-                div().flex().flex_col().gap(px(1.0)).py(px(4.0))
-                    .child(div().flex().items_center().gap(px(6.0))
-                        .child(ui::icon(if ok { "circle-check" } else { "circle-x" }, 14.,
-                            rgb(if ok { tokens::MINT } else { tokens::ACCENT_STRONG })))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(muted(0.8)).child(j.label.clone()))
-                        .child(div().flex_none().text_size(px(11.0)).text_color(muted(0.45)).child(format!("{} ago", ago(now, j.updated_at)))))
-                    .children(j.error.clone().map(|e| div().text_size(px(11.0)).text_color(rgb(tokens::ACCENT_STRONG)).child(e)))
-            });
-            ui::panel().flex().flex_col().flex_1().min_w(px(240.0)).gap(px(8.0)).p(px(12.0))
-                .child(div().flex().items_center().gap(px(8.0))
-                    .child(ui::pulse_dot(if busy { tokens::PEACH } else { tokens::LABEL }, 9.0, busy))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(role_label(&c.role)))
-                    .child(div().flex_1())
-                    .child(div().text_size(px(11.5)).text_color(muted(0.55)).child(if busy { "working" } else { "idle" })))
-                .child(div().font_family("monospace").text_size(px(11.5)).text_color(match assigned { Some(_) => muted(0.7), None => rgb(tokens::PEACH) })
-                    .child(match assigned { Some(a) => format!("{}/{}", a.provider, a.model), None => "no model assigned".into() }))
-                .children(cards)
-                .children((!c.recent.is_empty()).then(|| caption("Recent")))
-                .children(recent)
-        }).collect();
-        ui::panel().id("board-pane").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).p(px(12.0)).overflow_y_scroll()
-            .child(div().flex().items_center().gap_2()
-                .child(ui::section_label("activity", "Live tasks", tokens::ACCENT))
-                .child(div().flex_1())
-                .child(crate::decisions::icon_action("board-models", "cpu", "Configure models")
-                    .on_click(cx.listener(|app, _, _, cx| app.go(crate::Page::Models, cx)))))
-            .child(div().flex().flex_wrap().gap(px(10.0)).children(cols))
-            .into_any_element()
-    }
-
     // ---------------------------------------------------------- accounts --
 
     fn account_call(&mut self, name: &'static str, body: Value, what: &'static str, after: impl FnOnce(&mut Self) + 'static, cx: &mut Context<Self>) {

@@ -61,6 +61,8 @@ pub(crate) enum Tone {
 
 pub(crate) struct Studio {
     tab: Tab,
+    queue: Queue,
+    asset_kind: Option<&'static str>,
     load: Load,
     loaded_at: Option<Instant>,
     templates: Vec<TemplateView>,
@@ -119,6 +121,7 @@ pub(crate) struct Studio {
     open_role: Option<usize>,
     show_usage: bool,
     selected: Option<i64>,
+    expanded_analysis: Option<i64>,
     form_open: bool,
     name: String,
     notes: String,
@@ -143,8 +146,11 @@ impl Studio {
                 Some("media") => Tab::Media,
                 Some("board") => Tab::Board,
                 Some("variants") => Tab::Variants,
-                _ => Tab::Templates,
+                Some("templates") => Tab::Templates,
+                _ => Tab::Board,
             },
+            queue: Queue::All,
+            asset_kind: None,
             load: Load::Idle,
             loaded_at: None,
             templates: vec![],
@@ -201,6 +207,7 @@ impl Studio {
             show_usage: false,
             open_role: dev_var("PUSHER_MODELS_OPEN").and_then(|v| v.parse().ok()),
             selected: None,
+            expanded_analysis: None,
             form_open: false,
             name: String::new(),
             notes: String::new(),
@@ -690,134 +697,6 @@ impl PusherApp {
             )
     }
 
-    pub(crate) fn studio_view(&self, _frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let tab = |id: &'static str, label: &str, t: Tab, cx: &mut Context<Self>| {
-            let (symbol, hue) = match t {
-                Tab::Board => ("layers", tokens::SKY_BLUE),
-                Tab::Templates => ("layout-template", tokens::PEACH),
-                Tab::Variants => ("git-branch", tokens::ACCENT),
-                Tab::Media => ("video", tokens::LILAC),
-            };
-            ui::choice(id.into(), label.to_owned(), s.tab == t, hue)
-                .h(px(32.)).child(ui::icon(symbol, 14., rgb(hue)))
-                .child(label.to_owned()).child(ui::selection_mark(s.tab == t))
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                app.studio.tab = t;
-                if t == Tab::Media {
-                    app.refresh_media(cx);
-                }
-                cx.notify();
-            }))
-        };
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .child(ui::page_title("flow", "Flow"))
-            .child(div().flex_1())
-            .child(button("flow-new", if s.form_open { "Close form" } else { "New template" }, true).on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
-                app.studio.form_open = !app.studio.form_open;
-                app.studio.tab = Tab::Templates;
-                if app.studio.form_open {
-                    let f = app.studio.name_focus.clone();
-                    window.focus(&f, cx);
-                    app.refresh_media(cx);
-                }
-                cx.notify();
-            })));
-        let tabs = div().flex().flex_none().flex_wrap().gap_2()
-            .child(tab("flow-tab-board", "Board", Tab::Board, cx))
-            .child(tab("flow-tab-templates", &format!("Templates {}", s.templates.len()), Tab::Templates, cx))
-            .child(tab("flow-tab-variants", &format!("Variants {}", s.variants.len()), Tab::Variants, cx))
-            .child(tab("flow-tab-media", &format!("Media {}", self.media.entries().len()), Tab::Media, cx));
-        let body = self.studio_gate(cx).unwrap_or_else(|| match s.tab {
-            Tab::Board => self.board_view(cx),
-            Tab::Templates => self.studio_templates(narrow, cx),
-            Tab::Variants => self.studio_variants(cx),
-            Tab::Media => self.studio_media(cx),
-        });
-        div()
-            .id("flow-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .p(px(12.0))
-            .gap(px(8.0))
-            .child(header)
-            .child(tabs)
-            .children(s.message.clone().map(|(t, m)| note(t, &m)))
-            .child(body)
-            .into_any_element()
-    }
-
-    fn studio_templates(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        if s.templates.is_empty() {
-            if s.form_open {
-                return self.studio_form(cx).flex_1().into_any_element();
-            }
-            let steps = [
-                ("01", "Set the style", "Describe the hook, pacing and tone to reuse."),
-                ("02", "Explore variations", "Analyze the template and generate alternate scripts."),
-                ("03", "Plan a release", "Review a variant, then choose an account and time."),
-            ];
-            return div().id("flow-intro").flex_1().min_h_0().overflow_y_scroll()
-                .child(div().flex().justify_center().px_4().py(px(if narrow { 24. } else { 56. }))
-                    .child(div().w_full().max_w(px(440.)).flex().flex_col()
-                        .child(div().pb_4().text_size(px(21.)).font_weight(FontWeight::SEMIBOLD)
-                            .child("Start with a template"))
-                        .children(steps.map(|(number, title, hint)| {
-                            div().flex().items_start().gap_3().py_3()
-                                .border_t_1().border_color(hex_a(tokens::TEXT, 0x16))
-                                .child(div().flex_none().pt(px(2.)).w(px(22.)).text_size(px(11.))
-                                    .text_color(muted(0.55)).child(number))
-                                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                                    .child(div().text_size(px(12.)).text_color(muted(0.72)).child(hint)))
-                        }))))
-                .into_any_element();
-        }
-        let rows: Vec<_> = s.templates.iter().map(|t| {
-            let id = t.id;
-            let active = s.selected_template().is_some_and(|x| x.id == id) && !s.form_open;
-            let (label, hue) = template_chip(&t.status);
-            div()
-                .id(SharedString::from(format!("template-{id}")))
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(3.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded_md()
-                .border_1()
-                .border_color(if active { hex_a(tokens::ACCENT, 0x66) } else { hex_a(tokens::TEXT, 0x00) })
-                .bg(if active { rgb(tokens::ROW_ACTIVE) } else { hex_a(tokens::TEXT, 0x00) })
-                .cursor_pointer()
-                .hover(|st| st.bg(hex_a(tokens::TEXT, 0x0d)))
-                .child(div().flex().items_center().gap(px(6.0)).child(pill(label, hue)).child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).child(t.name.clone())))
-                .child(div().text_size(px(11.0)).text_color(muted(0.5)).child(format!("{} media · {} variants", t.media.len(), s.variants.iter().filter(|v| v.template_id == id && v.status != "discarded").count())))
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    app.studio.selected = Some(id);
-                    app.studio.form_open = false;
-                    cx.notify();
-                }))
-        }).collect();
-        let list = ui::panel().flex().flex_col().min_h_0().p(px(6.0)).child(
-            div().id("template-list").flex().flex_col().flex_1().min_h_0().gap(px(2.0)).overflow_y_scroll().children(rows),
-        );
-        let right = if s.form_open { self.studio_form(cx) } else { self.studio_detail(cx) };
-        if narrow {
-            if s.form_open || s.selected.is_some() { right.into_any_element() } else { list.flex_1().into_any_element() }
-        } else {
-            div().flex().flex_1().min_h_0().gap(px(8.0)).child(list.w(px(280.0)).flex_none()).child(right.flex_1().min_w_0()).into_any_element()
-        }
-    }
-
     fn studio_form(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.studio;
         let media: Vec<_> = self.media.entries().iter().map(|p| {
@@ -825,7 +704,17 @@ impl PusherApp {
             let on = s.picked.contains(&path);
             let name = base_name(&path).to_owned();
             let toggle = path.clone();
-            chip_button(SharedString::from(format!("pick-{path}")), format!("{}{name}", if on { "✓ " } else { "" }), on, tokens::MINT).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+            let (icon, hue) = crate::drawer::kind_of(p);
+            div().id(SharedString::from(format!("pick-{path}"))).tab_index(0)
+                .aria_label(path).aria_selected(on).cursor_pointer()
+                .flex().items_center().gap_2().p_3().rounded(px(12.)).w(px(220.)).max_w_full()
+                .border_1().border_color(hex_a(hue, if on { 0xb0 } else { 0x28 }))
+                .bg(hex_a(hue, if on { 0x20 } else { 0x07 }))
+                .hover(move |d| d.bg(hex_a(hue,0x19)).border_color(rgb(hue)))
+                .child(ui::icon(icon, 18., rgb(hue)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(name))
+                .child(ui::selection_mark(on))
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 let picked = &mut app.studio.picked;
                 match picked.iter().position(|x| x == &toggle) {
                     Some(i) => {
@@ -836,46 +725,40 @@ impl PusherApp {
                 cx.notify();
             }))
         }).collect();
-        ui::panel()
-            .id("template-form")
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap(px(10.0))
-            .p(px(14.0))
-            .overflow_y_scroll()
-            .child(ui::section_label("layout-template", "New template", tokens::PEACH))
-            .child(div().text_size(px(12.0)).text_color(muted(0.6)).child("A model reads the name, notes and file names, and writes down the style, structure and rules. It cannot open the files themselves."))
-            .child(self.studio_field(Field::Name, "tpl-name".into(), "Name", &s.name, "e.g. Night walk reel", false, cx))
-            .child(self.studio_field(Field::Notes, "tpl-notes".into(), "Notes: style, pace, what to keep", &s.notes, "Fast cuts, neon mood, no voice-over, 15 seconds…", true, cx))
-            .child(div().text_size(px(11.0)).text_color(muted(0.7)).child(format!("Reference media from your library ({} selected)", s.picked.len())))
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(media))
-            .children(self.media.entries().is_empty().then(|| div().text_size(px(12.0)).text_color(muted(0.6)).child("The media library is empty. Import files from the folder icon first.")))
-            .children(s.form_status.clone().map(|(t, m)| note(t, &m)))
-            .child(div().flex().gap(px(8.0))
-                .child(button("tpl-create", "Create template", true).on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.studio_create_template(cx))))
-                .child(crate::decisions::icon_action("tpl-cancel", "x", "Cancel").on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+        div().id("template-form").flex().flex_col().min_h_0().gap_4()
+            .child(div().flex().items_center().gap_3()
+                .child(ui::icon_tile("layout-template", 40., tokens::PEACH))
+                .child(div().flex_1().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).child("Creative brief"))
+                .child(crate::decisions::icon_action("tpl-cancel", "x", "Cancel").on_click(cx.listener(|app, _, _, cx| {
                     app.studio.form_open = false;
                     cx.notify();
                 }))))
-    }
-
-    fn studio_strip(&self, t: &TemplateView) -> Div {
-        let at = stage(t, &self.studio.variants);
-        div().flex().flex_wrap().items_center().gap(px(6.0)).children(STAGES.iter().enumerate().map(|(i, name)| {
-            let live = i < LIVE_STAGES;
-            let reached = live && i <= at;
-            let hue = if reached { tokens::MINT } else if live { tokens::TEXT } else { tokens::LABEL };
-            div().flex().items_center().gap(px(4.0))
-                .child(div().px(px(9.0)).py(px(3.0)).rounded_full().border_1().border_color(hex_a(hue, if reached { 0x99 } else { 0x33 })).bg(hex_a(hue, if reached { 0x22 } else { 0x00 }))
-                    .text_size(px(11.5)).text_color(rgb(hue)).child(if live { (*name).to_owned() } else { format!("{name} · next") }))
-                .children((i + 1 < STAGES.len()).then(|| div().text_color(muted(0.35)).child("›")))
-        }))
+            .child(div().id("brief-scroll").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap_4()
+                .child(div().flex().flex_none().flex_col().gap_3().rounded(px(16.)).p_4().bg(ui::wash(0x271c28,0x17121c))
+                    .child(self.studio_field(Field::Name, "tpl-name".into(), "Template name", &s.name, "Night walk reel", false, cx))
+                    .child(self.studio_field(Field::Notes, "tpl-notes".into(), "Style, pacing and constraints", &s.notes, "Fast cuts, neon lights, no voice-over, 15 seconds…", true, cx)))
+                .child(div().flex().flex_none().items_center().flex_wrap().gap_2()
+                    .child(ui::section_label("folder-open","References",tokens::LILAC))
+                    .child(pill(&format!("{} selected",s.picked.len()),tokens::LILAC))
+                    .child(div().flex_1())
+                    .child(button("brief-library","Open library",false).on_click(cx.listener(|app, _, _, cx| {
+                        if !app.media.open { app.toggle_media(cx); }
+                    }))))
+                .child(div().text_size(px(12.)).text_color(muted(0.7))
+                    .child("The analyst reads file names, not file contents. Describe what matters in your brief."))
+                .child(div().flex().flex_none().flex_wrap().gap_2().children(media)))
+            .children(s.form_status.clone().map(|(t, m)| note(t, &m)))
+            .child(div().flex().flex_none().justify_end()
+                .child(button("tpl-create", "Create template", true).on_click(cx.listener(|app, _, _, cx| app.studio_create_template(cx)))))
     }
 
     fn studio_detail(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.studio;
-        let pane = ui::panel().id("template-detail").flex().flex_col().min_h_0().gap(px(10.0)).p(px(14.0)).overflow_y_scroll();
+        let pane = div().id("template-detail").flex().flex_col().min_h_0().gap_4().overflow_y_scroll()
+            .child(div().flex().flex_none().items_center().gap_2()
+                .child(crate::decisions::icon_action("tpl-gallery","chevron-left","Back to templates")
+                    .on_click(cx.listener(|app, _, _, cx| { app.studio.selected = None; cx.notify(); })))
+                .child(div().text_size(px(13.)).text_color(muted(0.68)).child("All templates")));
         let Some(t) = s.selected_template() else {
             return pane.items_center().justify_center().child(div().text_size(px(12.5)).text_color(muted(0.55)).child("Create a template to start the flow."));
         };
@@ -886,23 +769,39 @@ impl PusherApp {
         let count = s.count;
         let own: Vec<&VariantView> = s.variants.iter().filter(|v| v.template_id == id && v.status != "discarded").collect();
         pane
-            .child(div().flex().items_center().gap(px(8.0)).child(div().flex_1().min_w_0().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(t.name.clone())).child(pill(label, hue)))
-            .child(self.studio_strip(t))
-            .children((!t.notes.trim().is_empty()).then(|| section("Notes", t.notes.clone())))
-            .children((!t.media.is_empty()).then(|| section("Reference media", t.media.iter().map(|m| format!("• {}", base_name(m))).collect::<Vec<_>>().join("\n"))))
+            .child(div().flex().flex_none().flex_col().gap_3().p_4().rounded(px(18.)).bg(ui::wash(0x321e30,0x151421))
+                .child(div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0().text_size(px(23.)).font_weight(FontWeight::SEMIBOLD).child(t.name.clone()))
+                    .child(pill(label, hue)))
+                .child(self.studio_strip(t))
+                .children((!t.notes.trim().is_empty()).then(|| section("Brief", t.notes.clone())))
+                .children((!t.media.is_empty()).then(|| div().flex().flex_wrap().gap_1()
+                    .children(t.media.iter().map(|m| pill(base_name(m),tokens::LILAC))))))
             .children(t.error.clone().map(|e| note(Tone::Bad, &format!("Last attempt failed: {e}"))))
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                .child(button("tpl-analyse", if t.analysis.is_some() { "Analyse again" } else { "Analyse" }, true).opacity(if analyse_why.is_some() { 0.5 } else { 1.0 })
+                .child(button("tpl-analyse", if t.analysis.is_some() { "Analyse again" } else { "Analyse" }, t.analysis.is_none()).opacity(if analyse_why.is_some() { 0.5 } else { 1.0 })
                     .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         if analyse_blocker(app.daemon_online, app.studio.assigned("template_analyst"), app.studio.selected_template().map_or("", |t| t.status.as_str())).is_none() {
                             app.studio_command("template.analyze", json!({ "id": id }), "Analysis", None, cx);
                         }
                     })))
                 .children(analyse_why.map(|w| div().text_size(px(12.0)).text_color(muted(0.6)).child(w))))
-            .children(t.analysis.as_ref().map(|a| div().flex().flex_col().gap(px(10.0)).children(analysis_sections(a).into_iter().map(|(title, body)| section(title, body)))))
+            .children(t.analysis.as_ref().map(|a| {
+                let open = s.expanded_analysis == Some(id);
+                div().flex().flex_col().flex_none().gap_3().rounded(px(14.)).p_3().bg(hex_a(tokens::LILAC,0x0f))
+                    .child(div().id("analysis-toggle").tab_index(0).cursor_pointer()
+                        .flex().items_center().gap_2().text_size(px(14.)).text_color(rgb(tokens::LILAC))
+                        .child(ui::icon(if open { "chevron-down" } else { "chevron-right" },16.,rgb(tokens::LILAC)))
+                        .child("Style analysis")
+                        .on_click(cx.listener(move |app,_,_,cx| {
+                            app.studio.expanded_analysis = (!open).then_some(id);
+                            cx.notify();
+                        })))
+                    .when(open, |d| d.children(analysis_sections(a).into_iter().map(|(title, body)| section(title, body))))
+            }))
             .children(t.analysis.is_some().then(|| {
-                div().flex().flex_col().gap(px(8.0))
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(format!("Variants ({})", own.len())))
+                div().flex().flex_none().flex_col().gap_3()
+                    .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(format!("Variants · {}", own.len())))
                     .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                         .child(button("count-less", "−", false).aria_label("Fewer variants").on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = app.studio.count.saturating_sub(1).max(1); cx.notify(); })))
                         .child(div().text_size(px(13.0)).child(format!("{count}")))
@@ -919,48 +818,9 @@ impl PusherApp {
             }))
     }
 
-    fn studio_variant_card(&self, v: &VariantView, cx: &mut Context<Self>) -> Div {
-        let id = v.id;
-        let hue = match v.status.as_str() {
-            "approved" => tokens::MINT,
-            "discarded" => tokens::LABEL,
-            _ => tokens::LILAC,
-        };
-        let act = |key: &'static str, label: &'static str, status: &'static str, primary: bool, cx: &mut Context<Self>| {
-            button(SharedString::from(format!("{key}-{id}")), label, primary).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                app.studio_command("variant.set_status", json!({ "id": id, "status": status }), "Update", None, cx);
-            }))
-        };
-        ui::glass_card().flex().flex_col().gap(px(8.0)).p(px(14.0))
-            .child(div().flex().items_center().gap(px(6.0)).child(pill(&v.status, hue)).child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(v.title.clone())))
-            .children((!v.hook.is_empty()).then(|| div().text_size(px(12.5)).text_color(muted(0.9)).child(format!("Hook: {}", v.hook))))
-            .children((!v.beats.is_empty()).then(|| div().text_size(px(12.0)).text_color(muted(0.75)).child(v.beats.iter().enumerate().map(|(i, b)| format!("{}. {b}", i + 1)).collect::<Vec<_>>().join("\n"))))
-            .children((!v.media.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(format!("Media: {}", v.media.iter().map(|m| base_name(m)).collect::<Vec<_>>().join(", ")))))
-            .children((!v.audio.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.55)).child(v.audio.clone())))
-            .child(div().flex().gap(px(6.0))
-                .child(act("approve", "Approve", "approved", true, cx))
-                .child(act("discard", "Discard", "discarded", false, cx)))
-            .child(crate::metrics::numbers(&v.metrics))
-            .children(self.variant_publishing(v, cx))
-    }
-
-    fn studio_variants(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let groups: Vec<_> = s.templates.iter().filter_map(|t| {
-            let own: Vec<&VariantView> = s.variants.iter().filter(|v| v.template_id == t.id).collect();
-            (!own.is_empty()).then(|| {
-                div().flex().flex_col().gap(px(6.0))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::ACCENT)).child(t.name.clone()))
-                    .children(own.iter().map(|v| self.studio_variant_card(v, cx)))
-            })
-        }).collect();
-        ui::panel().id("variants-pane").flex().flex_col().flex_1().min_h_0().gap(px(12.0)).p(px(12.0)).overflow_y_scroll()
-            .children(groups.is_empty().then(|| ui::empty_state("git-branch", "No variants yet", "Analyze a template, then generate scripts from its detail page.")))
-            .children(groups)
-            .into_any_element()
-    }
 }
-
+#[path = "flow_desk.rs"]
+mod flow_desk;
 #[path = "models_page.rs"]
 mod models_page;
 #[path = "crew_pages.rs"]
@@ -992,6 +852,7 @@ impl PusherApp {
     pub(crate) fn open_recent(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         self.studio.tab = Tab::Media;
         self.compact_sidebar = false;
+        self.studio.asset_kind = None;
         self.studio.media_selected = Some(path);
         self.go(Page::Studio, cx);
         cx.notify();
