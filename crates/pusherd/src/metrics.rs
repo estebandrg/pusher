@@ -313,6 +313,20 @@ fn one_line(text: &str, max: usize) -> String {
     if flat.chars().count() <= max { flat } else { format!("{}…", flat.chars().take(max - 1).collect::<String>()) }
 }
 
+/// Do not compare raw totals across accounts with different audience sizes.
+pub(crate) fn creative_baseline(store:&Store, ws:i64)->String {
+    let mut groups:BTreeMap<String,Vec<i64>>=BTreeMap::new();
+    for post in store.day_posts(ws).unwrap_or_default() {
+        groups.entry(post.account).or_default().push(post.views);
+    }
+    groups.into_iter().filter(|(_,v)|v.len()>=LEARN_MIN_POSTS).take(6).map(|(account,mut v)|{
+        v.sort_unstable();
+        let n=v.len();
+        let median=(v[(n-1)/2] as f64+v[n/2] as f64)/2.;
+        format!("{}: median {median} views across {n} posts at 24 h",one_line(&account,40))
+    }).collect::<Vec<_>>().join("; ")
+}
+
 /// "What worked so far" for the Planner and the Variant writer: the best and worst variants by
 /// views at 24 h and each account's best local hours, from the stored numbers of this workspace only.
 /// `None` until at least 3 posts have a 24 h measure. Bounded; every number is a stored integer
@@ -453,6 +467,8 @@ mod tests {
         assert_eq!(what_worked(&s, DEFAULT_WORKSPACE), None, "two posts are not enough");
         post(&mut s, DEFAULT_WORKSPACE, "@a", 9, "Three", 3, &[(DAY1, 30)]);
         assert!(what_worked(&s, DEFAULT_WORKSPACE).is_some_and(|b| b.starts_with("What worked so far")));
+        assert!(creative_baseline(&s, DEFAULT_WORKSPACE).contains("@a: median 20 views across 3 posts"));
+        assert!(creative_baseline(&s, 987).is_empty());
     }
 
     // S7

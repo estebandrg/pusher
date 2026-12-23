@@ -1149,3 +1149,24 @@ fn earshot_real_local_sound_in_chat_becomes_a_playable_workspace_file() {
     assert!(crate::compose::probe(&path).unwrap().has_audio);
     assert!(plan.prompts.lock().unwrap()[1].contains(rel));
 }
+
+#[test]
+fn original_music_in_chat_is_a_workspace_wav_with_a_tempo_grid() {
+    let e = env();
+    assert!(call(&e,"music.create",json!({"duration":1.0,"bpm":999})).is_err());
+    assert!(ls(&e.lib).is_empty());
+    let plan = Plan::new(done_after(1,vec![pusher("music.create",json!({"mood":"orbit","duration":2.0,"bpm":120}))]));
+    let (_,rows) = chat(&e,"Create music",plan.clone());
+    assert_eq!(rows[0]["status"],"done","{}",rows[0]["detail"]);
+    let result = &rows[0]["data"]["result"];
+    let rel = result["file"].as_str().unwrap();
+    let path = e.lib.join(rel);
+    assert_eq!(rows[0]["data"]["paths"],json!([path]));
+    assert_eq!(result["beat_seconds"],0.5);
+    assert_eq!(ls(&e.lib),[rel]);
+    assert_eq!(crate::compose::probe(&path).unwrap().duration,2.);
+    let wav = std::fs::read(&path).unwrap();
+    assert_eq!(&wav[..4],b"RIFF");
+    assert!(wav[44..].iter().any(|v| *v>0));
+    assert!(plan.prompts.lock().unwrap()[1].contains(rel));
+}

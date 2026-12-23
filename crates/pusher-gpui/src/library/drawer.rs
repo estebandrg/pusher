@@ -380,8 +380,8 @@ impl PusherApp {
         cx.notify();
     }
 
-    fn make_sound(&mut self, description: String, cx: &mut Context<Self>) {
-        if self.media.busy || description.trim().is_empty() {
+    fn make_sound(&mut self, description: String, music: Option<(&'static str, u32)>, cx: &mut Context<Self>) {
+        if self.media.busy || (music.is_none() && description.trim().is_empty()) {
             self.media.name_dialog = Some(NameDialog::Sound(description));
             self.media.status = if self.media.busy { "Wait for the library to finish." } else { "Describe a sound first." }.into();
             cx.notify();
@@ -390,12 +390,15 @@ impl PusherApp {
         let client = self.client.clone();
         let workspace = client.workspace;
         self.media.busy = true;
-        self.media.status = "Earshot · Creating a local WAV…".into();
+        self.media.status = if music.is_some() { "Composing an instrumental…" } else { "Earshot · Creating a local WAV…" }.into();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let request = serde_json::json!({"description":description});
+            let (command, request) = match music {
+                Some((mood, bpm)) => ("music.create", serde_json::json!({"duration":15,"mood":mood,"bpm":bpm})),
+                None => ("sound.create", serde_json::json!({"description":description})),
+            };
             let result = cx.background_executor().spawn(async move {
-                client.call("sound.create",&request,std::time::Duration::from_secs(70))
+                client.call(command,&request,std::time::Duration::from_secs(70))
             }).await;
             let _ = this.update(cx, |app, cx| {
                 if app.client.workspace != workspace { return; }
@@ -422,7 +425,7 @@ impl PusherApp {
         let Some(dialog) = self.media.name_dialog.take() else { return };
         let current = self.media.current.clone();
         match dialog {
-            NameDialog::Sound(description) => self.make_sound(description, cx),
+            NameDialog::Sound(description) => self.make_sound(description, None, cx),
             NameDialog::New(name) => self.run_fs(cx, move |root| {
                 let made = folders::create(root, &current, &name)?;
                 Ok(FsOutcome::Done { status: format!("Created folder {}.", label(&made)), moved: Vec::new() })
@@ -672,6 +675,15 @@ impl PusherApp {
                             app.media.name_dialog = Some(NameDialog::Sound(prompt.into()));
                             window.focus(&app.media.name_focus, cx);
                             cx.notify();
+                        })))))
+                    .child(div().text_size(px(11.5)).text_color(tokens::muted(0.7)).child("Or compose a 15-second instrumental"))
+                    .child(div().flex().flex_wrap().gap_1().children([
+                        ("Orbit · 96", "orbit", 96), ("Lift · 120", "lift", 120), ("Dusk · 72", "dusk", 72),
+                    ].map(|(label, mood, bpm)| button(SharedString::from(format!("music-{mood}")), label)
+                        .on_click(cx.listener(move |app,_,_,cx| {
+                            if let Some(NameDialog::Sound(draft)) = app.media.name_dialog.take() {
+                                app.make_sound(draft, Some((mood,bpm)), cx);
+                            }
                         })))))
                     .child(div().flex().items_center().gap_2()
                         .child(crate::decisions::button("sfx-render","Create WAV",true).flex_1()

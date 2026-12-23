@@ -291,7 +291,8 @@ impl PusherApp {
             return;
         };
         let card = am::has_actions(&live.run.steps).then(|| am::snapshot(job, live.elapsed().as_secs_f32(), &live.run.steps));
-        if live.run.steps.iter().any(|s| am::command(s) == "sound.create") {
+        if live.run.steps.iter().any(|s| matches!(am::command(s).as_str(), "sound.create" | "music.create" | "voice.create" | "variant.voiceover")
+            || s.data["voice"]["made"] == true) {
             self.mention.fetched = false;
             self.refresh_media(cx);
         }

@@ -367,6 +367,7 @@ impl PusherApp {
                 let label = match am::command(s).as_str() {
                     "photos.create" => "Photos created",
                     "sound.create" => "Earshot · Sound created",
+                    "music.create" => "Studio · Instrumental created",
                     _ => "Media files",
                 };
                 let count = if media.len() == 1 { "1 file".to_owned() } else { format!("{} files", media.len()) };

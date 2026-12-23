@@ -28,8 +28,8 @@ const MAX_ATTACHED: usize = 20;
 const MAX_CODE: usize = 60_000;
 
 const GSAP_CDN: &str = "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js";
-const TOOLS: [&str; 16] = [
-    "tool_help",
+const TOOLS: [&str; 17] = [
+    "tool_help", "creative_library",
     "create_video", "create_template", "analyze_template", "generate_variants", "set_variant_status", "schedule", "unschedule",
     "add_account", "create_campaign", "pause_campaign", "resume_campaign", "create_experiment", "experiment_status", "pusher", "think",
 ];
@@ -247,6 +247,7 @@ fn opt_str<'a>(a: &'a Value, k: &str) -> &'a str {
 fn step_title(tool: &str, a: &Value) -> String {
     let name = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").chars().take(60).collect::<String>();
     match tool {
+        "creative_library" => "Searching saved scenes".into(),
         "tool_help" => "Checking command arguments".into(),
         "create_video" if a.get("repair_step").is_some() => "Repairing video".into(),
         "create_video" => format!("Creating video “{}”", name("title")),
@@ -293,6 +294,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::age
             }
             result
         }
+        "creative_library" => Ok((Some("Workspace scene library".into()),revisions::search(ctx,a)?)),
         "tool_help" => crate::agent_commands::help(a),
         "create_template" => create_template(ctx, a),
         "analyze_template" => analyze_template(ctx, step, a),
@@ -828,7 +830,7 @@ fn workspace_context(ctx: &Ctx) -> Result<String, String> {
         .map(|x| format!("- {} at {} ({})", x.account, local_text(&ctx.tz, x.at, "%Y-%m-%d %H:%M"), x.state.as_str()))
         .collect();
     let learned = if pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?.get("learning") == "on" {
-        crate::metrics::what_worked(&s, ctx.ws).map(|b| format!("{b}\nTreat this as observational evidence only. Propose one testable change, never a causal claim.\n\n")).unwrap_or_default()
+        crate::metrics::what_worked(&s, ctx.ws).map(|b| format!("{b}\n{}\nTreat this as observational evidence only. Propose one testable change against the same account baseline, never a causal claim.\n\n",crate::metrics::creative_baseline(&s,ctx.ws))).unwrap_or_default()
     } else { String::new() };
     let rules = RULES.iter().map(|r| format!("- {}", r.description())).collect::<Vec<_>>().join("\n");
     Ok(format!(
@@ -932,6 +934,7 @@ you use it in the markup as assets/<name>: the answer gives the mapping (library
 `audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon saves narration to voiceovers/. Workspace provider: {narration}) \
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
+- creative_library {{query?, revision?, scene?}}: search recent workspace projects by shot or title. For edits across turns first locate the correct project. Inspect a shot by revision and scene. To reuse it in a NEW video, put {{id, reuse:{{revision,scene}}, duration?}} in scenes. Media paths must still exist. \
 Storyboard mode: {storyboard}. Interactive stops before export: tell the owner to use Render on the card, never claim an MP4 exists. For an edit or rollback use create_video {{revision: string, scene?: id, changes?: {{duration?,html?,css?,script?,word?,beat?}}, title?, assets?, audio?, css?}}. Omitted fields and recorded narration stay intact. \
 Prefer modular create_video {{title, scenes:[{{id,title,duration,html,css?,script?,word?,beat?}}],css?,assets?,audio?}} for multiple shots. Use 1–16 scenes, unique short ASCII ids, total 0.5–60 s. No top-level html/script/duration in this mode. Each section is already a timed clip: its children need no clip attributes. CSS is scoped; script gets root, local tl and duration. Cuts follow durations or a 1-based narration word or detected music onset after the opening scene. Keep cuts chronological. \
 If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{scene?:id, field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
@@ -952,7 +955,7 @@ a video is composed with create_video from any library files (assets) and audio;
 A request for a video means one finished mp4 made by create_video with its sound inside: do not create templates, variants, approvals, schedules or posts for it. Never approve, schedule, publish or delete unless the owner asked for exactly that. \
 When the owner gives a length, write the voice script to fit it (about 2.3 words per second in Spanish) and say the final length that create_video reports. \
 When the owner describes a voice (\"mujer motivadora\", \"voz grave\"), search with the pusher command voice.search (query, language), pick the best match and say which voice you used; use the exact title or id in audio.voice.voice. \
-Captions only when the owner asks for them. Use library.list for existing music and effects. For requested new or missing sound effects, use pusher sound.create (local Earshot, describe the sound in English), then reuse its returned file in audio.sfx with at in seconds. Never invent paths or synthesize speech or songs with Earshot. \
+Captions only when the owner asks for them. Use library.list for existing music and effects. For an original instrumental use pusher music.create, then audio.music with its returned file. Use beat_seconds to time cuts exactly. For requested new or missing sound effects, use pusher sound.create (local Earshot, describe the sound in English), then reuse its returned file in audio.sfx with at in seconds. Never invent paths or synthesize speech or songs with Earshot. \
 If the only remaining task is one final video, include a short final message in the owner’s language as finish_reply on the action (outside args). It will be used only if the file passes measurement. Otherwise omit it. After create_video, check the measured result against what was asked (length, has_audio, size, the voice) and fix it with another create_video or say plainly what differs. \
 When something is truly not possible with the tools, say exactly what is missing instead of detouring through templates, variants or scheduling.\n\
 {generic}\
@@ -1078,7 +1081,7 @@ fn run_loop(ctx: &Ctx) {
                             transcript.push(format!("Round {round} {tool}: {} unchanged (same lookup)", data["command"]));
                             continue;
                         }
-                        let limit = if tool == "pusher" || tool == "tool_help" { MAX_RESULT * 3 } else { MAX_RESULT };
+                        let limit = if tool == "pusher" || tool == "tool_help" || tool == "creative_library" { MAX_RESULT * 3 } else { MAX_RESULT };
                         transcript.push(format!("Round {round} action {} {tool}: ok {}", n + 1, clip(&crate::agent_commands::for_the_model(&data).to_string(), limit)));
                     }
                     Err(f) => {

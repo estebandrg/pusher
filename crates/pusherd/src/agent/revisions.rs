@@ -29,6 +29,12 @@ fn interactive_board_round_trips_and_renders_without_another_model_call() {
     assert_eq!(changed["scenes"][0]["duration"], 3);
     assert_eq!(changed["scenes"][1]["html"], "Bye");
     assert!(resolve(&c, &json!({"revision":"../bad"})).is_err());
+    let catalog = search(&c, &json!({"query":"orbit"})).unwrap();
+    assert_eq!(catalog["matches"][0]["revision"], id);
+    let reused=resolve(&c,&json!({"title":"Clone","scenes":[{"id":"outro","reuse":{"revision":id,"scene":"end"},"duration":1}]})).unwrap();
+    assert_eq!(reused["scenes"][0]["html"], "Bye");
+    assert_eq!(reused["scenes"][0]["id"], "outro");
+    assert_eq!(reused["scenes"][0]["duration"], 1);
     let mut direct = ctx(&db, Script::new(vec![]), &base, ok_check());
     direct.message = format!("/render {id}");
     run(&direct);
@@ -102,7 +108,7 @@ pub(super) fn save(ctx: &Ctx, n: usize, input: &Value, data: &mut Value) -> Resu
 
 pub(super) fn resolve(ctx: &Ctx, args: &Value) -> Result<Value, String> {
     let Some(id) = args.get("revision") else {
-        return Ok(args.clone());
+        return expand(ctx, args);
     };
     let id = id.as_str().ok_or("revision must be a string")?;
     flow::only(
@@ -161,4 +167,118 @@ pub(super) fn render(ctx: &Ctx, id: &str) -> Result<String, String> {
             Err(f.msg)
         }
     }
+}
+
+fn shot<'a>(record: &'a Value, id: &str) -> Result<&'a Value, String> {
+    record["source"]["scenes"]
+        .as_array()
+        .and_then(|ss| ss.iter().find(|s| s["id"] == id))
+        .ok_or_else(|| "Scene not found in that revision.".into())
+}
+
+fn expand(ctx: &Ctx, args: &Value) -> Result<Value, String> {
+    let mut source = args.clone();
+    let mut assets = Vec::new();
+    if let Some(scenes) = source.get_mut("scenes").and_then(Value::as_array_mut) {
+        if scenes.len() > 16 {
+            return Err("Provide 1–16 scenes.".into());
+        }
+        for scene in scenes {
+            let Some(reuse) = scene.get("reuse") else {
+                continue;
+            };
+            let record = read(ctx, arg_str(reuse, "revision")?)?;
+            let mut original = shot(&record, arg_str(reuse, "scene")?)?.clone();
+            let fields = original.as_object_mut().ok_or("Invalid saved scene.")?;
+            // Cues are relative to the previous soundtrack. Reuse visual content only.
+            fields.remove("word");
+            fields.remove("beat");
+            for (key, value) in scene.as_object().ok_or("Invalid reuse request.")? {
+                if key != "reuse" {
+                    fields.insert(key.clone(), value.clone());
+                }
+            }
+            *scene = original;
+            if let Some(files) = record["source"]["assets"].as_array() {
+                for f in files {
+                    if !assets.contains(f) {
+                        assets.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !assets.is_empty() {
+        if let Some(files) = source["assets"].as_array() {
+            for f in files {
+                if !assets.contains(f) {
+                    assets.push(f.clone())
+                }
+            }
+        } else if !source["assets"].is_null() {
+            return Err("assets must be a list".into());
+        }
+        source["assets"] = json!(assets);
+    }
+    Ok(source)
+}
+
+fn summary(record: &Value) -> Value {
+    json!({"revision":record["revision"],"parent":record["source"]["parent"],"title":record["source"]["title"],
+        "scenes":record["board"],"canvas":record["canvas"]})
+}
+
+pub(super) fn search(ctx: &Ctx, args: &Value) -> Result<Value, String> {
+    let fields = flow::only(
+        args.as_object().ok_or("Expected a search")?,
+        &["query", "revision", "scene"],
+    )?;
+    let query = flow::opt_text(fields, "query")?.trim().to_lowercase();
+    if let Some(id) = args.get("revision") {
+        let record = read(ctx, id.as_str().ok_or("revision must be a string")?)?;
+        if let Some(scene) = args.get("scene") {
+            return Ok(
+                json!({"scene":shot(&record,scene.as_str().ok_or("scene must be a string")?)?,"assets":record["source"]["assets"]}),
+            );
+        }
+        return Ok(summary(&record));
+    }
+    if args.get("scene").is_some() {
+        return Err("Specify a revision to inspect a shot.".into());
+    }
+    let list = match fs::read_dir(directory(ctx)) {
+        Ok(list) => list,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"matches":[]})),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut files: Vec<_> = list
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?;
+            let (a, b) = id.split_once('-')?;
+            Some((
+                a.parse::<u64>().ok()?,
+                b.parse::<u64>().ok()?,
+                id.to_owned(),
+            ))
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let mut matches = Vec::new();
+    for (_, _, id) in files.into_iter().take(100) {
+        crate::stop::check()?;
+        let Ok(record) = read(ctx, &id) else { continue };
+        let item = summary(&record);
+        if query.is_empty() || item.to_string().to_lowercase().contains(&query) {
+            matches.push(item);
+            if matches.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(json!({"matches":matches}))
 }

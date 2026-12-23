@@ -177,11 +177,28 @@ fn review_two_real_shots_and_the_cut() {
         {"id":"outro","duration":1.5,"html":"<div style='position:absolute;inset:30%;background:#a0b7ff'></div>","script":"tl.to('div',{rotation:20,duration:1})"}
     ]});
     let page = scenes::compile(&source, None).unwrap();
-    let html = composition(
+    let track = crate::music::create(
+        &dir,
+        json!({"duration":3,"bpm":120,"mood":"orbit"})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    let audio = crate::agent_video::Extra {
+        body: format!(
+            r#"<audio class="clip" id="score" data-start="0" data-duration="3" data-track-index="7" src="{}"></audio>"#,
+            track["file"].as_str().unwrap()
+        ),
+        css: String::new(),
+        marker: String::new(),
+    };
+    let html = composition_at(
         3.,
         opt_str(&page, "html"),
         opt_str(&page, "css"),
         opt_str(&page, "script"),
+        Some(&audio),
+        (1920, 1080),
     );
     fs::copy(
         tools.join("hyperframes/dist/vendor/npm/gsap@3.15.0/dist/gsap.min.js"),
@@ -198,7 +215,7 @@ fn review_two_real_shots_and_the_cut() {
     )
     .unwrap();
     plan(&dir, &page, "deep").unwrap();
-    flow::set_hyperframes_cli(cli);
+    flow::set_hyperframes_cli(cli.clone());
     let checked = hf_check(&dir);
     assert!(checked.is_ok(), "{checked:?} at {}", dir.display());
     let mut data = json!({});
@@ -212,5 +229,35 @@ fn review_two_real_shots_and_the_cut() {
         !data["review"]["warnings"].to_string().contains("uniform"),
         "{data}"
     );
+    use pusher_core::render::Renderer;
+    fs::write(dir.join("pusher-fps"), "24").unwrap();
+    let output = dir.join("orbit.mp4");
+    let render = crate::hyperframes::HyperFramesRenderer::new(cli);
+    let job = RenderJob {
+        project_dir: dir.clone(),
+        output: output.clone(),
+        width: 1920,
+        height: 1080,
+        quality: Quality::Draft,
+    };
+    let receipt = render.render(&job).unwrap();
+    assert!((receipt.duration_secs - 3.).abs() < 0.1);
+    let measured = crate::agent_video::measure_output(&output).unwrap();
+    assert_eq!(measured["levels"]["near_silent"], false, "{measured}");
+    let fps = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(output)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&fps.stdout).trim(), "24/1");
     fs::remove_dir_all(dir).unwrap();
 }

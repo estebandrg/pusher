@@ -43,9 +43,11 @@ Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrame
 
 ## How to use it
 
+Choose the [workspace voice provider](creative-engine.md) in Models → Voiceover. Fish Audio uses its own API key and provider timings. Kokoro uses local weights and estimates word times within each measured sentence. The same provider applies to direct voice commands, chat and variants. Create local instrumental WAVs with `music.create` or the media drawer, and individual effects with `sound.create`.
+
 Each variant has its own audio settings (`variant.set_audio`, shown by `variant.get` and `variants.list` as `audio`; the Flow page's variant card shows them as one line). They are applied when the variant is scheduled, so they must be set before (`variant.unschedule` to change a scheduled one). A variant with no settings renders as it always did.
 
-1. **Voice.** `variant.voiceover {variant, voice, text?, model?, speed?, language?}` speaks the variant's hook and beats (or `text`) with Fish Audio, using the voice named in the request (a title, or the 32-hex id; `voice.search` finds them), saves `voiceovers/<words>.mp3` and its `.words.json` in the media library and attaches both. It spends Fish credit (needs the key saved in Models).
+1. **Voice.** `variant.voiceover {variant, voice, text?, model?, speed?, language?}` speaks the variant's hook and beats (or `text`) with the selected provider, using the voice named in the request (a title, or the 32-hex id; `voice.search` finds them), saves `voiceovers/<words>.mp3` and its `.words.json` in the media library and attaches both. It spends Fish credit (needs the key saved in Models).
 2. **Music, effects, captions.** `variant.set_audio {variant, music?: {file, volume?}, sfx?: [{file, at, volume?}], captions?}` with sound files of the library. Only the named fields change. Captions are off unless asked.
 3. **Schedule.** `variant.schedule` builds the video with the voice, ducked music, effects at their seconds and, if asked, captions.
 
@@ -68,7 +70,7 @@ The chat agent's own video tool, `create_video`, takes the same plan, so one req
            "captions": false}}
 ```
 
-- `audio.voice` is `{text, voice, speed?, language?, model?}` (Fish Audio speaks `text` with the voice named by title or 32-hex id and saves `voiceovers/<words>.mp3` plus its `.words.json` in the library) or `{file, words_file?}` (a library voice). `music`, `sfx` and `captions` are as in the table above and take library sound files only; library paths are checked like `variant.set_audio` (inside the library, no links, no dot folders), and every path is checked before Fish is called so a typo spends no credit.
+- `audio.voice` is `{text, voice, speed?, language?, model?}` (the configured provider speaks `text` with a Fish title or ID, or a Kokoro speaker or `default` and saves `voiceovers/<words>.mp3` plus its `.words.json` in the library) or `{file, words_file?}` (a library voice). `music`, `sfx` and `captions` are as in the table above and take library sound files only; library paths are checked like `variant.set_audio` (inside the library, no links, no dot folders), and every path is checked before Fish is called so a typo spends no credit.
 - `assets` lists any library files (images, clips, sounds) to copy into the project as `assets/<name>` (file name in lower case with dashes, `-2` for a repeat); the answer returns the mapping and the page may use only those files.
 - The length is `max(duration, voice length + 0.6 s)`, at most 60 s; the page's timeline and `data-duration` use it, so the animation has to fill it. The answer reports `duration`, `requested_duration` (when different), the voice (`title`, `id`, `file`, `duration`) and, once the render is done, the facts measured on the mp4: `duration`, `width`x`height`, `has_audio`, `size_bytes`.
 - A voice error (no key, no credit, an unknown voice with its close titles, a script over 59.4 s) comes back as the tool's error; nothing is written or rendered. A Fish voice that was made stays in `voiceovers/`.

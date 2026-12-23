@@ -70,6 +70,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("library.trash_list", Ws, NOW, false, "{}", "{items:[{id,original,deleted_at,kind}]}"),
     c("library.restore", Ws, NOW, false, "{id: a trash id}", "{path}"),
     c("library.empty_trash", Ws, ASK, false, "{}: deletes the trash for good", "{removed}"),
+    c("music.create", Ws, NOW, true, "{duration: 1-60 seconds, mood?: orbit|lift|dusk, bpm?: integer 50-180}", "{file,duration,bpm,beat_seconds,mood,source}: local procedural instrumental WAV"),
     c("sound.create", Ws, NOW, true, "{description: short English sound effect, duration?: 0.1-30 seconds}", "{file,duration,source}: Earshot WAV in this library"),
     // --- photos and stills ---
     c("photos.create", Ws, NOW, true, "{description, count?: 1-10 (1), folder?: library folder (the root), size?: \"1024x1536\" (any WxH, each side 64-4096, e.g. 1080x1920), format?: png|jpeg|webp (png)}: images made by the Codex CLI with the model of the Photos creator role (takes about 1-2 minutes per image; any quality field is ignored)", "{photos:[library paths], paths:[files], folder, model, size, format}"),
@@ -212,7 +213,7 @@ an effect's `at` is the second of the video where it starts. All of this must be
     for cmd in COMMANDS {
         let mark = if cmd.confirm { " [needs the owner's confirmation]" } else { "" };
         let long = if cmd.long { " [takes a while]" } else { "" };
-        let args = if cmd.args == "{}" || matches!(cmd.name, "sound.create" | "voice.search" | "voice.get" | "voice.create" |
+        let args = if cmd.args == "{}" || matches!(cmd.name, "sound.create" | "music.create" | "voice.search" | "voice.get" | "voice.create" |
             "photos.create" | "slot.publish" | "still.render" | "library.create_folder" | "library.move" | "library.rename") {
             cmd.args
         } else { "" };
@@ -697,7 +698,7 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     })?;
     let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).ok().map(|d| d.0);
     let mut paths = Vec::new();
-    if name == "sound.create" {
+    if matches!(name.as_str(), "sound.create" | "music.create") {
         if let (Some(root), Some(file)) = (library.as_ref(),result["file"].as_str()) {
             paths.push(root.join(file));
         }

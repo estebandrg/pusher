@@ -37,3 +37,9 @@ A cut after the first shot can use `word: 4` to start at narration word four or 
 A revision stores editable source and references to workspace media, including the generated voice file, in `creative-revisions/` alongside the profile. It is not a backup of the media. Keep those files available. Re-rendering repeats validation with current production settings. The normal project and render files remain separate.
 
 **Smart** samples the opening, ending and scene midpoints. **Deep** adds both sides of cuts and requires all samples. Both flag uniform frames and unchanged shots using low-resolution luminance samples. Only an entirely uniform sequence blocks the export. This is a heuristic, not a semantic or accessibility review. **Off** skips snapshots, never the HyperFrames validation gate. When a finished MP4 is measured during the turn, FFmpeg reports mean and peak levels and flags near silence or insufficient headroom.
+
+## Reuse, music and feedback
+
+- **Media → Create sound** offers three 15-second instrumental presets alongside Earshot effects. Chat can call `music.create` with `{"duration":12,"mood":"lift","bpm":120}`. This is a procedural synthesizer with programmed chords, bass, plucks and percussion, not a hosted model or a song generator. The result includes `beat_seconds` for exact grid timing.
+- Chat can use `creative_library` with an optional query to search the latest 100 workspace revisions (up to eight matches). Provide a revision and scene ID to inspect a shot. Reuse one in a new storyboard as `{"id":"closer","reuse":{"revision":"17-1","scene":"intro"},"duration":3}`. Local styles and referenced project assets carry over, not the previous soundtrack, beat/word cues or global CSS.
+- When chat learning is enabled, the planner receives a per-account median for accounts with at least three posts measured at 24 hours, alongside the existing variant, posting-hour and experiment summary. These are observations, not proof of causation.
