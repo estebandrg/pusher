@@ -95,3 +95,27 @@ A missing or invalid file requires a new synthesis. A new request starts
 with an empty cache. The agent can repair the latest failed composition via
 `create_video` with `repair_step` and `append_css` or unique find/replace
 `edits` in html, css or script. The normal checks run again on the new source.
+
+### Earshot · local effects
+
+Open **Media library → Create sound**. Pick a starter or type a short English
+description such as “a soft airy whoosh”, then **Create WAV**. The drawer
+filters to the new file; clear the search to see other sounds. In chat,
+ask for a sound effect or describe where to put it in a video. The agent
+can reuse the returned library path in `audio.sfx`. Narration still uses Fish.
+
+Pusher uses [Earshot](https://github.com/Leonxlnx/earshot) 1.0's local
+`make` CLI. It doesn't enable listening models, MCP, uploads or cloud APIs.
+To set up an isolated development environment from the repository root:
+
+```sh
+uv venv --no-project target/earshot
+uv pip install --python target/earshot/bin/python https://github.com/Leonxlnx/earshot/archive/refs/heads/main.zip
+```
+
+For installed builds, put the executable on the daemon's PATH or set
+`PUSHER_EARSHOT` to its absolute path before starting the daemon.
+`sound.create {workspace?, description, duration?}` accepts 1–240 characters
+and optionally 0.1–30 seconds. It returns the verified WAV's relative
+`file`, measured `duration` and `source`. Caller-defined commands and
+output paths are not accepted.

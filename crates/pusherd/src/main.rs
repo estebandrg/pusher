@@ -5,6 +5,7 @@ mod agent_video;
 mod campaigns;
 mod codex_images;
 mod experiments;
+mod earshot;
 mod fish;
 mod compose;
 mod control;

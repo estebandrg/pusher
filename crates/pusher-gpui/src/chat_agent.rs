@@ -291,6 +291,10 @@ impl PusherApp {
             return;
         };
         let card = am::has_actions(&live.run.steps).then(|| am::snapshot(job, live.elapsed().as_secs_f32(), &live.run.steps));
+        if live.run.steps.iter().any(|s| am::command(s) == "sound.create") {
+            self.mention.fetched = false;
+            self.refresh_media(cx);
+        }
         self.chat_agent.runs.remove(&sid);
         self.typing = false;
         self.say_card(sid, text, card.clone());

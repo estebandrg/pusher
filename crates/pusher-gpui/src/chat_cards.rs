@@ -364,7 +364,11 @@ impl PusherApp {
             "pusher" if !running => {
                 let (path, hue) = look("pusher");
                 let media = am::result_media(s);
-                let label = if am::command(s) == "photos.create" { "Photos created" } else { "Media files" };
+                let label = match am::command(s).as_str() {
+                    "photos.create" => "Photos created",
+                    "sound.create" => "Earshot · Sound created",
+                    _ => "Media files",
+                };
                 let count = if media.len() == 1 { "1 file".to_owned() } else { format!("{} files", media.len()) };
                 let mut card = shell(hue).child(head(path, hue, label, count, None));
                 if !media.is_empty() {

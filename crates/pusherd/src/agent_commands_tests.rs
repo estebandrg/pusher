@@ -1118,3 +1118,34 @@ fn a_draft_goes_through_the_confirmation_card_and_an_invalid_mode_is_refused_wit
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(tt.seen.lock().unwrap().is_empty(), "nothing reached TikTok");
 }
+
+#[test]
+fn earshot_rejects_output_overrides_and_invalid_inputs_before_running() {
+    let e = env();
+    for (body, reason) in [
+        (json!({"description":"whoosh","output":"../x.wav"}),"unknown field"),
+        (json!({"description":"--spec"}),"description"),
+        (json!({"description":"whoosh","duration":99}),"duration"),
+        (json!({"description":" "}),"description"),
+    ] {
+        let error = call(&e,"sound.create",body).unwrap_err();
+        assert!(error.contains(reason),"{error}");
+    }
+    assert!(ls(&e.lib).is_empty());
+}
+
+#[test]
+#[ignore = "requires the local Earshot CLI and ffprobe"]
+fn earshot_real_local_sound_in_chat_becomes_a_playable_workspace_file() {
+    let e = env();
+    let plan = Plan::new(done_after(1,vec![pusher("sound.create",json!({"description":"a soft airy whoosh","duration":0.8}))]));
+    let (_,rows) = chat(&e,"Create a whoosh",plan.clone());
+    assert_eq!(rows[0]["status"],"done","{}",rows[0]["detail"]);
+    let rel = rows[0]["data"]["result"]["file"].as_str().unwrap();
+    let path = e.lib.join(rel);
+    assert_eq!(rows[0]["data"]["paths"],json!([path]));
+    assert!(path.is_file() && path.starts_with(&e.lib));
+    assert_eq!(ls(&e.lib),[rel]);
+    assert!(crate::compose::probe(&path).unwrap().has_audio);
+    assert!(plan.prompts.lock().unwrap()[1].contains(rel));
+}

@@ -28,6 +28,7 @@ impl Render for DragPreview {
 
 /// The folder name being typed.
 enum NameDialog {
+    Sound(String),
     New(String),
     Rename(PathBuf, String),
 }
@@ -374,10 +375,56 @@ impl PusherApp {
         }
     }
 
+    pub(crate) fn open_sound_designer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.media.open { self.toggle_media(cx); }
+        self.media.name_dialog = Some(NameDialog::Sound(String::new()));
+        window.focus(&self.media.name_focus, cx);
+        cx.notify();
+    }
+
+    fn make_sound(&mut self, description: String, cx: &mut Context<Self>) {
+        if self.media.busy || description.trim().is_empty() {
+            self.media.name_dialog = Some(NameDialog::Sound(description));
+            self.media.status = if self.media.busy { "Wait for the library to finish." } else { "Describe a sound first." }.into();
+            cx.notify();
+            return;
+        }
+        let client = self.client.clone();
+        let workspace = client.workspace;
+        self.media.busy = true;
+        self.media.status = "Earshot · Creating a local WAV…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let request = serde_json::json!({"description":description});
+            let result = cx.background_executor().spawn(async move {
+                client.call("sound.create",&request,std::time::Duration::from_secs(70))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace { return; }
+                app.media.busy = false;
+                match result {
+                    Ok(v) => {
+                        app.media.filter = Filter::Audio;
+                        app.media.query = v["file"].as_str().unwrap_or_default().to_owned();
+                        app.mention.fetched = false;
+                        app.refresh_media(cx);
+                    }
+                    Err(error) => {
+                        app.media.status = error;
+                        app.media.name_dialog = Some(NameDialog::Sound(description));
+                        app.finish_media_operation(cx);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn submit_name(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.media.name_dialog.take() else { return };
         let current = self.media.current.clone();
         match dialog {
+            NameDialog::Sound(description) => self.make_sound(description, cx),
             NameDialog::New(name) => self.run_fs(cx, move |root| {
                 let made = folders::create(root, &current, &name)?;
                 Ok(FsOutcome::Done { status: format!("Created folder {}.", label(&made)), moved: Vec::new() })
@@ -426,7 +473,7 @@ impl PusherApp {
         }
         let Some(dialog) = self.media.name_dialog.as_mut() else { return };
         let text = match dialog {
-            NameDialog::New(text) | NameDialog::Rename(_, text) => text,
+            NameDialog::Sound(text) | NameDialog::New(text) | NameDialog::Rename(_, text) => text,
         };
         match ks.key.as_str() {
             "enter" => return self.submit_name(cx),
@@ -606,6 +653,7 @@ impl PusherApp {
         let mut out = Vec::new();
         if let Some(dialog) = &self.media.name_dialog {
             let (title, text) = match dialog {
+                NameDialog::Sound(text) => ("Earshot · Describe a sound in English".to_owned(), text),
                 NameDialog::New(text) => ("New folder name — Enter to create, Esc to cancel".to_owned(), text),
                 NameDialog::Rename(folder, text) => (format!("Rename {} — Enter to save, Esc to cancel", label(folder)), text),
             };
@@ -614,7 +662,25 @@ impl PusherApp {
                 .child(div().id("folder-name").flex().items_center().px_2().py_2().rounded_md().bg(rgb(tokens::FIELD))
                     .border_1().border_color(rgb(tokens::ACCENT)).track_focus(&self.media.name_focus)
                     .on_key_down(cx.listener(Self::on_name_key))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|app,_,window,cx| window.focus(&app.media.name_focus,cx)))
                     .child(div().min_w_0().flex_1().truncate().child(format!("{text}▏")))));
+            if matches!(dialog, NameDialog::Sound(_)) {
+                out.push(div().flex().flex_col().gap_2()
+                    .child(div().flex().flex_wrap().gap_1().children([
+                        ("Air", "a soft airy whoosh"), ("Chime", "a warm success chime"), ("Pop", "a playful bubble pop"),
+                    ].map(|(label, prompt)| button(SharedString::from(format!("sfx-{label}")), label)
+                        .on_click(cx.listener(move |app,_,window,cx| {
+                            app.media.name_dialog = Some(NameDialog::Sound(prompt.into()));
+                            window.focus(&app.media.name_focus, cx);
+                            cx.notify();
+                        })))))
+                    .child(div().flex().items_center().gap_2()
+                        .child(crate::decisions::button("sfx-render","Create WAV",true).flex_1()
+                            .on_click(cx.listener(|app,_,_,cx| app.submit_name(cx))))
+                        .child(button("sfx-cancel","Cancel").on_click(cx.listener(|app,_,_,cx| {
+                            app.media.name_dialog = None; cx.notify();
+                        })))));
+            }
         }
         if let Some((folder, count)) = &self.media.confirm_delete {
             out.push(ui::glass_card().flex_none().flex().flex_col().gap_2().p_2()
@@ -675,7 +741,11 @@ impl PusherApp {
                     })))
                 .child(icon_action("refresh-media", "refresh-cw", "Refresh media library").opacity(if self.media.busy { 0.5 } else { 1.0 })
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.refresh_media(cx); cx.notify(); }))))
-            .child(div().flex_none().text_size(px(11.)).text_color(tokens::muted(0.65)).child("Drop files here to import · Drag to chat to attach"))
+            .child(button("make-sound","Create sound").flex_none().gap_2()
+                .child(ui::icon("music", 15., rgb(tokens::MINT)))
+                .child(div().flex_1())
+                .child(div().text_size(px(11.)).text_color(tokens::muted(0.72)).child("Earshot"))
+                .on_click(cx.listener(|app,_,window,cx| app.open_sound_designer(window,cx))))
             .child(div().id("media-search").flex_none().flex().items_center().gap_2().px_2().py_2()
                 .rounded_md().bg(rgb(tokens::FIELD)).border_1().border_color(rgb(tokens::PANEL_BORDER))
                 .focus(|s| s.border_color(rgb(tokens::ACCENT)))
