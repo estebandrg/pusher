@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const MAX_ROUNDS: usize = 6;
+mod direction;
 pub const MAX_HISTORY: usize = 20;
 const MAX_ACTIONS: usize = 8;
 const MAX_RESULT: usize = 1_500;
@@ -270,7 +270,14 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::age
     }
     match tool {
         "create_video" => {
+            let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
             let source = videos.resolve(a)?;
+            if videos.failed.is_some() {
+                if videos.repairs >= profile.get("repairs").parse().unwrap_or(2) {
+                    return Err("Workspace repair limit reached. Report the last failure; do not retry this turn.".into());
+                }
+                videos.repairs += 1;
+            }
             videos.attempts += 1;
             let result = create_video(ctx, step, &source, videos);
             if let Err(f) = &result {
@@ -279,6 +286,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::age
                 }
             } else {
                 videos.failed = None;
+                videos.repairs = 0;
             }
             result
         }
@@ -312,23 +320,27 @@ pub(crate) fn composition(duration: f64, html: &str, css: &str, script: &str) ->
 
 /// The same page with the audio tags, their CSS and the plan marker; without `extra` it is byte for byte `composition`.
 pub(crate) fn composition_with(duration: f64, html: &str, css: &str, script: &str, extra: Option<&crate::agent_video::Extra>) -> String {
+    composition_at(duration, html, css, script, extra, (1080,1920))
+}
+
+fn composition_at(duration:f64, html:&str, css:&str, script:&str, extra:Option<&crate::agent_video::Extra>, (width,height):(u32,u32))->String {
     let (audio, audio_css, marker) = extra.map(|e| (e.body.as_str(), e.css.as_str(), e.marker.as_str())).unwrap_or(("", "", ""));
     format!(
         r##"<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=1080, height=1920" />
+    <meta name="viewport" content="width={width}, height={height}" />
     <script src="{GSAP_CDN}"></script>
     <style>
       * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-      html, body {{ margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #0b0610; }}
+      html, body {{ margin: 0; width: {width}px; height: {height}px; overflow: hidden; background: #0b0610; }}
       #root {{ position: relative; width: 100%; height: 100%; overflow: hidden; font-family: sans-serif; background: #0b0610; }}
 {css}{audio_css}
     </style>
   </head>
   <body>
-    <div id="root" data-composition-id="main" data-start="0" data-duration="{duration}" data-width="1080" data-height="1920"{marker}>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="{duration}" data-width="{width}" data-height="{height}"{marker}>
 {html}
 {audio}    </div>
     <script>
@@ -366,6 +378,9 @@ fn project_files(dir: &Path, n: usize, job: i64, title: &str, index: &str, now: 
 }
 
 fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::VideoTurn) -> Out {
+    let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
+    let (width,height) = profile.dimensions();
+    let quality = match profile.get("quality") { "fast" => Quality::Draft, "cinematic" => Quality::Delivery, _ => Quality::Looks };
     let n = turn.attempts;
     let title = arg_str(a, "title")?.trim().to_owned();
     if title.is_empty() || title.chars().count() > MAX_NAME || title.chars().any(char::is_control) {
@@ -398,6 +413,7 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     let output = ctx.renders_dir.join(format!("agent-{}-{n}.mp4", ctx.job));
     let mut data = json!({"title": title, "duration": final_duration, "project_dir": dir, "output": output, "render_job": null,
                           "render_state": "checking", "render_error": null});
+    data["canvas"] = json!({"width":width,"height":height,"fps":profile.get("fps"),"quality":profile.get("quality")});
     if final_duration != duration {
         data["requested_duration"] = json!(duration);
     }
@@ -425,7 +441,8 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
             }
         }
     }
-    project_files(&dir, n, ctx.job, &title, &composition_with(final_duration, html, css, script, prep.extra.as_ref()), (ctx.now)())?;
+    project_files(&dir, n, ctx.job, &title, &composition_at(final_duration, html, css, script, prep.extra.as_ref(), (width,height)), (ctx.now)())?;
+    std::fs::write(dir.join("pusher-fps"),profile.get("fps")).map_err(|e|e.to_string())?;
     if let Err(msgs) = (ctx.check)(&dir) {
         let why = format!("The composition failed `hyperframes check`; fix it and call create_video again:\n- {}", msgs.join("\n- "));
         data["render_state"] = json!("failed");
@@ -435,7 +452,7 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     if let Err(e) = std::fs::create_dir_all(&ctx.renders_dir) {
         return Err(fail(&mut data, format!("Could not create {}: {e}", ctx.renders_dir.display())));
     }
-    let job = RenderJob { project_dir: dir, output: output.clone(), quality: Quality::Looks, width: 1080, height: 1920 };
+    let job = RenderJob { project_dir: dir, output: output.clone(), quality, width, height };
     let mut store = lock(&ctx.store);
     crate::stop::check()?;
     let id = match store.enqueue(&job) {
@@ -452,7 +469,7 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
             let why = format!("The render failed: {e}");
             return Err(fail(&mut data, why));
         }
-        Ok(None) => Ok((Some(format!("Render started ({final_duration} s, 1080x1920); it is still rendering, the owner watches its progress live in the chat")), data)),
+        Ok(None) => Ok((Some(format!("Render started ({final_duration} s, {width}x{height}); it is still rendering, the owner watches its progress live in the chat")), data)),
         Ok(Some(())) => {
             data["render_state"] = json!("ready");
             match (ctx.measure)(&output) {
@@ -786,7 +803,9 @@ fn workspace_context(ctx: &Ctx) -> Result<String, String> {
         .take(40)
         .map(|x| format!("- {} at {} ({})", x.account, local_text(&ctx.tz, x.at, "%Y-%m-%d %H:%M"), x.state.as_str()))
         .collect();
-    let learned = crate::metrics::what_worked(&s, ctx.ws).map(|b| format!("{b}\n\n")).unwrap_or_default();
+    let learned = if pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?.get("learning") == "on" {
+        crate::metrics::what_worked(&s, ctx.ws).map(|b| format!("{b}\nTreat this as observational evidence only. Propose one testable change, never a causal claim.\n\n")).unwrap_or_default()
+    } else { String::new() };
     let rules = RULES.iter().map(|r| format!("- {}", r.description())).collect::<Vec<_>>().join("\n");
     Ok(format!(
         "Linked accounts:\n{}\n\nTemplates:\n{}\n\nVariants:\n{}\n\nPlanned slots:\n{}\n\n{learned}Rules the owner stated (the system rejects a schedule that breaks them):\n{rules}",
@@ -826,7 +845,7 @@ fn lookup(tool: &str, args: &Value) -> bool {
 fn verified_video(data: &Value) -> bool {
     let actual = &data["measured"];
     data["render_state"] == "ready" && data.get("requested_duration").is_none()
-        && actual["width"] == 1080 && actual["height"] == 1920
+        && actual["width"] == data["canvas"]["width"].as_u64().unwrap_or(1080) && actual["height"] == data["canvas"]["height"].as_u64().unwrap_or(1920)
         && actual["size_bytes"].as_u64().is_some_and(|size| size > 0)
         && actual["has_audio"].as_bool() == Some(!data["audio"].is_null())
         && actual["duration"].as_f64().zip(data["duration"].as_f64())
@@ -836,6 +855,9 @@ fn verified_video(data: &Value) -> bool {
 fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, String> {
     let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
+    let brief = direction::brief(ctx, &profile);
+    let rounds = profile.rounds();
+    let (width, height) = profile.dimensions();
     let narration = if profile.provider() == "kokoro" {
         format!("Kokoro offline, voice=default uses {}. Omit model. Timings are estimates. Never ask for a Fish key.",profile.get("speaker"))
     } else { "Fish Audio (spends credit): name a title or 32-hex voice id.".to_owned() };
@@ -871,12 +893,12 @@ Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\"
 card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done and what is still missing, by name. The owner already sees every video, template and schedule as a card with live progress, so never \
 write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\
 Use Markdown only inside the reply string: simple prose for short answers, lists for steps, or a pipe table with a header and separator row when comparing metrics or schedules. Never wrap the JSON in a code fence.\n\n\
-Tools:\n\
-- create_video {{title, duration (seconds, 0.5-60), html, css?, script?, assets?: [library paths], audio?: {{voice?, music?, sfx?, captions?}}}}: composes ONE finished 1080x1920 mp4, picture and sound together, \
+{brief}\n\nTools:\n\
+- create_video {{title, duration (seconds, 0.5-60), html, css?, script?, assets?: [library paths], audio?: {{voice?, music?, sfx?, captions?}}}}: composes ONE finished {width}x{height} mp4, picture and sound together, \
 and renders it; the answer carries the facts measured on the rendered file (duration, size, has_audio, the voice used). You write the body markup (it goes inside the root \
 element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
 RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…; with audio use 30-99, the daemon uses 5-29 and 100+ for sound and captions); \
-give elements ids and position them absolutely inside the 1080x1920 canvas; animate with tl.fromTo/tl.to on \
+give elements ids and position them absolutely inside the {width}x{height} canvas; animate with tl.fromTo/tl.to on \
 those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). \
 Use inline SVG and CSS for drawings (no external scripts or fonts). `assets` lists files of the media library (images, clips, sounds: the photos you made, voiceovers, anything library.list shows); each is copied into the video and \
 you use it in the markup as assets/<name>: the answer gives the mapping (library path → assets/<name>, the name is the file's name in lower case with dashes, a repeated name gets -2); the page may read only those files, data: and https addresses. \
@@ -912,7 +934,7 @@ Current local date and time in {tz}: {now}. All dates and times you write are lo
 Conversation so far:\n{history}\n\n\
 Owner's new message:\n{message}\n\n\
 {attached}{mentioned}\
-What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n",
+What you already did in this run (round {round} of {rounds}):\n{done}\n\n",
         generic = crate::agent_commands::prompt_section(),
         tz = ctx.tz_name,
         now = local_text(&ctx.tz, (ctx.now)(), "%Y-%m-%d %H:%M (%A)"),
@@ -926,7 +948,7 @@ What you already did in this run (round {round} of {MAX_ROUNDS}):\n{done}\n\n",
 
 // ------------------------------------------------------------------- loop --
 
-/// The worker behind `chat.agent`: at most `MAX_ROUNDS` model rounds.
+/// The worker behind `chat.agent`: at most six model rounds.
 pub(crate) fn run(ctx: &Ctx) {
     let token = with_run(ctx.key(), |r| r.stop.clone());
     crate::stop::scope(token, || run_loop(ctx));
@@ -935,16 +957,18 @@ pub(crate) fn run(ctx: &Ctx) {
 fn run_loop(ctx: &Ctx) {
     let outcome = (|| -> Result<String, String> {
         let a = assignment_for(&ctx.store, Role::Planner)?;
-        let mut quick = ctx.quick_model.as_ref().filter(|q| **q != a && ctx.media.is_empty()
+        let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
+        let rounds = profile.rounds();
+        let mut quick = ctx.quick_model.as_ref().filter(|q| profile.get("routing") == "adaptive" && **q != a && ctx.media.is_empty()
             && ctx.accounts.is_empty() && quick_lookup(&ctx.message));
         let mut reads: HashMap<String, (Option<String>, Value)> = HashMap::new();
         let schema = agent_schema();
         let mut transcript: Vec<String> = Vec::new();
         let mut videos = crate::agent_video::VideoTurn::default();
         let mut reply = String::new();
-        for round in 1..=MAX_ROUNDS {
+        for round in 1..=rounds {
             crate::stop::check()?;
-            let think = ctx.begin("think", "Thinking", Some(&format!("{round}/{MAX_ROUNDS}")), json!({}));
+            let think = ctx.begin("think", "Thinking", Some(&format!("{round}/{rounds}")), json!({}));
             let ask = |model: &Assignment| {
                 crate::stop::check()?;
                 let p = if model == &a { prompt(ctx, round, &transcript)? } else {
@@ -970,7 +994,7 @@ fn run_loop(ctx: &Ctx) {
                     return Err(e);
                 }
             };
-            ctx.update(think, "done", Some(&format!("{round}/{MAX_ROUNDS}")), None);
+            ctx.update(think, "done", Some(&format!("{round}/{rounds}")), None);
             reply = value["reply"].as_str().unwrap_or("").to_owned();
             let actions = value["actions"].as_array().cloned().unwrap_or_default();
             if actions.is_empty() {
@@ -1562,6 +1586,27 @@ pub(super) mod tests {
         assert_eq!(v["data"]["render_job"], json!(id));
         assert_eq!((job.output, job.width, job.height, job.quality), (out, 1080, 1920, Quality::Looks));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn production_profile_reaches_the_planner_page_and_queue() {
+        let s = store();
+        let base = scratch("creative");
+        std::fs::write(base.join("creative.json"),r#"{"frame":"16:9","fps":"24","quality":"cinematic","budget":"economy","motion":"reduced"}"#).unwrap();
+        std::fs::write(base.join("brand.txt"),"Saffron and indigo").unwrap();
+        let r = Script::new(vec![act("Creo",vec![("create_video",circle())]),act("Listo",vec![])]);
+        let c = ctx(&s,r.clone(),&base,ok_check());
+        run(&c);
+        let ask = r.prompts.lock().unwrap()[0].clone();
+        for token in ["1920x1080","Saffron and indigo","restrained dissolves","round 1 of 3"] {
+            assert!(ask.contains(token),"{token}");
+        }
+        let (_,job) = lock(&s).claim_next().unwrap().unwrap();
+        assert_eq!((job.width,job.height,job.quality),(1920,1080,Quality::Delivery));
+        assert_eq!(std::fs::read_to_string(job.project_dir.join("pusher-fps")).unwrap(),"24");
+        let index = std::fs::read_to_string(job.project_dir.join("index.html")).unwrap();
+        assert!(index.contains(r#"data-width="1920" data-height="1080""#));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

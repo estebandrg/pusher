@@ -10,3 +10,9 @@ For local synthesis install Python with `kokoro-onnx`, eSpeak NG and FFmpeg. Set
 - `voices/voices-v1.0.bin`
 
 Restart the daemon after changing environment variables. Select a speaker, then use `voice.create` with `{"voice":"default","text":"Hola mundo.","language":"es"}`. Use `voice.search` to list supported speakers. The local catalog does not imply the weights are installed. Each sentence has measured sample boundaries; individual word timings are estimated, not forced alignment. Fish continues to supply its own timings.
+
+## Directing chat videos
+
+Open **Settings → Studio → Creative Engine**. The canvas, frame rate and render quality apply to new chat renders, not imported templates or scheduled variants. Fast, professional and cinematic select HyperFrames draft, looks and delivery. Economy caps the planner at three rounds; standard allows six. Neither is a currency limit. Adaptive routing can use the configured quick model for simple lookups. Repairs count consecutive attempts after a failed video check.
+
+Freedom, motion, sound and reuse guide a single planning pass; they do not start extra paid agents. Brand palette and type guide art direction. Put optional plain-text references, tone and exclusions in `brand.txt` alongside `creative.json` in the private app data directory (workspace 1) or its `workspace-ui/<id>/` subdirectory. With brand memory on, up to 1,200 characters from a file no larger than 8 KiB go to the configured planner. Do not include secrets. Turning brand memory off omits these references. The learning switch controls the chat planner's workspace performance brief, not metric collection or the separate variant writer.

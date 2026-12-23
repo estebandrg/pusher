@@ -113,8 +113,15 @@ impl Renderer for HyperFramesRenderer {
             .map_err(|e| cmd_err("check", e))?;
         parse_check(&String::from_utf8_lossy(&check.stdout))?;
 
-        let render = crate::stop::output(Command::new(&self.cli)
-            .args(["render", "--quality", job.quality.as_cli_arg(), "-o"])
+        let mut render_cmd = Command::new(&self.cli);
+        render_cmd.args(["render", "--quality", job.quality.as_cli_arg()]);
+        if let Ok(fps) = std::fs::read_to_string(job.project_dir.join("pusher-fps")) {
+            if !matches!(fps.as_str(), "24" | "30" | "60") {
+                return Err(cmd_err("render", "unsupported frame rate"));
+            }
+            render_cmd.args(["--fps", &fps]);
+        }
+        let render = crate::stop::output(render_cmd.arg("-o")
             .arg(&job.output)
             .current_dir(&job.project_dir))
             .map_err(|e| cmd_err("render", e))?;

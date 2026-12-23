@@ -20,6 +20,61 @@ pub const SPEAKERS: &[&str] = &[
 pub const OPTIONS: &[OptionSpec] = &[
     ("voice", "Narration", &["fish", "kokoro"]),
     ("speaker", "Local voice", SPEAKERS),
+    (
+        "freedom",
+        "Creative freedom",
+        &["balanced", "precise", "experimental"],
+    ),
+    ("motion", "Motion", &["natural", "reduced", "kinetic"]),
+    (
+        "sound",
+        "Sound design",
+        &["adaptive", "minimal", "immersive"],
+    ),
+    ("reuse", "Asset strategy", &["prefer", "original"]),
+    ("brand", "Brand memory", &["on", "off"]),
+    (
+        "palette",
+        "Brand palette",
+        &[
+            "automatic",
+            "midnight",
+            "paper",
+            "neon",
+            "warm film",
+            "monochrome",
+        ],
+    ),
+    (
+        "type",
+        "Typography",
+        &[
+            "automatic",
+            "editorial",
+            "geometric",
+            "humanist",
+            "monospace",
+        ],
+    ),
+    (
+        "learning",
+        "Use workspace performance in chat",
+        &["on", "off"],
+    ),
+    ("routing", "Planner routing", &["adaptive", "planner only"]),
+    ("budget", "Planner rounds", &["standard", "economy"]),
+    (
+        "repairs",
+        "Consecutive video repairs",
+        &["2", "0", "1", "4"],
+    ),
+    ("frame", "Canvas", &["9:16", "16:9", "1:1", "4:5"]),
+    ("fps", "Frames per second", &["30", "24", "60"]),
+    (
+        "quality",
+        "Render quality",
+        &["professional", "fast", "cinematic"],
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -68,6 +123,21 @@ impl Profile {
         self.0[key] = json!(value);
         Ok(())
     }
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self.get("frame") {
+            "16:9" => (1920, 1080),
+            "1:1" => (1080, 1080),
+            "4:5" => (1080, 1350),
+            _ => (1080, 1920),
+        }
+    }
+    pub fn rounds(&self) -> usize {
+        if self.get("budget") == "economy" {
+            3
+        } else {
+            6
+        }
+    }
     pub fn provider(&self) -> &str {
         self.get("voice")
     }
@@ -93,4 +163,16 @@ mod tests {
         assert!(Profile::load(&dir, 2).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn production_choices_control_budgets_and_canvas() {
+    let mut p = Profile(json!({}));
+    assert_eq!(p.dimensions(), (1080, 1920));
+    assert_eq!(p.rounds(), 6);
+    p.set("budget", "economy").unwrap();
+    p.set("frame", "16:9").unwrap();
+    assert_eq!(p.rounds(), 3);
+    assert_eq!(p.dimensions(), (1920, 1080));
+    assert!(p.set("fps", "120").is_err());
 }

@@ -667,7 +667,12 @@ impl PusherApp {
                         cx,
                     )),
             ),
-            Section::Studio => content.child(
+            Section::Studio => content.child(group()
+                .child(title("Creative Engine"))
+                .child(hint("This workspace only · Applies to new chat productions. Voice provider: Models → Voiceover."))
+                .child(self.creative_controls(false, cx))
+                .child(hint("Economy: up to 3 planner rounds instead of 6. Brand references: brand.txt alongside creative.json.")))
+                .child(
                 group()
                     .child(title("Calendar"))
                     .child(switch(

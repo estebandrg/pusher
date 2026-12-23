@@ -63,6 +63,7 @@ fn safe_name(rel: &str) -> String {
 #[derive(Default)]
 pub(crate) struct VideoTurn {
     pub attempts: usize,
+    pub repairs: usize,
     pub failed: Option<(i64, Value)>,
     voices: std::collections::HashMap<String, Value>,
 }
@@ -143,7 +144,11 @@ pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64, turn: &mut VideoTurn
     if let Some(m) = audio_map {
         let (tracks, files, total, report) = audio_part(ctx, &library, m, requested, turn)?;
         let mut body = String::new();
-        let css = compose::write_tracks(&tracks, None, &mut body);
+        let mut css = compose::write_tracks(&tracks, None, &mut body);
+        let (_, height) = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?.dimensions();
+        if height != 1920 {
+            css = css.replace("bottom: 520px", &format!("bottom: {}px",height / 7)).replace("font-size: 68px", "font-size: 54px");
+        }
         prepared.extra = Some(Extra { body, css, marker: compose::marker_attr(&tracks) });
         prepared.duration = total;
         prepared.audio = Some(report);
