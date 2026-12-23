@@ -16,3 +16,16 @@ Restart the daemon after changing environment variables. Select a speaker, then 
 Open **Settings → Studio → Creative Engine**. The canvas, frame rate and render quality apply to new chat renders, not imported templates or scheduled variants. Fast, professional and cinematic select HyperFrames draft, looks and delivery. Economy caps the planner at three rounds; standard allows six. Neither is a currency limit. Adaptive routing can use the configured quick model for simple lookups. Repairs count consecutive attempts after a failed video check.
 
 Freedom, motion, sound and reuse guide a single planning pass; they do not start extra paid agents. Brand palette and type guide art direction. Put optional plain-text references, tone and exclusions in `brand.txt` alongside `creative.json` in the private app data directory (workspace 1) or its `workspace-ui/<id>/` subdirectory. With brand memory on, up to 1,200 characters from a file no larger than 8 KiB go to the configured planner. Do not include secrets. Turning brand memory off omits these references. The learning switch controls the chat planner's workspace performance brief, not metric collection or the separate variant writer.
+
+## Modular videos
+
+Ask chat to build a storyboard. A scene has a stable ID, its own markup and CSS, and a local GSAP timeline. The compiler places the shots in order and holds the last shot through any longer narration. Legacy single-page videos still work.
+
+```json
+{"title":"Orbit","scenes":[
+  {"id":"open","title":"Launch","duration":2,"html":"<h1>Launch</h1>"},
+  {"id":"end","title":"Orbit","duration":3,"html":"<h1>Orbit</h1>","script":"tl.to('h1',{x:100,duration:1})"}
+]}
+```
+
+A cut after the first shot can use `word: 4` to start at narration word four or `beat: 3` for the third strong transient in the music. These are one-based. The detector looks at mono energy changes in the first minute, not musical meter. Untagged starts remain at their nominal times. Missing or conflicting cues are errors. Repair edits can include `scene` to limit a unique find/replace to that shot.

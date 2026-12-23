@@ -9,11 +9,12 @@ S4 "Dale implementa todo eso." Quality: snapshots, visual and audio inspection, 
 S5 "ok, preparame los mega cambios para aplicar a pusher sobre todo lo que viste que nos puede mejorar las cosas." Evolution: local media tools, reusable assets and feedback from workspace metrics. Keep third-party services opt-in.
 ## Tasks
 T1 S1 inline verified fd8a88c · voice providers
-T2 S2 inline active · controls, routing and direction
-T3 S3 inline pending · scene composition and audio
+T2 S2 inline verified 8264405 · controls, routing and direction
+T3 S3 inline active · scene composition and audio
 T4 S4 inline pending · review and revisions
 T5 S5 inline pending · library and learning
 ## Log
 L1 ok, preparame los mega cambios para aplicar a pusher sobre todo lo que viste que nos puede mejorar las cosas. aun asi, que fish audio no sea descartado, generar con kokoro o fish audio son opciones de configuracion del usuario. bajo esto. hace todo vos.
 L2 Earlier accepted proposal: "Dale implementa todo eso." Existing 17-file patch and media_preview.rs excluded. Kokoro dependencies and weights absent; implement without implicit downloads and verify via fixtures.
 L3 T1 fd8a88c · RED missing Profile and an attempted Fish lookup before routing. GREEN 4 tests including simulated Fish, local catalog, MP3 fixture and workspace isolation. Both binaries built. No real inference; local runtime still required. RDD off.
+L4 T2 8264405 · RED absent budgets and dimensions. GREEN planner brief, queue job and generated 16:9/24fps/delivery page, default composition, contextual direction and validated options. RDD off.

@@ -84,9 +84,12 @@ impl VideoTurn {
                     .ok_or("Edit only html, css or script.")?;
                 let from = edit["find"].as_str().filter(|s| !s.is_empty()).ok_or("find must be non-empty")?;
                 let to = edit["replace"].as_str().ok_or("replace must be text")?;
-                let original = video[field].as_str().unwrap_or("");
+                let target = if let Some(id) = edit.get("scene") {
+                    video["scenes"].as_array_mut().and_then(|ss|ss.iter_mut().find(|s|s["id"] == *id)).ok_or("Unknown scene id.")?
+                } else { &mut video };
+                let original = target[field].as_str().unwrap_or("");
                 if original.matches(from).count() != 1 { return Err("Each edit must match exactly once.".into()); }
-                video[field] = json!(original.replacen(from, to, 1));
+                target[field] = json!(original.replacen(from, to, 1));
             }
         }
         if let Some(css) = fields.get("append_css") {

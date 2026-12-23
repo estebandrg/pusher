@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod direction;
+mod scenes;
 pub const MAX_HISTORY: usize = 20;
 const MAX_ACTIONS: usize = 8;
 const MAX_RESULT: usize = 1_500;
@@ -381,6 +382,9 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
     let (width,height) = profile.dimensions();
     let quality = match profile.get("quality") { "fast" => Quality::Draft, "cinematic" => Quality::Delivery, _ => Quality::Looks };
+    let original = a;
+    let compiled = scenes::compile(a, None)?;
+    let a = &compiled;
     let n = turn.attempts;
     let title = arg_str(a, "title")?.trim().to_owned();
     if title.is_empty() || title.chars().count() > MAX_NAME || title.chars().any(char::is_control) {
@@ -406,6 +410,14 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
         })?;
     }
     let prep = crate::agent_video::prepare(ctx, a, duration, turn)?;
+    let timed;
+    let (html, css, script) = if original.get("scenes").is_some() {
+        timed = scenes::timed(original, &library, &prep)?;
+        (arg_str(&timed, "html")?, opt_str(&timed, "css"), opt_str(&timed, "script"))
+    } else {
+        timed = Value::Null;
+        (html, css, script)
+    };
     let names: Vec<String> = prep.copy.iter().map(|(n, _)| n.clone()).collect();
     crate::agent_video::check_asset_names(&[html, css, script], &names)?;
     let final_duration = prep.duration;
@@ -413,6 +425,7 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     let output = ctx.renders_dir.join(format!("agent-{}-{n}.mp4", ctx.job));
     let mut data = json!({"title": title, "duration": final_duration, "project_dir": dir, "output": output, "render_job": null,
                           "render_state": "checking", "render_error": null});
+    if !timed.is_null() { data["storyboard"] = timed["storyboard"].clone(); }
     data["canvas"] = json!({"width":width,"height":height,"fps":profile.get("fps"),"quality":profile.get("quality")});
     if final_duration != duration {
         data["requested_duration"] = json!(duration);
@@ -905,7 +918,8 @@ you use it in the markup as assets/<name>: the answer gives the mapping (library
 `audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon saves narration to voiceovers/. Workspace provider: {narration}) \
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
-If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
+Prefer modular create_video {{title, scenes:[{{id,title,duration,html,css?,script?,word?,beat?}}],css?,assets?,audio?}} for multiple shots. Use 1–16 scenes, unique short ASCII ids, total 0.5–60 s. No top-level html/script/duration in this mode. Each section is already a timed clip: its children need no clip attributes. CSS is scoped; script gets root, local tl and duration. Cuts follow durations or a 1-based narration word or detected music onset after the opening scene. Keep cuts chronological. \
+If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{scene?:id, field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
 If something fails, the reason comes back (no Fish key, no credit, an unknown voice with its close titles, a missing library file, a failed check or render): fix it and call create_video again.\n\
 - create_template {{name, notes, media?: [paths]}}: a reusable template; media are files of the media library, files the owner attached to this message, or the \"output\" path of a create_video of this run.\n\
 - analyze_template {{template_id}}: analyse a template (needed before variants).\n\
