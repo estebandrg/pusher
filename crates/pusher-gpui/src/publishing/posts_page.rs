@@ -193,7 +193,7 @@ impl PusherApp {
             .items_start()
             .flex_none().gap(px(if narrow {6.} else {density.pick(8.,14.,20.)}))
             .p(px(if narrow {8.} else {density.pick(8.,14.,20.)}))
-            .child(
+            .children((density != crate::Density::Compact).then(||
                 div()
                     .flex_none()
                     .w(px(thumb))
@@ -203,8 +203,8 @@ impl PusherApp {
                     .bg(rgb(tokens::FIELD))
                     .border_1()
                     .border_color(hex_a(tokens::ACCENT, 0x44))
-                    .child(self.post_picture(s)),
-            )
+                    .child(self.post_picture(s))
+            ))
             .child(info.child(crate::metrics::numbers(&s.metrics))
                 .child(self.metrics_link(id, cx)))
             .children(go)

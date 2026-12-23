@@ -23,7 +23,7 @@ impl Density {
         }
     }
     pub fn stacked(self, width: f32) -> bool {
-        width < self.pick(640., 700., 830.)
+        self == Self::Compact || width < self.pick(700., 700., 830.)
     }
     /// Seven time columns need room for both the hour and its status icon.
     pub fn agenda(self, width: f32) -> bool {
@@ -393,6 +393,7 @@ mod tests {
     #[test]
     fn narrow_views_use_safe_breakpoints_without_changing_the_saved_choice() {
         assert!(Density::Compact.stacked(399.));
+        assert!(Density::Compact.stacked(1400.));
         assert!(Density::Expanded.stacked(730.));
         assert!(!Density::Standard.stacked(730.));
         assert!(!Density::Expanded.stacked(1050.));

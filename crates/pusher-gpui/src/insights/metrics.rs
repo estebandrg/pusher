@@ -363,6 +363,11 @@ fn overview(data: &Value, days: u64, selected: Option<&str>, density: Density, c
                     "heart" | "share" => ui::mark(symbol, 18., hue),
                     _ => ui::icon(symbol, 18., rgb(hue)),
                 };
+                if density == Density::Compact {
+                    let value = if key != "posts" && hours.is_empty() { "—".into() } else { total(key).to_string() };
+                    return div().flex().items_center().gap_1().child(glyph).child(caption(label))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(value));
+                }
                 ui::glass_card().min_w(px(density.pick(118.,150.,180.))).flex_1().p(px(density.padding())).flex().flex_col().gap_1()
                     .border_color(hex_a(hue, 0x36))
                     .child(div().flex().items_center().justify_between()
