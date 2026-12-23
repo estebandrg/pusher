@@ -17,7 +17,7 @@ pub(super) fn intro(ms: f32, reduced: bool) -> (f32, f32) {
         let t = t.clamp(0., 1.);
         t * t * (3. - 2. * t)
     };
-    (smooth(ms / 310.) * (1. - smooth((ms - 840.) / 330.)), smooth((ms - 1090.) / 880.))
+    (smooth(ms / 190.) * (1. - smooth((ms - 650.) / (START_MS - 650.))), smooth((ms - 650.) / (END_MS - 650.)))
 }
 
 /// A face button with no hover style: GPUI allows one hover style per element,
@@ -47,9 +47,9 @@ pub(super) struct Lockup {
 
 // The emblem and handwriting are separate passes of the same vector mask.
 const SPLIT: f32 = 70.;
-const START_MS: f32 = 1190.;
-const SYMBOL_MS: f32 = 590.;
-const LETTERS_MS: f32 = 970.;
+const START_MS: f32 = 835.;
+const SYMBOL_MS: f32 = 385.;
+const LETTERS_MS: f32 = 740.;
 const END_MS: f32 = START_MS + SYMBOL_MS + LETTERS_MS;
 
 #[derive(Clone, Copy)]
@@ -80,11 +80,16 @@ impl Reveal {
     // for the luminous edge to clear the last pixels before the next pass.
     fn edge(self, y: f32) -> f32 {
         match self {
-            Self::Symbol(t) => 2. + 144. * t - y,
-            Self::Letters(t) => 0. + 245. * t + y,
+            Self::Symbol(t) => 24. + 89. * t - y,
+            Self::Letters(t) => 16. + 201. * t + y,
             Self::Complete => 240.,
         }
     }
+}
+
+// Distance behind the actual mask, in SVG units. Never illuminate unpainted ink.
+fn glint(age: f32) -> f32 {
+    (age / 3.).clamp(0., 1.) * ((19. - age) / 16.).clamp(0., 1.).powi(2)
 }
 
 fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut Window, cx: &App) {
@@ -139,23 +144,24 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
     // Pin the glints to real turns in the mark and the handwritten baseline.
     // Each flares once as the drawing passes it, then fades without a timer.
     let anchors: &[(f32, f32)] = match reveal {
-        Reveal::Symbol(_) => &[(9., 27.), (33., 11.), (36., 29.), (12., 60.), (57., 35.)],
+        Reveal::Symbol(_) => &[(5., 26.), (32., 13.), (61., 11.), (58., 43.)],
         Reveal::Letters(_) => &[
-            (83., 52.),
-            (96., 21.),
-            (132., 44.),
+            (83., 51.),
+            (96., 22.),
+            (132., 47.),
             (167., 19.),
-            (196., 43.),
-            (218., 40.),
+            (193., 45.),
+            (228., 40.),
+            (220., 25.),
         ],
         Reveal::Complete => return,
     };
     for &(x, y) in anchors {
         let age = reveal.edge(y) - x;
-        if !(-3. ..17.).contains(&age) {
+        let pulse = glint(age);
+        if pulse == 0. {
             continue;
         }
-        let pulse = ((age + 3.) / 5.).min(1.) * ((17. - age) / 15.).min(1.);
         let radius = 13. + 9. * pulse;
         let _ = window.paint_svg(
             rect(x - radius, y - radius, radius * 2., radius * 2.),
@@ -195,7 +201,7 @@ impl RenderOnce for Lockup {
                     .text_size(px(if self.compact { 27. } else { 42. }))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .children(PHRASE.chars().enumerate().map(|(i,c)| {
-                        let t = ((ms - i as f32 * 26.) / 260.).clamp(0., 1.);
+                        let t = ((ms - i as f32 * 17.) / 190.).clamp(0., 1.);
                         let lift = (1. - t).powi(3) * 18. - (1. - phrase) * 7.;
                         div().relative().top(px(lift)).opacity(t * phrase)
                             .text_color(rgb(if i < 4 { 0xfff0ed } else { 0xff8eb9 }))
@@ -269,4 +275,15 @@ mod tests {
         assert!(matches!(Reveal::at(END_MS, false), Reveal::Complete));
         assert!(matches!(Reveal::at(0., true), Reveal::Complete));
     }
+}
+
+#[test]
+fn glints_never_lead_the_ink_and_the_sweep_starts_on_the_mark() {
+    assert_eq!(glint(-1.),0.);
+    assert_eq!(glint(0.),0.);
+    assert_eq!(glint(3.),1.);
+    assert_eq!(glint(19.),0.);
+    assert!(Reveal::at(START_MS + 45.,false).edge(26.) >= 3.);
+    assert!(Reveal::at(START_MS + SYMBOL_MS + 45.,false).edge(51.) >= 70.);
+    assert!(END_MS <= 2000.);
 }
