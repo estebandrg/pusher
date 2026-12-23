@@ -114,3 +114,14 @@ fn only_accounts_still_in_the_text_are_sent() {
     assert!(still_mentioned("x @clipsmore", &chosen).is_empty(), "a longer word is another handle");
     assert_eq!(still_mentioned("@canal.", &chosen), vec![acct(2, "@canal", "youtube")]);
 }
+
+#[test]
+fn direct_references_mix_accounts_and_files_without_a_path_prefix() {
+    let files = files(&["hits/neon.wav", "photo.jpg"]);
+    let accounts = [acct(2, "@neon", "youtube")];
+    let all = suggest("@", &lib(), &files, &accounts);
+    assert!(all.iter().any(|s| s.pick == Pick::Media(lib().join("hits/neon.wav"))));
+    let matches = suggest("@neon", &lib(), &files, &accounts);
+    assert_eq!(labels(&matches), ["@neon", "neon.wav"]);
+    assert_eq!(matches[1].detail, "hits");
+}

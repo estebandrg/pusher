@@ -105,6 +105,17 @@ pub fn orbit() -> Svg {
         .text_color(hex_a(tokens::ACCENT, 0xb0))
 }
 
+fn sidebar_alpha(transparency: u8) -> u8 {
+    247 - transparency.min(48) * 4
+}
+
+/// Tint only the surface, never text, thumbnails or controls.
+pub fn sidebar(transparency: u8) -> Div {
+    let a = sidebar_alpha(transparency);
+    panel().bg(linear_gradient(165., linear_color_stop(hex_a(0x1c131c, a), 0.),
+        linear_color_stop(hex_a(0x0c0a10, a.saturating_sub(12)), 1.)))
+}
+
 pub fn panel() -> Div {
     div()
         .rounded(px(tokens::PANEL_RADIUS))
@@ -489,4 +500,11 @@ pub fn empty_state(icon_name: &str, title: &str, hint: &str) -> Div {
                 .child(title.to_owned()),
         )
         .child(div().max_w(px(460.)).text_center().text_size(px(12.0)).text_color(muted(0.72)).child(hint.to_owned()))
+}
+
+#[test]
+fn sidebar_glass_follows_the_window_setting() {
+    assert_eq!(sidebar_alpha(0), 247);
+    assert!(sidebar_alpha(0) > sidebar_alpha(24));
+    assert!(sidebar_alpha(24) > sidebar_alpha(48));
 }

@@ -128,8 +128,8 @@ fn starts_all(query: &str, fields: &[&str]) -> bool {
     tokens(query).iter().all(|q| words.iter().any(|w| w.starts_with(q.as_str())))
 }
 
-/// What the popup lists for the token being typed (with its `@`): after `@media/`
-/// the library ranked by name, otherwise the `media/` entry and the accounts.
+/// Direct search includes both accounts and files. The optional @media/
+/// prefix scopes the result to files alone.
 pub fn suggest(token: &str, library: &Path, media: &[PathBuf], accounts: &[Account]) -> Vec<Suggestion> {
     let query = token.strip_prefix('@').unwrap_or(token);
     if query.len() >= 6 && query.is_char_boundary(6) && query[..6].eq_ignore_ascii_case("media/") {
@@ -162,6 +162,11 @@ pub fn suggest(token: &str, library: &Path, media: &[PathBuf], accounts: &[Accou
     }
     for a in accounts.iter().filter(|a| starts_all(query, &[&a.handle, &a.network])) {
         out.push(Suggestion { pick: Pick::Account(a.clone()), label: a.handle.clone(), detail: a.network.clone() });
+    }
+    if !media.is_empty() {
+        let files = suggest(&format!("@media/{query}"), library, media, &[]);
+        out.truncate(MAX_SUGGESTIONS - files.len().min(3));
+        out.extend(files);
     }
     out.truncate(MAX_SUGGESTIONS);
     out

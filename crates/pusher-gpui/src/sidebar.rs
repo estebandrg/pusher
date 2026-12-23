@@ -16,7 +16,7 @@ impl PusherApp {
             .map(|id| self.session_item(id, clock, now, cx))
             .collect();
         let empty = sessions.is_empty();
-        let panel = ui::panel();
+        let panel = ui::sidebar(self.appearance.transparency());
         let panel = match width {
             Some(width) => panel.w(px(width)).flex_none(),
             None => panel.flex_1().min_w_0(),
@@ -96,7 +96,7 @@ impl PusherApp {
             .p_2()
             .rounded(px(10.))
             .border_1().border_color(hex_a(tokens::ACCENT, if active { 66 } else { 0 }))
-            .bg(if active { ui::wash(0x3a172c,0x20151f) } else { ui::wash(0x18131c,0x151119) })
+            .bg(if active { hex_a(tokens::ACCENT, 0x22) } else { hex_a(tokens::TEXT, 0x06) })
             .hover(|d| d.bg(hex_a(tokens::ACCENT, 32)));
         if let Some(e) = self.rename.as_ref().filter(|e| e.id == id) {
             return row

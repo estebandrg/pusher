@@ -663,6 +663,12 @@ impl PusherApp {
 
     /// Put a suggestion in the draft; media joins the attachments, an account the mentions.
     pub(crate) fn mention_pick(&mut self, token: &mentions::Token, pick: mentions::Pick, cx: &mut Context<Self>) {
+        if matches!(pick, mentions::Pick::Folder) && self.mention.media.is_empty() {
+            if !self.media.open { self.toggle_media(cx); }
+            self.mention.dismissed = Some(token.text.clone());
+            cx.notify();
+            return;
+        }
         self.input.pick(token, pick, &mut self.media.selected);
         self.mention.selected = 0;
         self.reveal_caret();
@@ -1133,7 +1139,7 @@ impl PusherApp {
             .border_1()
             .border_color(hex_a(tokens::ACCENT, 0x64))
             .opacity(if self.page == Page::Chat { 0.0 } else { 1.0 });
-        ui::panel()
+        ui::sidebar(self.appearance.transparency())
             .w(px(tokens::RAIL_W))
             .h_full()
             .flex_none()
@@ -1151,7 +1157,6 @@ impl PusherApp {
                     .child(indicator)
                     .children(items),
             )
-            .child(self.nav_item(Page::Chat, now, cx))
             .child(self.icon_button("rail-media", "folder-open", self.media.open, now, cx, Self::toggle_media))
             .child(div().flex_1())
 
@@ -1582,7 +1587,7 @@ impl Render for PusherApp {
             .bg(hex_a(tokens::CANVAS, canvas_alpha))
             .text_color(rgb(tokens::TEXT))
             .child(if self.page == Page::Chat {
-                ui::chat_atmosphere(vw, vh)
+                ui::chat_atmosphere(vw, vh).opacity(self.atmosphere_entry(&frame))
             } else {
                 ui::backdrop(vw, vh)
             })

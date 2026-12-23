@@ -8,12 +8,17 @@ use gpui::{
 };
 use std::time::Duration;
 
-const ART: [(&str, u32); 4] = [
-    ("brand/stage-shadow.svg", 0x753553),
-    ("brand/stage-grain.svg", 0xb15079),
-    ("brand/stage-ribbon.svg", 0xeb799f),
-    ("brand/stage-ink.svg", 0xffe6e7),
-];
+const SIGNATURE: &str = "brand/signature.svg";
+const PHRASE: &str = "Push anything";
+
+pub(super) fn intro(ms: f32, reduced: bool) -> (f32, f32) {
+    if reduced { return (0., 1.); }
+    let smooth = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    (smooth(ms / 310.) * (1. - smooth((ms - 840.) / 330.)), smooth((ms - 1090.) / 880.))
+}
 
 /// A face button with no hover style: GPUI allows one hover style per element,
 /// so a caller that paints its own hover state starts from this base.
@@ -40,12 +45,11 @@ pub(super) struct Lockup {
     pub compact: bool,
 }
 
-// The original 240 × 72 artwork has a clear gutter at x = 75 in every layer.
-// Clip the same cached masks for both passes, never resize or redraw the glyphs.
-const SPLIT: f32 = 75.;
-const START_MS: f32 = 130.;
-const SYMBOL_MS: f32 = 900.;
-const LETTERS_MS: f32 = 1180.;
+// The emblem and handwriting are separate passes of the same vector mask.
+const SPLIT: f32 = 70.;
+const START_MS: f32 = 1190.;
+const SYMBOL_MS: f32 = 590.;
+const LETTERS_MS: f32 = 970.;
 const END_MS: f32 = START_MS + SYMBOL_MS + LETTERS_MS;
 
 #[derive(Clone, Copy)]
@@ -76,8 +80,8 @@ impl Reveal {
     // for the luminous edge to clear the last pixels before the next pass.
     fn edge(self, y: f32) -> f32 {
         match self {
-            Self::Symbol(t) => 16. + 114. * t - y,
-            Self::Letters(t) => 25. + 171. * t + y,
+            Self::Symbol(t) => 2. + 144. * t - y,
+            Self::Letters(t) => 0. + 245. * t + y,
             Self::Complete => 240.,
         }
     }
@@ -97,16 +101,11 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
     };
     let paint = |window: &mut Window, clip, highlight| {
         window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
-            for (path, tint) in ART {
-                let color = if highlight { 0xfff3ec } else { tint };
-                let _ = window.paint_svg(
-                    bounds,
-                    path.into(),
-                    None,
-                    Default::default(),
-                    rgb(color).into(),
-                    cx,
-                );
+            let layers = [(2.3, 0x792744), (1.25, 0xe65988), (0., 0xffe1e7)];
+            for (dy, tint) in layers {
+                if highlight && dy > 0. { continue; }
+                let _ = window.paint_svg(rect(0., dy, 240., 72.), SIGNATURE.into(), None, Default::default(),
+                    rgb(if highlight { 0xffffff } else { tint }).into(), cx);
             }
         });
     };
@@ -122,19 +121,19 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
         }
     };
 
-    // Two source pixels per strip follow the pixel-art staircase. Only the
-    // advancing edge is pearl white; the trail immediately recovers its ink.
-    for row in (0..72).step_by(2) {
+    // Paint the body once; only the moving diagonal needs narrow masks.
+    let first = reveal.edge(0.).min(reveal.edge(72.));
+    let last = reveal.edge(0.).max(reveal.edge(72.));
+    let solid = (first - 4.).clamp(left, right);
+    if solid > left { paint(window, rect(left, 0., solid - left, 72.), false); }
+    if last < left { return; }
+    for row in 0..72 {
         let y = row as f32;
-        let edge = reveal.edge(y + 1.);
-        let end = edge.clamp(left, right);
-        let ink = (edge - 2.8).clamp(left, right);
-        if ink > left {
-            paint(window, rect(left, y, ink - left, 2.), false);
-        }
-        if end > ink {
-            paint(window, rect(ink, y, end - ink, 2.), true);
-        }
+        let edge = reveal.edge(y + 0.5);
+        let end = edge.clamp(solid, right);
+        let ink = (edge - 3.).clamp(solid, right);
+        if ink > solid { paint(window, rect(solid, y, ink - solid, 1.), false); }
+        if end > ink { paint(window, rect(ink, y, end - ink, 1.), true); }
     }
 
     // Pin the glints to real turns in the mark and the handwritten baseline.
@@ -157,7 +156,7 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
             continue;
         }
         let pulse = ((age + 3.) / 5.).min(1.) * ((17. - age) / 15.).min(1.);
-        let radius = 11. + 6. * pulse;
+        let radius = 13. + 9. * pulse;
         let _ = window.paint_svg(
             rect(x - radius, y - radius, radius * 2., radius * 2.),
             "fx/glow.svg".into(),
@@ -166,7 +165,7 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
             hex_a(tokens::ACCENT, (pulse * 155.) as u8).into(),
             cx,
         );
-        let ray = 4.5 * pulse;
+        let ray = 5.8 * pulse;
         for (w, h) in [(ray, 0.36), (0.36, ray * 1.35)] {
             window.paint_quad(gpui::fill(
                 rect(x - w, y - h, w * 2., h * 2.),
@@ -178,10 +177,10 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
 
 impl RenderOnce for Lockup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let reveal = Reveal::at(
-            self.elapsed.as_secs_f32() * 1000.,
-            crate::ui::reduced_motion(),
-        );
+        let ms = self.elapsed.as_secs_f32() * 1000.;
+        let reduced = crate::ui::reduced_motion();
+        let (phrase, haze) = intro(ms, reduced);
+        let reveal = Reveal::at(ms, reduced);
         if !matches!(reveal, Reveal::Complete) {
             window.request_animation_frame();
         }
@@ -191,10 +190,24 @@ impl RenderOnce for Lockup {
             .max_w(px(if self.compact { 414. } else { 640. }))
             .max_h(relative(0.84))
             .aspect_ratio(240. / 72.)
+            .children((phrase > 0.).then(|| {
+                div().absolute().inset_0().flex().items_center().justify_center()
+                    .text_size(px(if self.compact { 27. } else { 42. }))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .children(PHRASE.chars().enumerate().map(|(i,c)| {
+                        let t = ((ms - i as f32 * 26.) / 260.).clamp(0., 1.);
+                        let lift = (1. - t).powi(3) * 18. - (1. - phrase) * 7.;
+                        div().relative().top(px(lift)).opacity(t * phrase)
+                            .text_color(rgb(if i < 4 { 0xfff0ed } else { 0xff8eb9 }))
+                            .child(if c == ' ' { " ".to_owned() } else { c.to_string() })
+                    }))
+            }))
+            .child(div().absolute().inset_0().flex().items_center().justify_center().opacity(haze)
+                .child(svg().path("fx/glow.svg").w_full().h_full().text_color(hex_a(0xff5887, 0x46))))
             .child(
                 gpui::canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, cx| paint_lockup(bounds, reveal, window, cx),
+                    move |bounds, _, window, cx| { if ms >= START_MS || reduced { paint_lockup(bounds, reveal, window, cx); } },
                 )
                 .absolute()
                 .inset_0(),
@@ -234,6 +247,14 @@ impl RenderOnce for LocalMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_phrase_precedes_the_ink_and_respects_reduced_motion() {
+        assert_eq!(intro(650., false), (1., 0.));
+        assert_eq!(intro(START_MS, false).0, 0.);
+        assert_eq!(intro(END_MS, false), (0., 1.));
+        assert_eq!(intro(0., true), (0., 1.));
+    }
 
     #[test]
     fn the_symbol_finishes_before_the_opposite_letter_sweep() {

@@ -17,6 +17,16 @@ use std::time::Duration;
 impl PusherApp {
     // ---------------------------------------------------------------- Chat --
 
+    pub(crate) fn fresh_stage(&self) -> bool {
+        let empty = self.messages.is_empty() || matches!(self.messages.as_slice(), [m] if !m.from_user && crate::is_greeting(&m.text));
+        empty && !self.typing && !self.store.is_loading()
+    }
+
+    pub(crate) fn atmosphere_entry(&self, f: &Frame) -> f32 {
+        if !self.fresh_stage() { return 1.; }
+        chat_stage::intro(f.since.as_secs_f32() * 1000., ui::reduced_motion()).1
+    }
+
     pub(crate) fn chat_view(
         &self, f: &Frame, focused: bool, width: f32, height: f32, cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -29,7 +39,7 @@ impl PusherApp {
             messages => messages,
         };
         // While the saved chats are still being read the transcript is blank, not "new".
-        let fresh = messages.is_empty() && !self.typing && !self.store.is_loading();
+        let fresh = self.fresh_stage();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, m) in messages.iter().enumerate() {
             rows.push(self.message_row(index, m, cx));
@@ -46,30 +56,65 @@ impl PusherApp {
 
         let can_send = !self.typing && (!self.input.text.trim().is_empty() || !self.media.selected.is_empty());
         let popup = self.mention_popup().map(|(token, list)| {
+            use crate::mentions::Pick;
             let at = self.mention.selected.min(list.len() - 1);
-            let menu = div().absolute().bottom_full().left_0().w(px(340.0)).max_w_full().occlude()
-                .flex().flex_col().gap_1().p_1().rounded(px(14.)).bg(ui::wash(0x281923, 0x130d15))
-                .border_1().border_color(hex_a(tokens::ACCENT, 0x55))
-                .shadow(vec![ui::shadow(0.6, 30.0, 12.0, -6.0)])
-                .children(list.into_iter().enumerate().map(|(i, s)| {
-                    use crate::mentions::Pick;
+            let visible = (((height - 305.) / 45.).floor() as usize).clamp(2, 6);
+            let start = at.saturating_sub(visible - 1);
+            let count = list.len();
+            let media_only = token.text.to_lowercase().starts_with("@media/");
+            let menu = div().w_full().occlude().flex().flex_col().gap(px(2.)).p(px(6.))
+                .rounded(px(17.)).bg(ui::wash(0x251b27, 0x130f17))
+                .border_1().border_color(hex_a(tokens::TEXT, 0x28))
+                .shadow(vec![ui::shadow(0.55, 32., 12., -6.)])
+                .child(div().flex().items_center().gap_2().px_2().py_1()
+                    .child(icon("at-sign", 15., rgb(tokens::ACCENT)))
+                    .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(if media_only { "Media library" } else { "References" }))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(muted(0.66)).child(format!("{} / {}", at + 1, count)))
+                    .children((count > visible).then(|| {
+                        div().flex().items_center().gap_1()
+                            .child(crate::decisions::icon_action("refs-prev","chevron-left","Previous reference")
+                                .size(px(24.)).on_click(cx.listener(move |app,_,window,cx| {
+                                    app.mention.selected = (at + count - 1) % count;
+                                    window.focus(&app.input_focus,cx);
+                                    cx.notify();
+                                })))
+                            .child(crate::decisions::icon_action("refs-next","chevron-right","Next reference")
+                                .size(px(24.)).on_click(cx.listener(move |app,_,window,cx| {
+                                    app.mention.selected = (at + 1) % count;
+                                    window.focus(&app.input_focus,cx);
+                                    cx.notify();
+                                })))
+                    })))
+                .children(list.into_iter().enumerate().skip(start).take(visible).map(|(i, s)| {
                     let (token, pick) = (token.clone(), s.pick);
-                    let (symbol, hue) = match &pick {
-                        Pick::Folder => ("folder-open", tokens::PEACH),
-                        Pick::Media(path) => crate::drawer::kind_of(path),
-                        Pick::Account(_) => ("users", tokens::ACCENT),
+                    let (symbol, hue, title, detail) = match &pick {
+                        Pick::Folder => ("folder-open", tokens::PEACH, "Browse media".to_owned(),
+                            format!("{} files in this workspace", self.mention.media.len())),
+                        Pick::Media(path) => {
+                            let (symbol, hue) = crate::drawer::kind_of(path);
+                            (symbol, hue, s.label, if s.detail.is_empty() { "Media library".to_owned() } else { s.detail })
+                        }
+                        Pick::Account(_) => ("users", tokens::MINT, s.label, s.detail),
                     };
-                    ui::choice(format!("mention-{i}").into(), format!("Mention {}", s.label), i == at, hue)
+                    div().id(("mention",i)).aria_label(format!("Reference {title}")).aria_selected(at == i)
+                        .flex_none().flex().items_center().gap_2().px_2().h(px(43.)).rounded(px(11.)).cursor_pointer()
+                        .bg(hex_a(hue,if i == at { 0x22 } else { 0 }))
+                        .hover(move |d| d.bg(hex_a(hue,0x30)))
+                        .child(ui::icon_tile(symbol, 30., hue))
+                        .child(div().flex_1().min_w_0().flex().flex_col()
+                            .child(div().truncate().text_size(px(13.)).child(title))
+                            .child(div().truncate().text_size(px(11.)).text_color(muted(0.65)).child(detail)))
+                        .children((i == at).then(|| icon(if matches!(&pick,Pick::Folder) { "chevron-right" } else { "check" }, 15., rgb(hue))))
                         .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                             app.mention_pick(&token, pick.clone(), cx);
                             window.focus(&app.input_focus, cx);
                         }))
-                        .child(icon(symbol, 15., rgb(hue)))
-                        .child(div().flex_1().min_w_0().truncate().child(s.label))
-                        .child(div().max_w(px(106.)).truncate().text_size(px(11.)).text_color(muted(0.65)).child(s.detail))
-                        .children((i == at).then(|| icon("chevron-right", 13., rgb(tokens::ACCENT))))
-                }));
-            ui::reveal_choice("mention-menu", menu)
+                }))
+                .children((height > 490.).then(|| div().px_2().py_1().text_size(px(11.)).text_color(muted(0.64))
+                    .child("↑ ↓  Navigate     Enter  Select     Esc  Close")));
+            ui::reveal_choice("mention-menu", div().absolute().bottom_full().left_0().w(px(380.)).max_w_full().pb_2().child(menu))
         });
         let input_line = div().id("chat-draft").relative()
             .aria_label("Chat draft. Enter sends; Shift+Enter inserts a new line.")
@@ -81,7 +126,6 @@ impl PusherApp {
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::on_input_key))
-            .children(popup)
             .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(112.0))
                 .overflow_y_scroll().track_scroll(&self.draft_scroll)
                 .flex().flex_wrap().items_center().whitespace_normal()
@@ -116,7 +160,7 @@ impl PusherApp {
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })))
         };
 
-        let card = chat_cards::column(compact).flex().flex_col().flex_none().gap_2()
+        let card = chat_cards::column(compact).relative().children(popup).flex().flex_col().flex_none().gap_2()
             .px_4().pt_4().pb_3().rounded(px(21.)).border_1()
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
             .bg(ui::wash(0x2b1b28, 0x17131c))
@@ -163,7 +207,7 @@ impl PusherApp {
 
         let stage = if fresh {
             div().relative().flex().flex_1().min_h_0().items_center().justify_center().overflow_hidden()
-                .children((height >= 460.).then(|| crate::postcards::flourish(compact, can_send)))
+                .children((height >= 460.).then(|| crate::postcards::flourish(compact, can_send).opacity(self.atmosphere_entry(f))))
                 .child(chat_stage::Lockup { elapsed: f.since, compact })
                 .into_any_element()
         } else {
