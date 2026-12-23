@@ -56,7 +56,7 @@ pub(crate) fn is_greeting(text: &str) -> bool {
     text == GREETING || text == LEGACY_GREETING
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Chat,
     Calendar,

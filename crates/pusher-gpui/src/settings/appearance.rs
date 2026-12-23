@@ -36,9 +36,7 @@ impl Appearance {
 
     pub fn adjust(self, delta: i16) -> Self {
         Self {
-            transparency: i16::from(self.transparency)
-                .saturating_add(delta)
-                .clamp(0, i16::from(MAX_TRANSPARENCY)) as u8,
+            transparency: i16::from(self.transparency).saturating_add(delta).clamp(0, i16::from(MAX_TRANSPARENCY)) as u8,
             ..self
         }
     }
@@ -62,11 +60,14 @@ impl Appearance {
         };
         let animations = match version {
             "v1" => true,
-            "v2" => match fields.next()? { "1" => true, "0" => false, _ => return None },
+            "v2" => match fields.next()? {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            },
             _ => return None,
         };
-        (transparency <= MAX_TRANSPARENCY && fields.next().is_none())
-            .then_some(Self { transparency, blur, animations })
+        (transparency <= MAX_TRANSPARENCY && fields.next().is_none()).then_some(Self { transparency, blur, animations })
     }
 
     pub fn load(path: &Path) -> Self {
@@ -82,21 +83,25 @@ impl Appearance {
     /// Write and flush an exclusively created sibling before atomically replacing
     /// the preferences, so an interrupted write cannot truncate the old file.
     pub fn save(self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("tmp-{}-{timestamp}-{sequence}", std::process::id()));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        let written = file.write_all(self.encode().as_bytes()).and_then(|_| file.sync_all());
-        drop(file);
-        let result = written.and_then(|_| fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        save_record(path, &self.encode())
     }
+}
+
+pub(super) fn save_record(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("tmp-{}-{timestamp}-{sequence}", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let written = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 #[cfg(test)]
