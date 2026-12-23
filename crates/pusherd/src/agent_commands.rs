@@ -582,7 +582,7 @@ fn call_once(store: &flow::Shared, runner: &flow::Runner, name: &str, body: &str
 /// Run on a thread so the loop can show progress; it waits at most `LONG_WAIT_SECS`.
 fn call_long(ctx: &Ctx, step: i64, name: &str, body: String) -> Result<Value, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (store, runner, cmd) = (ctx.store.clone(), ctx.runner.clone(), name.to_owned());
+    let (store, runner, cmd) = (ctx.store.clone(), ctx.runner_for(step), name.to_owned());
     crate::stop::spawn(move || {
         let _ = tx.send(call_once(&store, &runner, &cmd, &body));
     });
@@ -685,7 +685,7 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     }
     let body = Value::Object(args).to_string();
     crate::stop::check()?;
-    let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner, &name, &body) };
+    let done = if cmd.long { call_long(ctx, step, &name, body) } else { call_once(&ctx.store, &ctx.runner_for(step), &name, &body) };
     let result = done.map_err(|e| {
         Fail { msg: format!("{name}: {e}"), data: Some(json!({"command": name, "error": e})) }
     })?;

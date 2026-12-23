@@ -215,6 +215,10 @@ impl PusherApp {
         let mut col = div().flex().flex_col().gap(px(10.0)).w_full().min_w_0();
         if running || am::has_actions(steps) {
             col = col.child(self.activity_row(&key, steps, running, elapsed, calm, cx));
+            if let Some(total) = am::usage_summary(steps) {
+                col = col.child(div().px_2().text_size(px(12.)).text_color(muted(0.74))
+                    .child(format!("Model usage · {total}")));
+            }
         }
         if self.chat_agent.expanded.contains(&key) {
             col = col.child(
@@ -236,6 +240,7 @@ impl PusherApp {
                             .child(glyph(path, 13., rgb(hue)))
                             .child(div().flex_1().min_w_0().whitespace_normal()
                                 .child(div().text_color(rgb(tokens::TEXT)).child(s.title.clone()))
+                                .children(am::step_usage(s, steps).map(|line| div().text_size(px(11.5)).text_color(muted(0.76)).child(line)))
                                 .children((!detail.is_empty()).then(|| div().text_color(muted(0.72)).child(chat_markdown::markdown(&am::parse_blocks(detail), s.id as usize)))))
                             .child(status_glyph(s))
                     })),
@@ -255,7 +260,8 @@ impl PusherApp {
     /// "Rendered 1 video · Scheduled 1 post" with a duration and a chevron; live while running.
     fn activity_row(&self, key: &str, steps: &[Step], running: bool, elapsed: Duration, calm: bool, cx: &mut Context<Self>) -> AnyElement {
         let open = self.chat_agent.expanded.contains(key);
-        let summary = am::summary(steps);
+        let mut summary = am::summary(steps);
+        if !running && summary.is_empty() { summary = "Request details".into(); }
         let no_summary = summary.is_empty();
         let toggle = key.to_owned();
         let mut row = div().id(SharedString::from(format!("activity-{key}")))

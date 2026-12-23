@@ -56,13 +56,15 @@ fn parse_status(v: &Value) -> StepStatus {
 }
 
 pub fn parse_step(v: &Value) -> Step {
+    let mut data = if v["data"].is_object() { v["data"].clone() } else { json!({}) };
+    if v["meter"].is_object() { data["meter"] = v["meter"].clone(); }
     Step {
         id: v["id"].as_i64().unwrap_or(0),
         tool: v["tool"].as_str().unwrap_or("").to_owned(),
         title: v["title"].as_str().unwrap_or("").to_owned(),
         status: parse_status(&v["status"]),
         detail: text(&v["detail"]),
-        data: if v["data"].is_object() { v["data"].clone() } else { json!({}) },
+        data,
     }
 }
 
@@ -390,9 +392,80 @@ pub fn summary(steps: &[Step]) -> String {
     parts.join(" · ")
 }
 
-/// Whether the run did anything besides thinking.
+fn calls(s: &Step) -> impl Iterator<Item = &Value> {
+    s.data["meter"]["calls"].as_array().into_iter().flatten()
+}
+
+/// Count actual receipts, never the links from tools back to planning rounds.
+pub fn usage_summary(steps: &[Step]) -> Option<String> {
+    let mut count = 0;
+    let (mut tokens, mut cached, mut written) = (0u64, 0u64, 0u64);
+    let mut usd = 0.0;
+    let mut priced = 0;
+    for call in steps.iter().flat_map(calls) {
+        count += 1;
+        let n = |key: &str| call[key].as_u64().unwrap_or(0);
+        tokens += n("input") + n("output");
+        cached += n("cache_read");
+        written += n("cache_write");
+        if let Some(cost) = call["usd"].as_f64() { usd += cost; priced += 1; }
+    }
+    if count == 0 { return None; }
+    let mut parts = vec![plural(count,"call","calls")];
+    if tokens > 0 { parts.push(format!("{tokens} tokens")); }
+    if cached > 0 { parts.push(format!("{cached} cached")); }
+    if written > 0 { parts.push(format!("{written} cache writes")); }
+    parts.push(if priced == 0 { "Cost unavailable".to_owned() } else {
+        let amount = if usd > 0.0 && usd < 0.0001 { "<$0.0001".into() } else { format!("${usd:.4}") };
+        if priced == count { amount } else { format!("{amount} partial") }
+    });
+    Some(parts.join(" · "))
+}
+
+pub fn step_usage(s: &Step, steps: &[Step]) -> Option<String> {
+    let meter = &s.data["meter"];
+    if !meter.is_object() { return None; }
+    let mut parts = Vec::new();
+    if let Some(id) = meter["repair_of"].as_i64() {
+        parts.push(format!("Repair of step {id}"));
+    } else if let Some(n) = meter["attempt"].as_u64() {
+        parts.push(format!("Video #{n}"));
+    }
+    if let Some(ms) = meter["elapsed_ms"].as_u64() { parts.push(format!("{ms} ms")); }
+    if s.data["cached"] == true { parts.push("Result reused".into()); }
+    let voice = &s.data["voice"];
+    if voice["reused"] == true { parts.push("Voice reused".into()); }
+    if voice["made"] == true {
+        let chars = voice["spoken"].as_str().unwrap_or("").chars().count();
+        parts.push(format!("Fish · {chars} characters · price unavailable"));
+    }
+    for call in calls(s) {
+        let name = call["model"].as_str().unwrap_or("Model");
+        let status = if call["failed"] == true { "failed".into() }
+            else if call["input"].as_u64().unwrap_or(0) + call["output"].as_u64().unwrap_or(0) == 0 {
+                "tokens unavailable".into()
+            } else { format!("{} in / {} out",call["input"],call["output"]) };
+        parts.push(format!("{name} · {status}"));
+    }
+    if let Some(own) = usage_summary(std::slice::from_ref(s)) { parts.push(own); }
+    if let Some(id) = meter["planner"].as_i64() {
+        if meter["shared"] == true {
+            parts.push(format!("Shared planning · round {}",meter["round"]));
+        } else if let Some(plan) = steps.iter().find(|p| p.id == id && p.tool == "think")
+            .and_then(|p| usage_summary(std::slice::from_ref(p))) {
+            parts.push(format!("Planning: {plan}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn keep_step(s: &Step) -> bool {
+    s.tool != "think" || calls(s).next().is_some()
+}
+
+/// Keep metered text-only replies expandable as well.
 pub fn has_actions(steps: &[Step]) -> bool {
-    steps.iter().any(|s| s.tool != "think")
+    steps.iter().any(keep_step)
 }
 
 /// Distinct tools used, in order, for the icons of the activity row.
@@ -433,7 +506,7 @@ pub fn snapshot(job: i64, elapsed_secs: f32, steps: &[Step]) -> Value {
     json!({
         "job": job,
         "elapsed": elapsed_secs,
-        "steps": steps.iter().filter(|s| s.tool != "think").map(step_json).collect::<Vec<_>>(),
+        "steps": steps.iter().filter(|s| keep_step(s)).map(step_json).collect::<Vec<_>>(),
     })
 }
 
@@ -918,6 +991,25 @@ mod tests {
         let long = history(&[(true, "x".repeat(5000))]);
         assert_eq!(long[0]["text"].as_str().unwrap().chars().count(), 2000);
         assert_eq!(clip_message(&"é".repeat(5000)).chars().count(), 4000);
+    }
+
+    #[test]
+    fn metering_survives_snapshots_and_distinguishes_missing_prices_from_zero() {
+        let plan = parse_step(&json!({"id":1,"tool":"think","status":"done","meter":{"calls":[
+            {"model":"quick","input":12,"output":2,"cache_read":8,"usd":null},
+            {"model":"main","input":31,"output":5,"usd":0.014}
+        ]}}));
+        assert!(has_actions(std::slice::from_ref(&plan)));
+        let video = parse_step(&json!({"id":2,"tool":"create_video","status":"done",
+            "data":{"voice":{"reused":true}},"meter":{"planner":1,"elapsed_ms":1900,"repair_of":4}}));
+        let card = parse_card(&snapshot(7,3.1,&[plan,video])).unwrap();
+        let summary = usage_summary(&card.steps).unwrap();
+        assert!(summary.contains("50 tokens") && summary.contains("8 cached") && summary.contains("$0.014") && summary.contains("partial"),"{summary}");
+        let line = step_usage(&card.steps[1],&card.steps).unwrap();
+        assert!(line.contains("Voice reused") && line.contains("Repair") && line.contains("50 tokens"),"{line}");
+        let unknown = step("think","done",json!({"meter":{"calls":[{"input":4,"output":2}]}}));
+        let text = usage_summary(&[unknown]).unwrap();
+        assert!(text.contains("unavailable") && !text.contains('$'));
     }
 
     #[test]
