@@ -380,7 +380,7 @@ impl PusherApp {
                 .media
                 .iter()
                 .map(std::path::Path::new)
-                .find(|p| library.contains(*p) && matches!(s.thumbs.get(*p), Some(preview_pages::Thumb::Ready(_))));
+                .find(|p| library.contains(*p) && matches!(s.thumbs.get(*p), Some(previews::Thumb::Ready(_))));
             div()
                 .id(SharedString::from(format!("project-{id}")))
                 .tab_index(0)
@@ -493,7 +493,7 @@ impl PusherApp {
                         action(format!("asset-{label}"), label, self.studio.asset_kind == kind).on_click(cx.listener(move |app, _, _, cx| {
                             app.studio.asset_kind = kind;
                             app.studio.media_selected = None;
-                            app.studio.media_shown = preview_pages::MEDIA_PAGE;
+                            app.studio.media_shown = previews::MEDIA_PAGE;
                             cx.notify();
                         }))
                     }))

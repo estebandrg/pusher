@@ -1,11 +1,11 @@
 //! A window owns one workspace entity at a time. Background callbacks use
 //! weak handles to that entity, never a mutable global "current workspace".
-use super::*;
+use crate::*;
 use serde_json::{Value, json};
 use std::fs;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Space {
+pub(crate) struct Space {
     pub id: i64,
     pub name: String,
     pub root: PathBuf,
@@ -49,7 +49,7 @@ impl Space {
     }
 }
 
-pub(super) struct Switcher {
+pub(crate) struct Switcher {
     active: Space,
     pub open: bool,
     list: Vec<Space>,
@@ -78,7 +78,7 @@ impl Switcher {
 }
 
 impl PusherApp {
-    pub(super) fn load_spaces(&mut self, create: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn load_spaces(&mut self, create: Option<String>, cx: &mut Context<Self>) {
         if self.spaces.busy {
             return;
         }
@@ -133,7 +133,7 @@ impl PusherApp {
         .detach();
     }
 
-    pub(super) fn workspace_trigger(&self, vw: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn workspace_trigger(&self, vw: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("workspace-switcher")
             .aria_label(format!("Switch workspace: {}", self.spaces.active.name))
@@ -184,7 +184,7 @@ impl PusherApp {
         cx.notify();
     }
 
-    pub(super) fn workspace_menu(&self, vw: f32, vh: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn workspace_menu(&self, vw: f32, vh: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.spaces;
         let rows = s.list.iter().map(|space| {
             let active = space.id == s.active.id;

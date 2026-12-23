@@ -1,8 +1,8 @@
-use super::*;
+use crate::*;
 
 impl PusherApp {
     /// Sessions list, shared by the inline, compact, and focus-mode views.
-    pub(super) fn left_panel(&self, now: Instant, width: Option<f32>, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn left_panel(&self, now: Instant, width: Option<f32>, cx: &mut Context<Self>) -> Div {
         let clock = now_secs();
         let sessions: Vec<_> = self
             .store
@@ -385,7 +385,7 @@ impl PusherApp {
             )
     }
 }
-pub(super) struct Rename {
+pub(crate) struct Rename {
     id: u64,
     title: chat_search::SearchQuery,
     selected: bool,

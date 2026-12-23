@@ -4,7 +4,8 @@
 
 use crate::chat_search;
 use crate::decisions::button;
-use crate::flow_model::*;
+pub(crate) mod flow_model;
+use flow_model::*;
 use crate::tokens::{self, hex_a, muted};
 use crate::{Frame, Page, PusherApp, ui};
 use gpui::{
@@ -71,7 +72,7 @@ pub(crate) struct Studio {
     providers: Vec<ProviderView>,
     assignments: Vec<AssignmentView>,
     usage: Vec<UsageView>,
-    thumbs: HashMap<std::path::PathBuf, preview_pages::Thumb>,
+    thumbs: HashMap<std::path::PathBuf, previews::Thumb>,
     thumbing: bool,
     media_selected: Option<std::path::PathBuf>,
     /// How many library tiles the Media tab draws.
@@ -161,7 +162,7 @@ impl Studio {
             usage: vec![],
             thumbs: HashMap::new(),
             thumbing: false,
-            media_shown: crate::studio::preview_pages::MEDIA_PAGE,
+            media_shown: crate::studio::previews::MEDIA_PAGE,
             media_selected: dev_var("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
             board: vec![],
             accounts: vec![],
@@ -819,16 +820,11 @@ impl PusherApp {
     }
 
 }
-#[path = "flow_desk.rs"]
-mod flow_desk;
-#[path = "models_page.rs"]
-mod models_page;
-#[path = "crew_pages.rs"]
-mod crew_pages;
-#[path = "preview_pages.rs"]
-mod preview_pages;
-#[path = "publish_pages.rs"]
-mod publish_pages;
+mod flow;
+mod models;
+mod accounts;
+mod previews;
+mod publish;
 
 pub(crate) fn role_label(role: &str) -> String {
     match role {

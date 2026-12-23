@@ -6,9 +6,7 @@
 use super::*;
 use crate::social;
 
-#[path = "accounts_model.rs"]
 mod accounts_model;
-#[path = "accounts_ui.rs"]
 mod accounts_ui;
 
 const ACCOUNT_HUES: [u32; 6] = [tokens::ACCENT, tokens::LILAC, tokens::PEACH, tokens::MINT, tokens::SKY_BLUE, tokens::ACCENT_STRONG];

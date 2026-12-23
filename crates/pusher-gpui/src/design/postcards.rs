@@ -1,5 +1,5 @@
 //! Decorative artwork for the chat and media empty states.
-use super::*;
+use crate::*;
 use gpui::{relative, svg};
 
 pub fn flourish(compact: bool, composing: bool) -> Div {

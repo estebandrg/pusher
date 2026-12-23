@@ -1,6 +1,6 @@
 //! Local, scalable platform marks. GPUI tints each SVG as a mask; stack
 //! the note's two offset inks behind its white face at every resolution.
-use super::*;
+use crate::*;
 
 pub fn logo(name: &str, side: f32) -> Div {
     let base = div()
