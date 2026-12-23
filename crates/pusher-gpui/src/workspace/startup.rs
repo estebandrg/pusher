@@ -23,14 +23,6 @@ impl PusherApp {
             card: None,
             parsed: Default::default(),
         }];
-        let appearance_path = client.data_dir().join("appearance.conf");
-        let appearance_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let appearance_saver = {
-            let (path, failed) = (appearance_path.clone(), appearance_failed.clone());
-            persist::Saver::new(Duration::from_millis(200), Duration::from_secs(1), move |settings: appearance::Appearance| {
-                failed.store(settings.save(&path).is_err(), std::sync::atomic::Ordering::Relaxed);
-            })
-        };
         let channel_schedule = channel_schedule::ChannelSchedule::new(cx);
         let decisions = decisions::Decisions::new(cx, &client);
         let studio = studio::Studio::new(cx);
@@ -57,14 +49,11 @@ impl PusherApp {
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),
 
-            appearance: appearance::Appearance::load(&appearance_path),
-            appearance_path,
+            settings: settings::Settings::load(&client.data_dir()),
             applied_background: None,
             settings_open: std::env::var("PUSHER_START_PAGE").as_deref() == Ok("settings"),
             settings_gear_focus: cx.focus_handle().tab_stop(true),
             settings_close_focus: cx.focus_handle().tab_stop(true),
-            appearance_save_failed: appearance_failed,
-            appearance_saver,
             channel_schedule,
             decisions,
             studio,
@@ -94,6 +83,7 @@ impl PusherApp {
             mention: Default::default(),
         };
 
+        app.widths.apply_presets(Default::default(), app.settings.prefs);
         app.refresh_media(cx);
         // Only the initial window starts the service. Replacing a workspace
         // reattaches to it without launching another process.
@@ -175,6 +165,7 @@ impl PusherApp {
             Some("metrics") => Some(Page::Metrics),
             Some("accounts") => Some(Page::Accounts),
             Some("workspace") => Some(Page::Models),
+            None if app.settings.prefs.home != Page::Chat => Some(app.settings.prefs.home),
             _ => None,
         };
         if let Some(page) = start {

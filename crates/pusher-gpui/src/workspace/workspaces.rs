@@ -200,6 +200,7 @@ impl PusherApp {
                         app.spaces.error = Some(format!("Could not switch: {e}"));
                     } else {
                         let space = next.clone();
+                        app.settings.flush();
                         window.replace_root(cx, |_, cx| Self::in_space(space, false, cx));
                     }
                     cx.notify();

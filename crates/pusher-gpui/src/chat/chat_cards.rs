@@ -17,8 +17,8 @@ use std::time::Duration;
 const BAD: u32 = 0xff7a90;
 
 /// The one width of the conversation: messages, cards and the composer all use it.
-pub(crate) fn column(compact: bool) -> Div {
-    div().w(relative(if compact { 0.94 } else { 0.83 })).max_w(px(780.0)).min_w_0()
+pub(crate) fn column(compact: bool, density: crate::Density) -> Div {
+    div().w(relative(if compact { 0.94 } else { density.pick(0.75,0.83,0.92) })).max_w(px(density.pick(660.,780.,1020.))).min_w_0()
 }
 
 fn calm(cx: &Context<PusherApp>) -> bool {

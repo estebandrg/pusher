@@ -43,7 +43,7 @@ impl PusherApp {
                 match key.key.as_str() {
                     "left" => app.widths.resize(panel, width + panel.width_delta(-SPLITTER_STEP), layout),
                     "right" => app.widths.resize(panel, width + panel.width_delta(SPLITTER_STEP), layout),
-                    "home" => app.widths.reset(panel),
+                    "home" => app.widths.preset(panel,app.settings.prefs),
                     _ => return,
                 }
                 window.prevent_default();

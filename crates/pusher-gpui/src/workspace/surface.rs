@@ -8,8 +8,8 @@ impl Render for PusherApp {
         if std::mem::take(&mut self.first_frame) {
             self.page_since = now;
         }
-        let transparency = self.appearance.transparency();
-        let native_background = match (transparency, self.appearance.blur()) {
+        let transparency = self.settings.look.transparency();
+        let native_background = match (transparency, self.settings.look.blur()) {
             (0, _) => WindowBackgroundAppearance::Opaque,
             (_, true) => WindowBackgroundAppearance::Blurred,
             _ => WindowBackgroundAppearance::Transparent,
@@ -19,7 +19,7 @@ impl Render for PusherApp {
             self.applied_background = Some(native_background);
         }
         let canvas_alpha = (255_u16 * u16::from(100 - transparency) / 100) as u8;
-        ui::set_reduced_motion(!self.appearance.animations || cx.reduce_motion()
+        ui::set_reduced_motion(!self.settings.look.animations || cx.reduce_motion()
             || std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|v| v == "1"));
         if !std::mem::replace(&mut self.activation_watched, true) {
             // Repaint when the window comes to the front or goes behind.
@@ -40,7 +40,7 @@ impl Render for PusherApp {
 
         let layout = self.workspace_layout(vw);
         let page_t = logic::progress(frame.since, Duration::ZERO, Duration::from_millis(260));
-        let content = if self.settings_open { self.settings(cx).into_any_element() } else { match self.page {
+        let content = if self.settings_open { self.settings_view(layout.composer, vh, cx).into_any_element() } else { match self.page {
             Page::Chat => self.chat_view(&frame, focused, layout.composer, vh, cx),
             Page::Calendar => self.calendar_view(&frame, cx),
             Page::Posts => self.posts_view(&frame, cx),
@@ -67,11 +67,11 @@ impl Render for PusherApp {
             .overflow_hidden()
             .bg(hex_a(tokens::CANVAS, canvas_alpha))
             .text_color(rgb(tokens::TEXT))
-            .child(if self.page == Page::Chat {
+            .children(self.settings.prefs.background.then(|| if self.page == Page::Chat {
                 ui::chat_atmosphere(vw, vh).opacity(self.atmosphere_entry(&frame))
             } else {
                 ui::backdrop(vw, vh)
-            })
+            }))
             .child(self.top_strip(now, vw, layout.sessions.is_none(), cx))
             .child(
                 div()

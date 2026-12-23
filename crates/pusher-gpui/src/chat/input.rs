@@ -1,5 +1,9 @@
 use crate::*;
 
+fn should_send(enter_to_send:bool, shift:bool, accelerator:bool)->bool {
+    !shift && (enter_to_send || accelerator)
+}
+
 impl PusherApp {
     pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         let text = self.input.text.trim().to_string();
@@ -140,12 +144,13 @@ impl PusherApp {
                 self.input.insert(&text);
             }
         } else {
-            if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+            let accelerator = key.modifiers.control || key.modifiers.platform;
+            if key.modifiers.alt || (accelerator && key.key != "enter") {
                 return;
             }
             match key.key.as_str() {
-                "enter" if key.modifiers.shift => self.input.insert("\n"),
-                "enter" => self.submit(cx),
+                "enter" if should_send(self.settings.prefs.send_enter, key.modifiers.shift, accelerator) => self.submit(cx),
+                "enter" => self.input.insert("\n"),
                 "escape" if self.chat_agent.runs.contains_key(&self.current) => self.stop_chat(cx),
                 key if self.input.edit(key, &mut self.media.selected) => {}
                 "space" => self.input.insert(" "),
@@ -172,5 +177,20 @@ impl PusherApp {
         }
         self.mention_load(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn send_shortcut_never_steals_shift_enter_or_plain_enter_in_multiline_mode() {
+        assert!(should_send(true, false, false));
+        assert!(!should_send(false, false, false));
+        assert!(should_send(false, false, true));
+        for pref in [true,false] {
+            assert!(!should_send(pref,true,false));
+            assert!(!should_send(pref,true,true));
+        }
     }
 }

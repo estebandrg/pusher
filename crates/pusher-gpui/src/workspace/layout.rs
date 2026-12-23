@@ -76,6 +76,22 @@ impl Layout {
 }
 
 impl Widths {
+    pub fn preset(&mut self, panel: Panel, prefs: crate::settings::Preferences) {
+        use crate::settings::Area;
+        let width = match panel {
+            Panel::Sessions => prefs.density(Area::Sessions).pick(212., panel.default_width(), 316.),
+            Panel::Media => prefs.density(Area::Library).pick(254., panel.default_width(), 408.),
+        };
+        self.set(panel,width);
+    }
+
+    pub fn apply_presets(&mut self, before:crate::settings::Preferences, after:crate::settings::Preferences) {
+        use crate::settings::Area;
+        for (area,panel) in [(Area::Sessions, Panel::Sessions), (Area::Library, Panel::Media)] {
+            if before.density(area)!=after.density(area) { self.preset(panel,after); }
+        }
+    }
+
     fn set(&mut self, panel: Panel, width: f32) {
         let width = width.clamp(panel.min(), panel.max());
         match panel {
@@ -84,6 +100,7 @@ impl Widths {
         }
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self, panel: Panel) {
         self.set(panel, panel.default_width());
     }
@@ -216,5 +233,40 @@ mod tests {
     fn mouse_and_keyboard_use_opposite_directions_for_the_right_splitter() {
         assert_eq!(Panel::Sessions.width_delta(16.0), 16.0);
         assert_eq!(Panel::Media.width_delta(16.0), -16.0);
+    }
+}
+
+#[cfg(test)]
+mod density_tests {
+    use super::*;
+    use crate::settings::{Area, Density, Preferences};
+
+    #[test]
+    fn panel_presets_keep_splitter_edits_until_that_panel_changes() {
+        let mut p=Preferences::default();
+        let mut widths=Widths::default();
+        let roomy=widths.resolve(1650.,true,false);
+        widths.resize(Panel::Sessions,345.,roomy);
+        let before=p;
+        p.set(Area::Library,Some(Density::Expanded));
+        widths.apply_presets(before,p);
+        let current=widths.resolve(1650.,true,false);
+        assert_eq!(current.sessions,Some(345.));
+        assert!(current.media.unwrap()>308.);
+        assert!(widths.resolve(1050.,true,false).composer>=440.);
+        let before=p;
+        p.global=Density::Compact;
+        widths.apply_presets(before,p);
+        assert!(widths.resolve(1650.,true,false).sessions.unwrap()<252.);
+        assert_eq!(widths.resolve(1650.,true,false).media,current.media);
+    }
+
+    #[test]
+    fn week_switches_to_agenda_before_seven_columns_stop_fitting(){
+        use crate::settings::Density;
+        assert!(Density::Compact.agenda(515.));
+        assert!(!Density::Compact.agenda(800.));
+        assert!(Density::Expanded.agenda(800.));
+        assert!(!Density::Expanded.agenda(1360.));
     }
 }

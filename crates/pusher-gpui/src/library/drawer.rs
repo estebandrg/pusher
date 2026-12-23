@@ -716,7 +716,7 @@ impl PusherApp {
             else if self.media.current != self.media.library { "This folder is empty. Drag media here or import files." }
             else { "Import videos, photos or audio to start your library." };
         let query = if self.media.query.is_empty() { "Search by name or type…".into() } else { self.media.query.clone() };
-        ui::sidebar(self.appearance.transparency()).flex().flex_col().min_w_0().min_h_0().gap_2().p_3().text_size(px(13.0))
+        ui::sidebar(self.settings.look.transparency()).flex().flex_col().min_w_0().min_h_0().gap_2().p_3().text_size(px(13.0))
             .drag_over::<gpui::ExternalPaths>(|d,_,_,_| d.border_color(rgb(tokens::MINT)).bg(tokens::hex_a(tokens::MINT,0x22)))
             .on_drop(cx.listener(|app, drag: &gpui::ExternalPaths, _, cx| {
                 let paths = drag.paths().to_vec();

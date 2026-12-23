@@ -21,7 +21,7 @@ use insights::{metrics, overview_model};
 use knowledge::{decisions, engram};
 use library::{drawer, media, thumbs};
 use publishing::{calendar_page, channel_schedule, outbox, posts_page};
-use settings::appearance;
+use settings::{Area, Density};
 use workspace::{layout, workspaces};
 use client::DaemonClient;
 use gpui::{
@@ -210,15 +210,11 @@ pub struct PusherApp {
     search: chat_search::SearchQuery,
     search_focus: FocusHandle,
 
-    appearance: appearance::Appearance,
-    appearance_path: PathBuf,
+    settings: settings::Settings,
     applied_background: Option<WindowBackgroundAppearance>,
     settings_open: bool,
     settings_gear_focus: FocusHandle,
     settings_close_focus: FocusHandle,
-    /// Preferences are written in the background; this says the last write failed.
-    appearance_save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    appearance_saver: persist::Saver<appearance::Appearance>,
     channel_schedule: channel_schedule::ChannelSchedule,
     decisions: decisions::Decisions,
     studio: studio::Studio,

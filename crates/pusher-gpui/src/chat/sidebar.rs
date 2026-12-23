@@ -16,7 +16,7 @@ impl PusherApp {
             .map(|id| self.session_item(id, clock, now, cx))
             .collect();
         let empty = sessions.is_empty();
-        let panel = ui::sidebar(self.appearance.transparency());
+        let panel = ui::sidebar(self.settings.look.transparency());
         let panel = match width {
             Some(width) => panel.w(px(width)).flex_none(),
             None => panel.flex_1().min_w_0(),
@@ -76,7 +76,7 @@ impl PusherApp {
                             .children(sessions),
                     ),
             )
-            .child(self.recent_panel(cx))
+            .children(self.settings.prefs.recent.then(|| self.recent_panel(cx)))
     }
     fn session_item(
         &self,
@@ -86,6 +86,7 @@ impl PusherApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let s = self.store.get(id).unwrap();
+        let density = self.settings.density(Area::Sessions);
         let active = self.current == id && self.page == Page::Chat;
         let row = div()
             .id(SharedString::from(format!("chat-{id}")))
@@ -93,7 +94,7 @@ impl PusherApp {
             .flex_none()
             .items_center()
             .gap_1()
-            .p_2()
+            .px_2().py(px(density.pick(4., 8., 13.)))
             .rounded(px(10.))
             .border_1().border_color(hex_a(tokens::ACCENT, if active { 66 } else { 0 }))
             .bg(if active { hex_a(tokens::ACCENT, 0x22) } else { hex_a(tokens::TEXT, 0x06) })
@@ -148,17 +149,17 @@ impl PusherApp {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(14.))
+                        .text_size(px(density.pick(13.,14.,15.)))
                         .text_color(muted(if active { 1. } else { 0.86 }))
                         .child(s.title.clone()),
                 )
-                .child(
+                .children(self.settings.prefs.timestamps.then(||
                     div()
                         .flex().items_center().gap_1().text_size(px(11.))
                         .text_color(muted(0.65))
                         .child(ui::icon("clock", 11., muted(0.57)))
-                        .child(store::relative(clock, s.updated)),
-                )
+                        .child(store::relative(clock, s.updated))
+                ))
                 .on_click(cx.listener(move |a, _, w, c| {
                     a.rename = None;
                     a.select_session(id, c);

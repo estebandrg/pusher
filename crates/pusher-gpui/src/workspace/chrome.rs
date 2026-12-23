@@ -61,7 +61,7 @@ impl PusherApp {
             .border_1()
             .border_color(hex_a(tokens::ACCENT, 0x64))
             .opacity(if self.page == Page::Chat { 0.0 } else { 1.0 });
-        ui::sidebar(self.appearance.transparency())
+        ui::sidebar(self.settings.look.transparency())
             .w(px(tokens::RAIL_W))
             .h_full()
             .flex_none()
@@ -199,7 +199,7 @@ impl PusherApp {
                     .items_center()
                     .gap(px(7.0))
                     .child(self.workspace_trigger(vw, cx))
-                    .child(self.studio_pulse(vw < 800.0, cx))
+                    .children((self.settings.prefs.activity && vw >= 520.).then(|| self.studio_pulse(vw < 800.0, cx)))
                     .children(show_sidebar_toggle.then(|| {
                         let open = self.compact_sidebar;
                         let label = if open { "Close chats" } else { "Find chats" };
@@ -236,7 +236,7 @@ impl PusherApp {
                     }))
                     .child(bell)
                     .child(Self::control("tb-settings", "")
-                        .aria_label("Appearance settings")
+                        .aria_label("Settings")
                         .track_focus(&self.settings_gear_focus)
                         .child(ui::icon("settings", 20.0, rgb(tokens::ACCENT)))
                         .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {

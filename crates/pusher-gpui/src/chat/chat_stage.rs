@@ -219,6 +219,7 @@ use crate::flow_model::{AgentModel, agent_model};
 
 #[derive(IntoElement)]
 pub(super) struct LocalMode {
+    pub compact: bool,
     pub status: &'static str,
     pub session: u64,
 }
@@ -234,7 +235,8 @@ impl RenderOnce for LocalMode {
                 .bg(hex_a(tokens::ACCENT, 0x10))
                 .text_size(px(12.0)).text_color(rgb(tokens::TEXT))
                 .child(icon("sparkles", 15., if ready { rgb(tokens::LILAC) } else { muted(0.6) }))
-                .child(crate::flow_model::chip_label(&state))
+                .aria_label(crate::flow_model::chip_label(&state))
+                .when(!self.compact, |d| d.child(crate::flow_model::chip_label(&state)))
                 .on_click(|_: &ClickEvent, window, cx| {
                     // The Models page is where the agent's model is chosen.
                     if let Some(Some(app)) = window.root::<crate::PusherApp>() {

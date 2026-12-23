@@ -24,14 +24,19 @@ impl PusherApp {
 
     pub(crate) fn atmosphere_entry(&self, f: &Frame) -> f32 {
         if self.store.is_loading() { return 0.; }
-        if !self.fresh_stage() { return 1.; }
+        if !self.fresh_stage() || !self.settings.prefs.intro { return 1.; }
         chat_stage::intro(f.since.as_secs_f32() * 1000., ui::reduced_motion()).1
     }
 
     pub(crate) fn chat_view(
         &self, f: &Frame, focused: bool, width: f32, height: f32, cx: &mut Context<Self>,
     ) -> AnyElement {
-        let compact = width < 580.;
+        let chat = self.settings.density(crate::Area::Chat);
+        let composer = self.settings.density(crate::Area::Composer);
+        let compact = width < 580. || chat == crate::Density::Compact;
+        let tight = width < 470. || height < 480.;
+        let pad = if tight { 8. } else { composer.pick(10., 16., 22.) };
+        let send_enter = self.settings.prefs.send_enter;
         let reduced_motion = crate::ui::reduced_motion() || cx.reduce_motion() || std::env::var_os("PUSHER_REDUCED_MOTION")
             .is_some_and(|value| value == "1");
         // Hide only the synthetic opening message, not real transcript content.
@@ -118,16 +123,17 @@ impl PusherApp {
             ui::reveal_choice("mention-menu", div().absolute().bottom_full().left_0().w(px(380.)).max_w_full().pb_2().child(menu))
         });
         let input_line = div().id("chat-draft").relative()
-            .aria_label("Chat draft. Enter sends; Shift+Enter inserts a new line.")
-            .flex().items_start().gap_1().w_full().min_w_0().min_h(px(32.0))
-            .py_1().text_size(px(14.0)).cursor(CursorStyle::IBeam)
+            .aria_label(if send_enter { "Chat draft. Enter sends; Shift+Enter inserts a new line." }
+                else { "Chat draft. Control or Command plus Enter sends; Enter inserts a new line." })
+            .flex().items_start().gap_1().w_full().min_w_0().min_h(px(if tight { 26. } else { composer.pick(26.,32.,48.) }))
+            .py_1().text_size(px(composer.pick(13.,14.,16.))).cursor(CursorStyle::IBeam)
             .track_focus(&self.input_focus)
             .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| {
                 window.focus(&app.input_focus, cx);
                 cx.notify();
             }))
             .on_key_down(cx.listener(Self::on_input_key))
-            .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(112.0))
+            .child(div().id("chat-draft-scroll").min_w_0().flex_1().max_h(px(composer.pick(76_f32,112.,168.).min((height * 0.25).max(42.))))
                 .overflow_y_scroll().track_scroll(&self.draft_scroll)
                 .flex().flex_wrap().items_center().whitespace_normal()
                 .text_color(rgb(tokens::TEXT))
@@ -161,8 +167,8 @@ impl PusherApp {
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })))
         };
 
-        let card = chat_cards::column(compact).relative().children(popup).flex().flex_col().flex_none().gap_2()
-            .px_4().pt_4().pb_3().rounded(px(21.)).border_1()
+        let card = chat_cards::column(compact,chat).relative().children(popup).flex().flex_col().flex_none().gap(px(composer.pick(4.,8.,12.)))
+            .px(px(pad)).pt(px(pad)).pb(px(pad * 0.75)).rounded(px(composer.pick(15.,21.,25.))).border_1()
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
             .bg(ui::wash(0x2b1b28, 0x17131c))
             .shadow(vec![ui::shadow(0.36, 28., 10., -4.), ui::glow_shadow(tokens::ACCENT, if focused { 0.14 } else { 0.04 }, 32.)])
@@ -196,27 +202,28 @@ impl PusherApp {
                         cx.notify();
                     })))
                 .child(chat_stage::LocalMode {
+                    compact: tight,
                     session: self.current,
                     status: if self.daemon_online { "pusherd is connected. The agent makes videos, templates, variants and schedules from what you ask." }
                         else { "pusherd is offline. Messages are kept; try again when it is back." },
                 })
                 .child(div().flex_1())
-                .children((!compact && focused && can_send).then(|| {
-                    div().text_size(px(11.)).text_color(muted(0.6)).pr_2().child("Enter to send")
+                .children((width > 660. && !compact && focused && can_send).then(|| {
+                    div().text_size(px(11.)).text_color(muted(0.6)).pr_2().child(if send_enter { "Enter to send" } else { "Ctrl / ⌘ + Enter to send" })
                 }))
                 .child(send));
 
         let stage = if fresh {
             div().relative().flex().flex_1().min_h_0().items_center().justify_center().overflow_hidden()
-                .children((height >= 460.).then(|| crate::postcards::flourish(compact, can_send).opacity(self.atmosphere_entry(f))))
-                .child(chat_stage::Lockup { elapsed: f.since, compact })
+                .children((height >= 460. && self.settings.prefs.background).then(|| crate::postcards::flourish(compact, can_send).opacity(self.atmosphere_entry(f))))
+                .child(chat_stage::Lockup { elapsed: if self.settings.prefs.intro { f.since } else { Duration::from_secs(60) }, compact })
                 .into_any_element()
         } else {
             // Same column as the composer, so text and prompt always share one width.
             div().id("chat-messages").flex().flex_1().min_h_0().flex_col().items_center()
                 .pt_4().pb_3()
                 .overflow_y_scroll().track_scroll(&self.chat_scroll)
-                .child(chat_cards::column(compact).flex().flex_col().gap_5().children(rows))
+                .child(chat_cards::column(compact,chat).flex().flex_col().gap(px(chat.pick(10.,20.,30.))).children(rows))
                 .into_any_element()
         };
 
