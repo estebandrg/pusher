@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 mod direction;
 mod scenes;
+mod revisions;
+mod review;
 pub const MAX_HISTORY: usize = 20;
 const MAX_ACTIONS: usize = 8;
 const MAX_RESULT: usize = 1_500;
@@ -272,7 +274,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::age
     match tool {
         "create_video" => {
             let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
-            let source = videos.resolve(a)?;
+            let source = revisions::resolve(ctx, &videos.resolve(a)?)?;
             if videos.failed.is_some() {
                 if videos.repairs >= profile.get("repairs").parse().unwrap_or(2) {
                     return Err("Workspace repair limit reached. Report the last failure; do not retry this turn.".into());
@@ -456,11 +458,20 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     }
     project_files(&dir, n, ctx.job, &title, &composition_at(final_duration, html, css, script, prep.extra.as_ref(), (width,height)), (ctx.now)())?;
     std::fs::write(dir.join("pusher-fps"),profile.get("fps")).map_err(|e|e.to_string())?;
-    if let Err(msgs) = (ctx.check)(&dir) {
+    review::plan(&dir, &data, profile.get("review"))?;
+    let checked = (ctx.check)(&dir);
+    review::attach(&dir, &mut data);
+    if let Err(msgs) = checked {
         let why = format!("The composition failed `hyperframes check`; fix it and call create_video again:\n- {}", msgs.join("\n- "));
         data["render_state"] = json!("failed");
         data["render_error"] = json!(why);
         return Err(Fail { msg: why, data: Some(data) });
+    }
+    revisions::save(ctx, n, original, &mut data)?;
+    if profile.get("storyboard") == "interactive" && !ctx.message.starts_with("/render ") {
+        data["render_state"] = json!("storyboard");
+        data["output"] = Value::Null;
+        return Ok((Some("Storyboard ready. Choose Render on the card to export.".into()),data));
     }
     if let Err(e) = std::fs::create_dir_all(&ctx.renders_dir) {
         return Err(fail(&mut data, format!("Could not create {}: {e}", ctx.renders_dir.display())));
@@ -858,6 +869,8 @@ fn lookup(tool: &str, args: &Value) -> bool {
 fn verified_video(data: &Value) -> bool {
     let actual = &data["measured"];
     data["render_state"] == "ready" && data.get("requested_duration").is_none()
+        && actual["levels"]["near_silent"] != true && actual["levels"]["low_headroom"] != true
+        && data["review"]["warnings"].as_array().is_none_or(|w|w.is_empty())
         && actual["width"] == data["canvas"]["width"].as_u64().unwrap_or(1080) && actual["height"] == data["canvas"]["height"].as_u64().unwrap_or(1920)
         && actual["size_bytes"].as_u64().is_some_and(|size| size > 0)
         && actual["has_audio"].as_bool() == Some(!data["audio"].is_null())
@@ -869,6 +882,7 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
     let brief = direction::brief(ctx, &profile);
+    let storyboard = profile.get("storyboard");
     let rounds = profile.rounds();
     let (width, height) = profile.dimensions();
     let narration = if profile.provider() == "kokoro" {
@@ -918,6 +932,7 @@ you use it in the markup as assets/<name>: the answer gives the mapping (library
 `audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon saves narration to voiceovers/. Workspace provider: {narration}) \
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
+Storyboard mode: {storyboard}. Interactive stops before export: tell the owner to use Render on the card, never claim an MP4 exists. For an edit or rollback use create_video {{revision: string, scene?: id, changes?: {{duration?,html?,css?,script?,word?,beat?}}, title?, assets?, audio?, css?}}. Omitted fields and recorded narration stay intact. \
 Prefer modular create_video {{title, scenes:[{{id,title,duration,html,css?,script?,word?,beat?}}],css?,assets?,audio?}} for multiple shots. Use 1–16 scenes, unique short ASCII ids, total 0.5–60 s. No top-level html/script/duration in this mode. Each section is already a timed clip: its children need no clip attributes. CSS is scoped; script gets root, local tl and duration. Cuts follow durations or a 1-based narration word or detected music onset after the opening scene. Keep cuts chronological. \
 If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{scene?:id, field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
 If something fails, the reason comes back (no Fish key, no credit, an unknown voice with its close titles, a missing library file, a failed check or render): fix it and call create_video again.\n\
@@ -970,6 +985,9 @@ pub(crate) fn run(ctx: &Ctx) {
 
 fn run_loop(ctx: &Ctx) {
     let outcome = (|| -> Result<String, String> {
+        if let Some(id) = ctx.message.strip_prefix("/render ") {
+            return revisions::render(ctx, id.trim());
+        }
         let a = assignment_for(&ctx.store, Role::Planner)?;
         let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
         let rounds = profile.rounds();
@@ -1254,7 +1272,7 @@ pub fn hf_check(dir: &Path) -> Result<(), Vec<String>> {
         .current_dir(dir))
         .map_err(|e| vec![format!("could not run {}: {e}", cli.display())])?;
     match crate::hyperframes::parse_check(&String::from_utf8_lossy(&out.stdout)) {
-        Ok(()) => Ok(()),
+        Ok(()) => review::inspect(dir, &cli, &out.stdout).map_err(|e|vec![e]),
         Err(pusher_core::render::RenderError::CheckFailed(msgs)) => Err(msgs),
         Err(e) => Err(vec![e.to_string()]),
     }

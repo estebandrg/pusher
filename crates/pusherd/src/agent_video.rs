@@ -282,6 +282,17 @@ pub(crate) fn check_asset_names(parts: &[&str], known: &[String]) -> Result<(), 
     Ok(())
 }
 
+fn levels(path: &Path) -> Option<Value> {
+    let out = crate::stop::output(std::process::Command::new("ffmpeg")
+        .args(["-nostdin","-hide_banner","-i"]).arg(path)
+        .args(["-vn","-af","volumedetect","-f","null","-"])).ok()?;
+    if !out.status.success() { return None; }
+    let log = String::from_utf8_lossy(&out.stderr);
+    let db = |label: &str| log.rsplit_once(label)?.1.split_whitespace().next()?.parse::<f64>().ok();
+    let peak = db("max_volume:")?;
+    Some(json!({"peak_db":peak, "mean_db":db("mean_volume:")?, "near_silent":peak <= -60., "low_headroom":peak >= -0.1}))
+}
+
 /// Facts about a rendered mp4, read with ffprobe.
 pub(crate) fn measure_output(path: &Path) -> Result<Value, String> {
     let out = std::process::Command::new("ffprobe")
@@ -301,6 +312,7 @@ pub(crate) fn measure_output(path: &Path) -> Result<Value, String> {
         "width": video.and_then(|s| s["width"].as_i64()),
         "height": video.and_then(|s| s["height"].as_i64()),
         "has_audio": streams.iter().any(|s| s["codec_type"] == "audio"),
+        "levels": if streams.iter().any(|s|s["codec_type"]=="audio") { levels(path) } else { None },
         "size_bytes": v["format"]["size"].as_str().and_then(|s| s.parse::<u64>().ok()),
     }))
 }

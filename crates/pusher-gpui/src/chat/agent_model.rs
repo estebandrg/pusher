@@ -94,6 +94,7 @@ pub fn parse_run(v: &Value) -> Run {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RenderStage {
+    Storyboard,
     Checking,
     Queued,
     Rendering,
@@ -105,6 +106,7 @@ pub enum RenderStage {
 impl RenderStage {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Storyboard => "Storyboard ready",
             Self::Checking => "Checking composition",
             Self::Queued => "Queued",
             Self::Rendering => "Rendering",
@@ -115,7 +117,7 @@ impl RenderStage {
     }
 
     pub fn finished(self) -> bool {
-        matches!(self, Self::Ready | Self::Failed | Self::Unavailable)
+        matches!(self, Self::Storyboard | Self::Ready | Self::Failed | Self::Unavailable)
     }
 }
 
@@ -126,6 +128,7 @@ pub fn render_stage(step: &Step) -> RenderStage {
         return RenderStage::Failed;
     }
     match step.data["render_state"].as_str() {
+        Some("storyboard") => RenderStage::Storyboard,
         Some("queued") => RenderStage::Queued,
         Some("rendering") => RenderStage::Rendering,
         Some("ready") => RenderStage::Ready,
@@ -260,6 +263,7 @@ fn phrase(tool: &str, stage: Option<RenderStage>, n: usize) -> Option<String> {
     if let Some(stage) = stage {
         let videos = plural(n, "video", "videos");
         return Some(match stage {
+            RenderStage::Storyboard => format!("Prepared {}", plural(n, "storyboard", "storyboards")),
             RenderStage::Checking => format!("Checking {videos}"),
             RenderStage::Queued => format!("{videos} queued"),
             RenderStage::Rendering => format!("Rendering {videos}"),
@@ -956,6 +960,8 @@ mod tests {
     fn render_stage_follows_the_daemon_and_a_failed_step_is_a_failed_render() {
         let stage = |s: &str| render_stage(&step("create_video", "done", json!({"render_state": s})));
         assert_eq!(stage("checking"), RenderStage::Checking);
+        assert_eq!(stage("storyboard"), RenderStage::Storyboard);
+        assert!(stage("storyboard").finished());
         assert_eq!(stage("queued"), RenderStage::Queued);
         assert_eq!(stage("rendering"), RenderStage::Rendering);
         assert_eq!(stage("ready"), RenderStage::Ready);

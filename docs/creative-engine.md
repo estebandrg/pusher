@@ -29,3 +29,11 @@ Ask chat to build a storyboard. A scene has a stable ID, its own markup and CSS,
 ```
 
 A cut after the first shot can use `word: 4` to start at narration word four or `beat: 3` for the third strong transient in the music. These are one-based. The detector looks at mono energy changes in the first minute, not musical meter. Untagged starts remain at their nominal times. Missing or conflicting cues are errors. Repair edits can include `scene` to limit a unique find/replace to that shot.
+
+## Review and revisions
+
+**Automatic** checks then queues the export. **Interactive** stops on the storyboard card. Click a shot to add its revision and scene ID to the composer; describe the change and send. **Render** sends `/render <revision>` directly to the daemon without another planner call. Finish or clear a draft and remove attachments first. To revisit a previous cut, render that revision again. **Restore previous** puts a request to restore the parent in the composer. New revisions never overwrite old ones.
+
+A revision stores editable source and references to workspace media, including the generated voice file, in `creative-revisions/` alongside the profile. It is not a backup of the media. Keep those files available. Re-rendering repeats validation with current production settings. The normal project and render files remain separate.
+
+**Smart** samples the opening, ending and scene midpoints. **Deep** adds both sides of cuts and requires all samples. Both flag uniform frames and unchanged shots using low-resolution luminance samples. Only an entirely uniform sequence blocks the export. This is a heuristic, not a semantic or accessibility review. **Off** skips snapshots, never the HyperFrames validation gate. When a finished MP4 is measured during the turn, FFmpeg reports mean and peak levels and flags near silence or insufficient headroom.

@@ -179,10 +179,7 @@ pub(super) fn compile(source: &Value, cues: Option<&Cues>) -> Result<Value, Stri
  gsap.context(()=>{{const tl=scene;
 {js}
  }},root);
- tl.set(root,{{visibility:"visible"}},{start});
  tl.add(scene,{start});
- if ({start}>0) tl.set(root,{{visibility:"hidden"}},0);
- if ({end}<{total}) tl.set(root,{{visibility:"hidden"}},{end});
 }}"#
         )
         .unwrap();

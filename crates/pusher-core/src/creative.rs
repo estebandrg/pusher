@@ -68,6 +68,8 @@ pub const OPTIONS: &[OptionSpec] = &[
         "Consecutive video repairs",
         &["2", "0", "1", "4"],
     ),
+    ("review", "Frame review", &["smart", "off", "deep"]),
+    ("storyboard", "Storyboard", &["automatic", "interactive"]),
     ("frame", "Canvas", &["9:16", "16:9", "1:1", "4:5"]),
     ("fps", "Frames per second", &["30", "24", "60"]),
     (

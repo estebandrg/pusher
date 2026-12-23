@@ -407,6 +407,7 @@ fn a_real_mp4_is_measured_with_ffprobe() {
         .unwrap_or(false);
     assert!(ok);
     let m = crate::agent_video::measure_output(&out).unwrap();
+    assert_eq!(m["levels"]["near_silent"], true);
     assert_eq!((m["width"].as_i64(), m["height"].as_i64(), m["has_audio"].as_bool()), (Some(64), Some(48), Some(true)));
     assert!((m["duration"].as_f64().unwrap() - 1.0).abs() < 0.2, "{m}");
     let _ = std::fs::remove_dir_all(&base);

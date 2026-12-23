@@ -71,7 +71,7 @@ fn stage_hue(stage: RenderStage) -> u32 {
         RenderStage::Checking => tokens::LILAC,
         RenderStage::Queued => tokens::SKY_BLUE,
         RenderStage::Rendering => tokens::ACCENT,
-        RenderStage::Ready => tokens::MINT,
+        RenderStage::Ready | RenderStage::Storyboard => tokens::MINT,
         RenderStage::Failed => BAD,
         RenderStage::Unavailable => tokens::PEACH,
     }
@@ -162,7 +162,7 @@ fn pill_button(id: SharedString, icon_path: &str, label: &str, primary: bool) ->
 fn status_glyph(s: &Step) -> AnyElement {
     let status = if s.tool == "create_video" {
         match am::render_stage(s) {
-            RenderStage::Ready => StepStatus::Done,
+            RenderStage::Ready | RenderStage::Storyboard => StepStatus::Done,
             RenderStage::Failed => StepStatus::Failed,
             RenderStage::Unavailable => return ui::icon("triangle-alert", 14., rgb(tokens::PEACH)).into_any_element(),
             _ => StepStatus::Running,
@@ -507,7 +507,7 @@ impl PusherApp {
         }
 
         let state_icon = match stage {
-            RenderStage::Ready => ui::icon("circle-check", 14., rgb(hue)),
+            RenderStage::Ready | RenderStage::Storyboard => ui::icon("circle-check", 14., rgb(hue)),
             RenderStage::Failed | RenderStage::Unavailable => ui::icon("triangle-alert", 14., rgb(hue)),
             _ => ui::spinner(14., rgb(hue)),
         };
@@ -522,7 +522,7 @@ impl PusherApp {
                 .text_color(rgb(tokens::TEXT)).child(title.to_owned()))
             .child(div().flex().items_center().flex_wrap().gap_1().text_size(px(12.)).text_color(rgb(hue))
                 .child(state_icon).child(stage.label())
-                .children(duration.map(|d| div().text_color(muted(0.68)).child(format!("· {d:.1} s · MP4")))))
+                .children(duration.map(|d| div().text_color(muted(0.68)).child(if stage == RenderStage::Storyboard { format!("· {d:.1} s") } else { format!("· {d:.1} s · MP4") }))))
             .children(hint.map(|text| div().truncate().text_size(px(12.)).text_color(muted(0.72)).child(text.to_owned())))
             .children(ready.and_then(|p| Path::new(p).file_name()).map(|name| div().truncate()
                 .text_size(px(11.5)).text_color(muted(0.58)).child(name.to_string_lossy().into_owned()))));
@@ -545,7 +545,71 @@ impl PusherApp {
                 .children(folder.map(|path| icon_action(SharedString::from(format!("video-folder-{key}")), "folder-open", "Show in folder")
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, _| open_path(&path)))));
         }
-        row.into_any_element()
+        let Some(revision) = s.data["revision"].as_str() else { return row.into_any_element() };
+        let mut panel = div().flex().flex_col().gap_2().min_w_0().w_full().child(row);
+        let canvas = &s.data["canvas"];
+        let mut actions = div().flex().items_center().flex_wrap().gap_2()
+            .child(div().text_size(px(11.)).text_color(muted(0.74))
+                .child(format!("{} × {}  ·  {} fps  ·  v{}", canvas["width"], canvas["height"], canvas["fps"].as_str().unwrap_or("30"), revision)));
+        if stage == RenderStage::Storyboard && !self.typing && self.input.text.is_empty() && self.media.selected.is_empty() {
+            let command = format!("/render {revision}");
+            actions = actions.child(pill_button(format!("export-{key}").into(), "icons/play.svg", "Render", true)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    if !app.typing && app.current == sid && app.input.text.is_empty() && app.media.selected.is_empty() {
+                        app.input.insert(&command);
+                        app.submit(cx);
+                    }
+                })));
+        }
+        if let Some(parent) = s.data["parent"].as_str() {
+            let context = format!("Restore video revision {parent}.");
+            actions = actions.child(pill_button(format!("parent-{key}").into(), "icons/refresh-cw.svg", "Restore previous", false)
+                .on_click(cx.listener(move |app, _, _, cx| { app.append_chat_context(&context); cx.notify(); })));
+        }
+        panel = panel.child(actions);
+        let frames = s.data["review"]["frames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut strip = div().id(SharedString::from(format!("board-{key}"))).flex().gap_2().min_w_0().w_full().overflow_x_scroll();
+        if let Some(shots) = s.data["storyboard"].as_array() {
+            for (i, shot) in shots.iter().enumerate() {
+                let id = shot["id"].as_str().unwrap_or("");
+                let title = shot["title"].as_str().unwrap_or(id);
+                let start = shot["start"].as_f64().unwrap_or(0.);
+                let length = shot["duration"].as_f64().unwrap_or(0.);
+                let middle = start + length / 2.;
+                let still = frames.iter().find(|f| f["at"].as_f64().is_some_and(|t| (t-middle).abs()<0.002))
+                    .and_then(|f| f["path"].as_str()).map(PathBuf::from);
+                let context = format!("Video revision {revision}, scene {id}: ");
+                strip = strip.child(div().id(SharedString::from(format!("shot-{key}-{i}")))
+                    .tab_index(0).aria_label(format!("Edit {title}")).cursor_pointer().flex_none()
+                    .w(px(132.)).flex().flex_col().gap_1().p_1().rounded(px(12.))
+                    .bg(ui::wash(0x302439,0x16141d)).border_1().border_color(hex_a(hue,0x45))
+                    .hover(|v|v.border_color(rgb(tokens::ACCENT)))
+                    .child(div().rounded(px(8.)).overflow_hidden().h(px(88.)).bg(rgb(0x100e17))
+                        .flex().items_center().justify_center()
+                        .children(still.map(|p|img(p).size_full().object_fit(ObjectFit::Contain)))
+                        .children(frames.is_empty().then(||ui::icon("clapperboard",22.,rgb(hue)))))
+                    .child(div().px_1().truncate().text_size(px(12.)).child(format!("{:02}   {title}",i+1)))
+                    .child(div().px_1().text_size(px(11.)).text_color(muted(0.7)).child(format!("{start:.1}s   ·   {length:.1}s   ·   Edit")))
+                    .on_click(cx.listener(move |app,_,_,cx|{app.append_chat_context(&context);cx.notify();})));
+            }
+            panel = panel.child(strip);
+        } else if !frames.is_empty() {
+            for frame in frames {
+                if let Some(path) = frame["path"].as_str() {
+                    strip = strip.child(img(PathBuf::from(path)).w(px(88.)).h(px(88.)).flex_none().object_fit(ObjectFit::Contain));
+                }
+            }
+            panel = panel.child(strip);
+        }
+        for warning in s.data["review"]["warnings"].as_array().into_iter().flatten().filter_map(|w|w.as_str()).take(2) {
+            panel = panel.child(div().text_size(px(12.)).text_color(rgb(tokens::PEACH)).child(warning.to_owned()));
+        }
+        if let Some(level) = s.data["measured"]["levels"]["peak_db"].as_f64() {
+            let label = if level <= -60. { "Nearly silent" } else if level >= -0.1 { "Check headroom" } else { "Audio peak" };
+            panel = panel.child(div().text_size(px(11.)).text_color(muted(0.75)).child(format!("{label}  ·  {level:.1} dBFS")));
+        }
+        panel.into_any_element()
+
     }
 }
 

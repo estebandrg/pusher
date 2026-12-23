@@ -64,6 +64,13 @@ fn find_png(dir: &Path) -> Option<PathBuf> {
 
 impl Engine for HyperFramesEngine {
     fn capture(&self, project: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+        self.capture_times(project, out_dir, "0")?;
+        find_png(out_dir).ok_or_else(|| "HyperFrames wrote no image.".to_owned())
+    }
+}
+
+impl HyperFramesEngine {
+    pub(crate) fn capture_times(&self, project:&Path, out_dir:&Path, times:&str) -> Result<(),String> {
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let log = fs::File::create(out_dir.join("snapshot.log")).map_err(|e| e.to_string())?;
         use std::os::unix::process::CommandExt;
@@ -71,7 +78,7 @@ impl Engine for HyperFramesEngine {
         let mut child = Command::new(&self.cli).process_group(0)
             .arg("snapshot")
             .arg(project)
-            .args(["--at", "0", "--no-end", "--keep", "-o"])
+            .args(["--at", times, "--no-end", "--keep", "-o"])
             .arg(out_dir)
             .current_dir(project)
             .stdin(Stdio::null())
@@ -97,7 +104,7 @@ impl Engine for HyperFramesEngine {
             let tail: String = err.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
             return Err(format!("HyperFrames snapshot failed: {}", if tail.is_empty() { status.to_string() } else { tail }));
         }
-        find_png(out_dir).ok_or_else(|| "HyperFrames wrote no image.".to_owned())
+        Ok(())
     }
 }
 

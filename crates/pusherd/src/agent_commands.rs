@@ -392,6 +392,11 @@ pub(crate) fn for_the_model(data: &Value) -> Value {
         if row.contains_key("result") { row.remove("paths"); }
         if row.contains_key("render_job") {
             row.remove("project_dir");
+            if let Some(review) = row.get_mut("review").and_then(Value::as_object_mut) {
+                if let Some(frames) = review.remove("frames") {
+                    review.insert("sampled".into(),json!(frames.as_array().map_or(0,Vec::len)));
+                }
+            }
             row.remove("output");
             if row.contains_key("audio") { row.remove("voice"); }
         }
