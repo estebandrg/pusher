@@ -70,6 +70,7 @@ fn agent_error(reason: &str) -> &'static str {
 /// Everything the chat keeps about agent runs.
 #[derive(Default)]
 pub(crate) struct AgentState {
+    pub quick_model: Option<(String, String)>,
     pub runs: HashMap<u64, AgentRun>,
     pub retrying: HashSet<(u64, i64, i64)>,
     retry_paths: HashMap<i64, crate::render_paths::RenderPaths>,
@@ -81,6 +82,35 @@ pub(crate) struct AgentState {
     thumbing: HashSet<String>,
     /// Pending actions whose Confirmar / Cancelar was clicked and the daemon has not answered yet.
     pub deciding: HashSet<String>,
+}
+
+impl AgentState {
+    pub fn load(dir: &std::path::Path) -> Self {
+        let quick_model = std::fs::read(dir.join("quick-agent.json")).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).flatten();
+        Self { quick_model, ..Self::default() }
+    }
+
+    pub fn set_quick(&mut self, dir: &std::path::Path, model: Option<(String,String)>) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("quick-agent.json"), serde_json::to_vec(&model)?)?;
+        self.quick_model = model;
+        Ok(())
+    }
+}
+
+#[test]
+fn economical_choice_is_opt_in_and_persists_per_workspace() {
+    let dir = std::env::temp_dir().join(format!("routing-test-{}",std::process::id()));
+    let mut state = AgentState::load(&dir);
+    assert!(state.quick_model.is_none());
+    state.set_quick(&dir, Some(("claude".into(),"haiku".into()))).unwrap();
+    assert_eq!(AgentState::load(&dir).quick_model, state.quick_model);
+    assert!(AgentState::load(&dir.join("other")).quick_model.is_none());
+    state.set_quick(&dir,None).unwrap();
+    assert!(AgentState::load(&dir).quick_model.is_none());
+    std::fs::remove_file(dir.join("quick-agent.json")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 impl PusherApp {
@@ -113,6 +143,9 @@ impl PusherApp {
             "time_zone": time_zone(),
             "history": am::history(&earlier),
         });
+        if let Some((provider, model)) = &self.chat_agent.quick_model {
+            body["quick_model"] = json!({"provider":provider,"model":model});
+        }
         let media = am::media_paths(&media);
         if !media.is_empty() {
             body["media"] = json!(media);

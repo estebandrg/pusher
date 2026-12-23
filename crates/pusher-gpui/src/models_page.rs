@@ -271,6 +271,41 @@ impl PusherApp {
                 })))
                 .children(provider_missing(&provider, installed(&provider)).map(|w| note(Tone::Bad, w)))
                 .children(s.model_status[i].clone().map(|(t, m)| note(t, &m))))
+            .children((role == "planner").then(|| {
+                let choice = &self.chat_agent.quick_model;
+                let label = choice.as_ref().map(|(p,m)| format!("{p} · {m}")).unwrap_or_else(|| "Off".into());
+                div().flex().flex_col().gap_2().border_t_1().border_color(hex_a(tokens::TEXT, 0x18)).pt_3()
+                    .child(caption("Smart routing · quick lookups"))
+                    .child(div().flex().items_center().gap_2()
+                        .children(choice.as_ref().map(|(p,_)| logo(p, 16.)))
+                        .child(div().text_size(px(13.)).child(label)))
+                    .child(div().text_size(px(12.)).text_color(muted(0.76))
+                        .child("Choose a lighter model above for simple lists and status checks in this workspace. Creative work stays with the saved Agent."))
+                    .child(div().flex().flex_wrap().gap_2()
+                        .child(button("quick-use", "Use selection for lookups", false).opacity(if empty { 0.5 } else { 1.0 })
+                            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                let s = &mut app.studio;
+                                let model = s.model_text[i].trim().to_owned();
+                                if model.is_empty() { return; }
+                                let selected = (s.model_provider[i].clone(),model);
+                                if let Err(e) = app.chat_agent.set_quick(&app.client.local_dir(),Some(selected)) {
+                                    s.model_status[i] = Some((Tone::Bad,e.to_string()));
+                                } else if let Some(a) = s.assignments.iter().find(|a| a.role == "planner") {
+                                    s.model_provider[i] = a.provider.clone();
+                                    s.model_text[i] = a.model.clone();
+                                    s.model_dirty[i] = false;
+                                    s.model_status[i] = None;
+                                }
+                                cx.notify();
+                            })))
+                        .children(choice.is_some().then(|| button("quick-off", "Turn off", false)
+                            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                if let Err(e) = app.chat_agent.set_quick(&app.client.local_dir(),None) {
+                                    app.studio.model_status[i] = Some((Tone::Bad,e.to_string()));
+                                }
+                                cx.notify();
+                            })))))
+            }))
     }
 
     /// Voice (Fish Audio): the API key (typed, sent once, never shown again) and the default model.

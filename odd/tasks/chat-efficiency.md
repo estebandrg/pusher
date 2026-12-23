@@ -8,11 +8,13 @@ S3 “Contexto inteligente”, “Tools”, “Finalización automática” and 
 S4 “Métricas: mostrar el consumo por petición, herramienta, reintento y video generado.” Report known usage and distinguish unavailable costs from zero. Test snapshots.
 ## Tasks
 T1 S1 inline · d9af2bc verified · request-scoped Stop
-T2 S2 inline · active · voice reuse and targeted repairs
-T3 S3 inline · pending · smaller planner rounds and configurable routing
+T2 S2 inline · d085636 verified · voice reuse and targeted repairs
+T3 S3 inline · active · smaller planner rounds and configurable routing
 T4 S4 inline · pending · request and action usage
 ## Log
 L1 “Perfecto implementa. ademas de ello me gustaria un stop en chat para cortar todo.”
 L2 Existing agent.cancel only dismisses a confirmation. Renderer and model processes outlive UI polling. The planner currently repeats the entire catalog, history and results, and Fish runs before a composition check. Clone-local RDD off.
 L3 2026-12-22 “Sesgui.” T1 RED unknown command; GREEN six daemon and 22 client/model tests. No live providers. Risk: item 4 (stop ordering); owner requested inline only.
 L4 T2 RED full retry and ambiguous edits; GREEN 18 video/cache tests with simulated Fish. Repair hints stay out of UI errors. Risk: none.
+L5 2026-12-23 “Segui.” Cumulative 540 authored lines. Local review mode disabled.
+L6 T3 RED absent routing/lookup/finish support; GREEN 66 agent tests and one UI preference test, one ignored integration. Smart routing is workspace-local and opt-in. Risk: item 3 (shared prompt and protocol). No subagents per owner.

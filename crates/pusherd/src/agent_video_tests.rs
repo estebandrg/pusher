@@ -502,3 +502,21 @@ fn ambiguous_repair_never_rewrites_an_unrelated_element() {
     assert!(steps(&c)[3]["detail"].as_str().unwrap().contains("exactly once"));
     assert!(lock(&w.s).claim_next().unwrap().is_none());
 }
+
+#[test]
+fn economical_finish_only_skips_the_summary_for_a_verified_file() {
+    for duration in [2.0, 5.0] {
+        let w = world("finish");
+        let worker = rendered_by_a_worker(&w, Ok(()));
+        let mut plan = act("Creo", vec![("create_video", circle())]);
+        plan["actions"][0]["finish_reply"] = json!("Listo.");
+        let r = Script::new(vec![plan, act("Revisar",vec![])]);
+        let mut c = ctx(&w.s,r.clone(),&w.base,ok_check());
+        c.render_wait = std::time::Duration::from_secs(10);
+        c.measure = Box::new(move |_| Ok(json!({"duration":duration,"width":1080,"height":1920,"has_audio":false,"size_bytes":500})));
+        run(&c);
+        worker.join().unwrap();
+        assert_eq!(r.calls.load(Ordering::SeqCst), if duration == 2.0 { 1 } else { 2 });
+        assert_eq!(get(&w.s,c.job).unwrap()["reply"], if duration == 2.0 { "Listo." } else { "Revisar" });
+    }
+}

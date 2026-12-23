@@ -334,7 +334,7 @@ impl PusherApp {
             studio,
             overview,
             chat_plans: HashMap::new(),
-            chat_agent: Default::default(),
+            chat_agent: chat_agent::AgentState::load(&client.local_dir()),
 
             chat_scroll: ScrollHandle::new(),
             draft_scroll: ScrollHandle::new(),

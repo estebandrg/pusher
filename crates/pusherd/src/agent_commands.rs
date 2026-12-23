@@ -207,13 +207,28 @@ variant.set_audio adds music, sound effects and captions. Turn captions on only 
 an effect's `at` is the second of the video where it starts. All of this must be set before the variant is scheduled. If no Fish key is saved, say that the owner adds it in Models. Not allowed: ",
     );
     out.push_str(&DENIED.iter().take(2).map(|(n, why)| format!("{n} ({why})")).collect::<Vec<_>>().join("; "));
-    out.push_str(" and daemon control.\nCommands (args → result):\n");
+    out.push_str(" and daemon control.\n- tool_help {commands:[name,...]}: get exact args and result for up to 6 commands together before using an unfamiliar command.\nCommands:\n");
     for cmd in COMMANDS {
         let mark = if cmd.confirm { " [needs the owner's confirmation]" } else { "" };
         let long = if cmd.long { " [takes a while]" } else { "" };
-        out.push_str(&format!("  · {} {} → {}{mark}{long}\n", cmd.name, cmd.args, cmd.result));
+        let args = if cmd.args == "{}" || matches!(cmd.name, "voice.search" | "voice.get" | "voice.create" |
+            "photos.create" | "slot.publish" | "still.render" | "library.create_folder" | "library.move" | "library.rename") {
+            cmd.args
+        } else { "" };
+        out.push_str(&format!("· {} {args}{mark}{long}\n", cmd.name));
     }
     out
+}
+
+pub(crate) fn help(args: &Value) -> Out {
+    let names = args["commands"].as_array().filter(|v| (1..=6).contains(&v.len()))
+        .ok_or("Request help for 1–6 commands.")?;
+    let mut specs = Vec::new();
+    for name in names {
+        let cmd = name.as_str().and_then(find).ok_or("Choose commands from the catalog.")?;
+        specs.push(json!({"name":cmd.name,"args":cmd.args,"result":cmd.result,"confirmation":cmd.confirm}));
+    }
+    Ok((None, json!({"commands":specs})))
 }
 
 // ---------------------------------------------------------------- pending --
@@ -372,6 +387,14 @@ fn prepare_pending(ctx: &Ctx, step: i64, command: &str, body: String, summary: S
 /// What the model is told about a step: the same data without the id the owner's click carries.
 pub(crate) fn for_the_model(data: &Value) -> Value {
     let mut shown = data.clone();
+    if let Some(row) = shown.as_object_mut() {
+        if row.contains_key("result") { row.remove("paths"); }
+        if row.contains_key("render_job") {
+            row.remove("project_dir");
+            row.remove("output");
+            if row.contains_key("audio") { row.remove("voice"); }
+        }
+    }
     if let Some(p) = shown.get_mut("pending").and_then(Value::as_object_mut) {
         p.remove("id");
     }

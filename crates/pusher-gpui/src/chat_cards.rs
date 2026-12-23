@@ -242,6 +242,7 @@ impl PusherApp {
             );
         }
         for s in am::activity_steps(steps) {
+            if s.tool == "tool_help" && s.status != StepStatus::Failed { continue; }
             // Fileless command receipts are in activity; never suppress a decision or failure.
             if (s.tool == "pusher" || s.tool == "experiment_status") && s.status != StepStatus::Failed && am::pending(s).is_none() && am::result_media(s).is_empty() {
                 continue;
