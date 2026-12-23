@@ -493,6 +493,10 @@ impl PusherApp {
             .unwrap_or_else(|| self.store.create(GREETING, now_secs()));
         self.current = id;
         self.messages = Self::load_messages(&self.store, id, Instant::now());
+        if self.page == Page::Chat && self.fresh_stage() {
+            // Reading saved sessions must not consume the opening phrase.
+            self.page_since = Instant::now();
+        }
         self.chat_scroll.scroll_to_bottom();
         self.agent_resume(cx);
         cx.notify();

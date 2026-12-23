@@ -176,7 +176,7 @@ fn paint_lockup(bounds: gpui::Bounds<gpui::Pixels>, reveal: Reveal, window: &mut
 }
 
 impl RenderOnce for Lockup {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let ms = self.elapsed.as_secs_f32() * 1000.;
         let reduced = crate::ui::reduced_motion();
         let (phrase, haze) = intro(ms, reduced);

@@ -23,6 +23,7 @@ impl PusherApp {
     }
 
     pub(crate) fn atmosphere_entry(&self, f: &Frame) -> f32 {
+        if self.store.is_loading() { return 0.; }
         if !self.fresh_stage() { return 1.; }
         chat_stage::intro(f.since.as_secs_f32() * 1000., ui::reduced_motion()).1
     }
