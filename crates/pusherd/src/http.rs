@@ -132,8 +132,19 @@ pub fn parse_output(out: &str) -> Result<Response, String> {
 
 /// Send `req`. A transport failure is an error with secrets cut out.
 pub fn send(req: &Request<'_>) -> Result<Response, String> {
+    send_with(req, Command::new("curl"))
+}
+
+/// Do not let local curl defaults add destinations, credentials, or redirects.
+pub fn send_isolated(req: &Request<'_>) -> Result<Response, String> {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-q");
+    send_with(req, cmd)
+}
+
+fn send_with(req: &Request<'_>, mut cmd: Command) -> Result<Response, String> {
     let config = config(req)?;
-    let result = crate::stop::run(Command::new("curl").args(["--config", "-"]), Some(config.as_bytes()))
+    let result = crate::stop::run(cmd.args(["--config", "-"]), Some(config.as_bytes()))
         .map_err(|e| format!("curl request failed ({e})"))?;
     let (status, out, err) = (result.status, result.stdout, String::from_utf8_lossy(&result.stderr));
     if !status.success() {

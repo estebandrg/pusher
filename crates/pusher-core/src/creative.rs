@@ -70,6 +70,7 @@ pub const OPTIONS: &[OptionSpec] = &[
         &["2", "0", "1", "4"],
     ),
     ("review", "Frame review", &["smart", "off", "deep"]),
+    ("catalogs", "External catalogs", &["offline", "online"]),
     ("music", "Music engine", &["procedural", "musicgen", "lyria"]),
     ("storyboard", "Storyboard", &["automatic", "interactive"]),
     ("frame", "Canvas", &["9:16", "16:9", "1:1", "4:5"]),

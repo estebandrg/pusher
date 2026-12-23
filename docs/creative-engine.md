@@ -54,3 +54,9 @@ Choose **Settings → Studio → Music engine**. Procedural stays the default; t
 
 - **MusicGen · Local:** set `PUSHER_MUSICGEN_PYTHON` to a Python environment with PyTorch, Transformers and SentencePiece. Set `PUSHER_MUSICGEN_DIR` to an absolute path containing an entire local MusicGen checkpoint (safetensors, processor and tokenizer). No automatic downloads. Check the [model license](https://huggingface.co/facebook/musicgen-small): Meta's weights are non-commercial.
 - **Lyria · Google:** store a dedicated API key in `lyria.key` in the Pusher data directory, readable only by its owner (0600). Never paste it into chat. The [Google Lyria 3 Clip API](https://ai.google.dev/gemini-api/docs/music-generation) receives the text and may charge for the entire 30-second clip, even if Pusher trims the result. No automatic retries or fallbacks.
+
+### Discover references and sound
+
+**Settings → Studio → External catalogs** starts in **Cache only**. Ask chat for a transition or title: it can search the HyperFrames manifests in `~/.cache/hyperframes/registry` by name, tags and description. **Allow online lookup** enables the public GitHub index and HTML references, and sends sound search terms to Openverse. Only use public keywords. Reference markup is data, never installed or executed by the catalog.
+
+For stock sound, ask for a Freesound preview via Openverse. Confirm the import in chat. Pusher checks the ID and license again, converts up to 60 seconds to WAV and saves a `.wav.credit.json` sidecar. Keep it with the WAV when moving or renaming files. Include title, creator, source, license link and changes when publishing CC BY audio. Check the original license before use.

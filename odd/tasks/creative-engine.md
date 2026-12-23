@@ -18,8 +18,8 @@ T3 S3 inline verified f7a1b92 · scene composition and audio
 T4 S4 inline verified 82d7cda · review and revisions
 T5 S5 inline verified fcf3970 · library and learning
 T6 S6 inline verified ea9e1e8 · Whisper timing
-T7 S7 inline active · local and remote music
-T8 S8 inline pending · Openverse and registry
+T7 S7 inline verified ffd6478 · local and remote music
+T8 S8 inline active · Openverse and registry
 T9 S9 inline pending · visual check and launch
 ## Log
 L1 ok, preparame los mega cambios para aplicar a pusher sobre todo lo que viste que nos puede mejorar las cosas. aun asi, que fish audio no sea descartado, generar con kokoro o fish audio son opciones de configuracion del usuario. bajo esto. hace todo vos.
@@ -32,3 +32,4 @@ L7 T5 RED missing music.create, scene lookup and median. GREEN procedural WAV in
 L8 T5 fcf3970. Five local work units; 2,044 changed lines net diff before closeout. Existing 17-file diff retained (439 additions / 82 deletions), plus prior untracked media_preview.rs. git diff --check clean on feature and working tree. Remaining external step: authorize and install local Kokoro runtime and weights to run a real speech sample.
 L9 2026-12-23 "si" in response to "¿Querés que complete lo pendiente antes de lanzarlo?" Earlier Kokoro installation and Spanish smoke test succeeded, preserving those uncommitted edits. Inline per owner. Additional forecast ~1100 lines. No live external transfers, service credentials or paid calls without separate explicit authorization. Verify locally with fixtures, offline catalog and real isolated UI.
 L10 T6 ea9e1e8. RED fixture lacked alignment, GREEN 4 voice tests. Runtime requires local model files; no external download authorized. No changes to Fish or interpreter precedence.
+L11 T7 ffd6478. RED unknown command, GREEN 4 focused tests and GPUI check. Metadata and consent tested without model weights or paid calls. Risk: item 2 (dedicated private Lyria key); live provider access not authorized. RDD disabled.

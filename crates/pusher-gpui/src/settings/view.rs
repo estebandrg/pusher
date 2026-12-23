@@ -828,6 +828,8 @@ impl PusherApp {
                     "fish" => "Fish Audio · Cloud",
                     "kokoro" => "Kokoro · Local",
                     "whisper" => "Whisper · Local",
+                    "online" => "Allow online lookup",
+                    "offline" => "Cache only",
                     "procedural" => "Procedural · Local",
                     "musicgen" => "MusicGen · Local",
                     "lyria" => "Lyria · Google",
@@ -857,6 +859,9 @@ impl PusherApp {
                 );
             }
             body = body.child(title(label)).child(choices);
+            if key == "catalogs" {
+                body = body.child(hint("Online lookup sends search terms to Openverse and component requests to GitHub. Audio imports require confirmation."));
+            }
             if key == "music" {
                 body = body.child(hint(match profile.get(key) {
                     "lyria" => "After confirmation, Google receives the prompt and may charge for a full 30-second clip. Requires lyria.key.",

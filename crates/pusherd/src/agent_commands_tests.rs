@@ -654,7 +654,7 @@ fn every_irreversible_command_asks_the_owner_and_nothing_else_does() {
     let mut asked: Vec<&str> = COMMANDS.iter().filter(|c| c.confirm).map(|c| c.name).collect();
     asked.sort();
     let mut want = vec![
-        "music.generate", "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
+        "openverse.import", "music.generate", "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
         "account.remove", "account.set_oauth", "account.clear_oauth", "account.link_start", "account.link_finish", "account.unlink", "account.update",
         "workspace.link_account", "workspace.unlink_account", "models.set", "models.test", "variant.unschedule",
     ];
@@ -1182,6 +1182,26 @@ fn music_generation_is_bound_to_the_profile_and_waits_for_a_click() {
     let (_,rows)=chat(&e,"Compose",Plan::new(done_after(1,vec![pusher("music.generate",request)])));
     assert!(rows[0]["data"]["pending"]["summary"].as_str().unwrap().contains("Soft piano"));
     std::fs::write(&file,r#"{"music":"musicgen"}"#).unwrap();
+    assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
+    assert!(ls(&e.lib).is_empty());
+}
+
+#[test]
+fn external_catalogs_require_workspace_opt_in_and_import_confirmation() {
+    let e = env();
+    let id = "12345678-9abc-def0-1234-56789abcdef0";
+    for (name,args) in [
+        ("openverse.search",json!({"query":"ocean"})),
+        ("openverse.import",json!({"id":id})),
+        ("catalog.search",json!({"query":"typography","online":true})),
+        ("catalog.fetch",json!({"kind":"component","name":"text-state-swap"})),
+    ] {
+        assert!(call(&e,name,args).unwrap_err().contains("Studio"));
+    }
+    std::fs::write(e.base.join("creative.json"),r#"{"catalogs":"online"}"#).unwrap();
+    let (_,rows)=chat(&e,"Import",Plan::new(done_after(1,vec![pusher("openverse.import",json!({"id":id}))])));
+    assert!(rows[0]["data"]["pending"]["summary"].as_str().unwrap().contains(id));
+    std::fs::write(e.base.join("creative.json"),"{}").unwrap();
     assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
     assert!(ls(&e.lib).is_empty());
 }

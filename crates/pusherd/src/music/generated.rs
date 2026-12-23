@@ -62,7 +62,7 @@ fn lyria(data: &Path, req: &Request, stage: &super::Stage) -> Result<(), String>
     let body=json!({"contents":[{"parts":[{"text":format!("Instrumental only, no vocals. {}", req.prompt)}]}]}).to_string();
     let call=http::Request::new("POST","https://generativelanguage.googleapis.com/v1beta/models/lyria-3-clip-preview:generateContent",false)
         .header("x-goog-api-key",key.trim()).body(http::Body::Json(&body)).max_time(180);
-    let res = http::send(&call)
+    let res = http::send_isolated(&call)
         .map_err(|_| "Could not reach Lyria. Verify your connection before retrying.")?;
     if res.status != 200 {
         return Err(format!(
