@@ -57,7 +57,16 @@ fn switch(
         .rounded(px(10.))
         .hover(|d| d.bg(hex_a(tokens::TEXT, 0x08)))
         .focus(|d| d.bg(hex_a(tokens::ACCENT, 0x18)))
-        .child(div().flex().flex_col().min_w_0().flex_1().gap_1().child(title(label)).child(hint(detail)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(title(label))
+                .child(hint(detail)),
+        )
         .child(
             div()
                 .relative()
@@ -65,7 +74,11 @@ fn switch(
                 .h(px(23.))
                 .flex_none()
                 .rounded_full()
-                .bg(if on { ui::wash(0xffa3bd, tokens::ACCENT) } else { ui::wash(0x534553, 0x392f3d) })
+                .bg(if on {
+                    ui::wash(0xffa3bd, tokens::ACCENT)
+                } else {
+                    ui::wash(0x534553, 0x392f3d)
+                })
                 .child(
                     div()
                         .absolute()
@@ -81,7 +94,11 @@ fn switch(
 }
 
 fn desktop_preview(look: Appearance, prefs: Preferences) -> Div {
-    let tint = if prefs.background { prefs.atmosphere.shadows()[0] } else { 0x1a151e };
+    let tint = if prefs.background {
+        prefs.atmosphere.shadows()[0]
+    } else {
+        0x1a151e
+    };
     let lines = |selected: bool| {
         div()
             .rounded_full()
@@ -144,7 +161,13 @@ fn desktop_preview(look: Appearance, prefs: Preferences) -> Div {
                         .items_center()
                         .justify_center()
                         .gap_3()
-                        .child(svg().path("brand/signature.svg").w(relative(0.68)).h(px(38.)).text_color(rgb(0xffd6e6)))
+                        .child(
+                            svg()
+                                .path("brand/signature.svg")
+                                .w(relative(0.68))
+                                .h(px(38.))
+                                .text_color(rgb(0xffd6e6)),
+                        )
                         .child(div().w(relative(0.8)).rounded_full().h(px(10.)).bg(hex_a(tokens::TEXT, 0x24))),
                 )
                 .child(
@@ -200,10 +223,17 @@ impl PusherApp {
                 .focus(move |d| d.border_color(rgb(color)))
                 .child(ui::icon(symbol, 17., if active { rgb(color) } else { muted(0.7) }))
                 .when(!cramped, |d| {
-                    d.child(div().text_size(px(13.)).text_color(muted(if active { 1. } else { 0.76 })).child(label))
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(muted(if active { 1. } else { 0.76 }))
+                            .child(label),
+                    )
                 })
                 .when(cramped, |d| d.flex_1().justify_center().px_1())
-                .when(wide && active, |d| d.child(div().flex_1()).child(ui::icon("chevron-right", 14., rgb(color))))
+                .when(wide && active, |d| {
+                    d.child(div().flex_1()).child(ui::icon("chevron-right", 14., rgb(color)))
+                })
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.settings.section = tab;
                     cx.notify();
@@ -213,7 +243,13 @@ impl PusherApp {
             .flex()
             .flex_none()
             .gap_1()
-            .when(wide, |d| d.w(px(182.)).flex_col().pr_3().border_r_1().border_color(hex_a(tokens::TEXT, 0x18)))
+            .when(wide, |d| {
+                d.w(px(182.))
+                    .flex_col()
+                    .pr_3()
+                    .border_r_1()
+                    .border_color(hex_a(tokens::TEXT, 0x18))
+            })
             .when(!wide, |d| d.flex_wrap())
             .children(options);
         let header = div()
@@ -306,7 +342,9 @@ impl PusherApp {
                             .on_click(cx.listener(|app, _, w, cx| app.close_settings(w, cx))),
                     ),
             )
-            .when(failed, |d| d.child(hint("Changes are active but could not be saved.").text_color(rgb(tokens::PEACH))))
+            .when(failed, |d| {
+                d.child(hint("Changes are active but could not be saved.").text_color(rgb(tokens::PEACH)))
+            })
             .child(line())
             .child(
                 div()
@@ -380,27 +418,7 @@ impl PusherApp {
                                     .child(title("Transparency"))
                                     .child(ui::badge(&format!("{level}%"), tokens::ACCENT)),
                             )
-                            .child(div().flex().items_center().gap_1().children((0..=8).map(|i| {
-                                let value = i * 6;
-                                div()
-                                    .id(("glass", i as usize))
-                                    .tab_index(0)
-                                    .aria_label(format!("Transparency {value}%"))
-                                    .aria_selected(value == level)
-                                    .flex_1()
-                                    .py_2()
-                                    .cursor_pointer()
-                                    .child(div().h(px(8.)).rounded_full().bg(if value <= level {
-                                        rgb(tokens::ACCENT)
-                                    } else {
-                                        muted(0.14)
-                                    }))
-                                    .hover(|d| d.opacity(0.72))
-                                    .focus(|d| d.bg(hex_a(tokens::ACCENT, 0x35)))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.customize(|_, a| *a = a.adjust(value as i16 - a.transparency() as i16), cx)
-                                    }))
-                            })))
+                            .child(glass_slider(level, cx))
                             .child(div().flex().justify_between().child(hint("Opaque")).child(hint("Glass"))),
                     )
                     .child(line())
@@ -479,7 +497,14 @@ impl PusherApp {
                                 )
                         })),
                 )
-                .child(div().flex().gap_2().items_center().child(ui::selection_mark(selected)).child(density.label()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(ui::selection_mark(selected))
+                        .child(density.label()),
+                )
                 .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.global = density, cx)))
         });
         div()
@@ -489,17 +514,30 @@ impl PusherApp {
             .gap_3()
             .child(title("Default density"))
             .child(div().flex().flex_wrap().gap_2().children(cards))
-            .child(hint("Individual overrides stay in place. Small windows always keep essential controls within reach."))
+            .child(hint(
+                "Individual overrides stay in place. Small windows always keep essential controls within reach.",
+            ))
             .child(
                 group()
-                    .child(div().flex().flex_col().py_3().gap_2().child(title("Start on")).child(
-                        div().flex().flex_wrap().gap_1().children(std::iter::once(Page::Chat).chain(RAIL).map(|page| {
-                            ui::choice(format!("home-{}", page.label()).into(), page.label(), page == p.home, tokens::LILAC)
-                                .child(ui::icon(page.icon(), 14., muted(0.8)))
-                                .child(page.label())
-                                .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.home = page, cx)))
-                        })),
-                    ))
+                    .child(
+                        div().flex().flex_col().py_3().gap_2().child(title("Start on")).child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(std::iter::once(Page::Chat).chain(RAIL).map(|page| {
+                                    ui::choice(
+                                        format!("home-{}", page.label()).into(),
+                                        page.label(),
+                                        page == p.home,
+                                        tokens::LILAC,
+                                    )
+                                    .child(ui::icon(page.icon(), 14., muted(0.8)))
+                                    .child(page.label())
+                                    .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.home = page, cx)))
+                                })),
+                        ),
+                    )
                     .child(line())
                     .child(switch(
                         "Activity in toolbar",
@@ -518,13 +556,21 @@ impl PusherApp {
             if i > 0 {
                 rows = rows.child(line());
             }
-            let picker =
-                div().flex().flex_wrap().gap_1().children(std::iter::once(None).chain(Density::ALL.map(Some)).map(|mode| {
+            let picker = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(std::iter::once(None).chain(Density::ALL.map(Some)).map(|mode| {
                     let text = mode.map_or("Default", Density::label);
                     let id = format!("{}-{text}", area.name());
-                    ui::choice(id.into(), format!("{} · {text}", area.name()), p.selection(area) == mode, section.info().2)
-                        .child(text)
-                        .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.set(area, mode), cx)))
+                    ui::choice(
+                        id.into(),
+                        format!("{} · {text}", area.name()),
+                        p.selection(area) == mode,
+                        section.info().2,
+                    )
+                    .child(text)
+                    .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.set(area, mode), cx)))
                 }));
             rows = rows.child(
                 div()
@@ -566,6 +612,46 @@ impl PusherApp {
             Section::Panels => content.child(
                 group()
                     .child(switch(
+                        "Chats on the right",
+                        "Place conversations to the right of the workspace.",
+                        p.chats_right,
+                        |p, _| p.chats_right = !p.chats_right,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Navigation on the right",
+                        "Dock the page icons on the right edge.",
+                        p.nav_right,
+                        |p, _| p.nav_right = !p.nav_right,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Media on the right",
+                        "Place the library to the right of the workspace.",
+                        p.media_right,
+                        |p, _| p.media_right = !p.media_right,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Adaptive chat strip",
+                        "Use numbered chats when space runs low. Compact always uses the strip.",
+                        p.auto_rail,
+                        |p, _| p.auto_rail = !p.auto_rail,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Chat title previews",
+                        "Show the conversation name when hovering over a number.",
+                        p.rail_titles,
+                        |p, _| p.rail_titles = !p.rail_titles,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
                         "Chat timestamps",
                         "Show when each conversation was updated.",
                         p.timestamps,
@@ -584,4 +670,102 @@ impl PusherApp {
             _ => content,
         }
     }
+}
+
+#[test]
+fn glass_track_maps_clicks_and_clamps_drags() {
+    assert_eq!(glass_level(-10., 10., 96.), 0);
+    assert_eq!(glass_level(52., 10., 96.), 21);
+    assert_eq!(glass_level(161., 10., 96.), 48);
+}
+
+struct GlassDrag;
+fn glass_level(x: f32, start: f32, width: f32) -> u8 {
+    (((x - start) / width.max(1.)).clamp(0., 1.) * 48.).round() as u8
+}
+
+fn glass_slider(level: u8, cx: &mut Context<PusherApp>) -> Stateful<Div> {
+    let ratio = f32::from(level) / 48.;
+    let track = std::rc::Rc::new(Cell::new((0., 1.)));
+    let bounds = track.clone();
+    let set = |app: &mut PusherApp, x, left, width, cx: &mut Context<PusherApp>| {
+        let value = glass_level(x, left, width);
+        app.customize(|_, a| *a = a.adjust(i16::from(value) - i16::from(a.transparency())), cx)
+    };
+    div()
+        .id("glass-slider")
+        .tab_index(0)
+        .aria_label(format!("Transparency {level}%. Use arrow keys to adjust."))
+        .relative()
+        .flex()
+        .items_center()
+        .h(px(32.))
+        .mx_2()
+        .cursor_pointer()
+        .focus(|d| d.bg(hex_a(tokens::ACCENT, 0x15)))
+        .child(
+            gpui::canvas(
+                move |b, _, _| bounds.set((b.origin.x.as_f32(), b.size.width.as_f32())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(6.))
+                .rounded_full()
+                .bg(muted(0.15))
+                .child(
+                    div()
+                        .w(relative(ratio))
+                        .h_full()
+                        .rounded_full()
+                        .bg(ui::wash(tokens::LILAC, tokens::ACCENT)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(ratio))
+                        .top(px(-6.))
+                        .ml(px(-9.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(tokens::ACCENT))
+                        .bg(rgb(tokens::TEXT))
+                        .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.4, 12.)]),
+                ),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                let (left, width) = track.get();
+                set(app, e.position.x.as_f32(), left, width, cx)
+            }),
+        )
+        .on_drag(GlassDrag, |_, _, _, cx| cx.new(|_| SplitterPreview))
+        .on_drag_move(cx.listener(move |app, e: &DragMoveEvent<GlassDrag>, _, cx| {
+            set(
+                app,
+                e.event.position.x.as_f32(),
+                e.bounds.origin.x.as_f32(),
+                e.bounds.size.width.as_f32(),
+                cx,
+            )
+        }))
+        .on_key_down(cx.listener(|app, e: &KeyDownEvent, w, cx| {
+            let delta = match e.keystroke.key.as_str() {
+                "left" | "down" => -1,
+                "right" | "up" => 1,
+                "home" => -48,
+                "end" => 48,
+                _ => return,
+            };
+            w.prevent_default();
+            cx.stop_propagation();
+            app.customize(|_, a| *a = a.adjust(delta), cx)
+        }))
 }

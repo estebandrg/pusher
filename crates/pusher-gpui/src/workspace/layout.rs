@@ -1,5 +1,6 @@
 //! Pure width budgeting for the studio workspace (logical pixels).
 
+pub const CHAT_RAIL: f32 = 66.;
 pub const GAP: f32 = 6.0;
 pub const RAIL_W: f32 = 46.0;
 pub const SPLITTER_W: f32 = 8.0;
@@ -76,6 +77,20 @@ impl Layout {
 }
 
 impl Widths {
+    /// Keep a slim chat strip before falling back to the full-screen drawer.
+    pub fn adaptive(&self, viewport: f32, media: bool, expanded: bool, slim: bool) -> Layout {
+        let mut layout = self.resolve(viewport, media, expanded);
+        if expanded || !slim || layout.compact.is_some() { return layout; }
+        let budget = viewport - RAIL_W - 4. * GAP - CHAT_RAIL
+            - if media { SPLITTER_W + GAP } else { 0. };
+        if budget >= COMPOSER_MIN + if media { Panel::Media.min() } else { 0. } {
+            layout.sessions = Some(CHAT_RAIL);
+            layout.media = media.then(|| self.media.min(budget - COMPOSER_MIN));
+            layout.composer = budget - layout.media.unwrap_or_default();
+        }
+        layout
+    }
+
     pub fn preset(&mut self, panel: Panel, prefs: crate::settings::Preferences) {
         use crate::settings::Area;
         let width = match panel {
@@ -269,4 +284,18 @@ mod density_tests {
         assert!(Density::Expanded.agenda(800.));
         assert!(!Density::Expanded.agenda(1360.));
     }
+}
+
+#[test]
+fn adaptive_sidebar_preserves_editor_and_drawer_budget() {
+    let w = Widths::default();
+    for (width, media) in [(635.,false),(950.,true),(1400.,true)] {
+        let l = w.adaptive(width,media,false,true);
+        assert_eq!(l.sessions, Some(CHAT_RAIL));
+        assert!(l.composer >= COMPOSER_MIN);
+        assert_eq!(l.media.is_some(),media);
+    }
+    assert_eq!(w.adaptive(630.,false,false,true).sessions,Some(CHAT_RAIL));
+    assert_eq!(w.adaptive(500.,false,true,true).compact, Some(Panel::Sessions));
+    assert_eq!(w.adaptive(1200.,false,false,false).sessions,Some(252.));
 }

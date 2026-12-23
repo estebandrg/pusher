@@ -166,6 +166,7 @@ pub struct Notice {
 }
 
 struct SplitterDrag {
+    mirrored: bool,
     panel: Panel,
     width: f32,
     origin_x: Cell<f32>,
@@ -173,7 +174,8 @@ struct SplitterDrag {
 
 impl SplitterDrag {
     fn target(&self, x: f32) -> f32 {
-        self.width + self.panel.width_delta(x - self.origin_x.get())
+        let dx = x - self.origin_x.get();
+        self.width + self.panel.width_delta(if self.mirrored { -dx } else { dx })
     }
 }
 

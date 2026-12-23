@@ -167,10 +167,12 @@ impl PusherApp {
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })))
         };
 
+        let single_row = (composer == crate::Density::Compact || tight) && width >= 410.;
+        let mut draft = Some(input_line);
         let card = chat_cards::column(compact,chat).relative().children(popup).flex().flex_col().flex_none().gap(px(composer.pick(4.,8.,12.)))
             .px(px(pad)).pt(px(pad)).pb(px(pad * 0.75)).rounded(px(composer.pick(15.,21.,25.))).border_1()
             .border_color(hex_a(if focused { tokens::ACCENT } else { tokens::TEXT }, if focused { 0xa0 } else { 0x32 }))
-            .bg(ui::wash(0x2b1b28, 0x17131c))
+            .bg(ui::card_wash(0x2b1b28, 0x17131c))
             .shadow(vec![ui::shadow(0.36, 28., 10., -4.), ui::glow_shadow(tokens::ACCENT, if focused { 0.14 } else { 0.04 }, 32.)])
             .drag_over::<crate::drawer::DraggedMedia>(|d,_,_,_| d.border_color(rgb(tokens::MINT)).bg(hex_a(tokens::MINT,0x22)))
             .on_drop(cx.listener(|app, drag: &crate::drawer::DraggedMedia, window, cx| {
@@ -187,9 +189,9 @@ impl PusherApp {
                         .tab_index(0).border_1().border_color(hex_a(tokens::TEXT, 0x30))
                         .focus(|s| s.border_color(rgb(tokens::ACCENT))))
             }))
-            .child(input_line)
+            .when(!single_row, |d| d.children(draft.take()))
             .child(div().flex().items_center().gap_1().w_full()
-                .border_t_1().border_color(rgb(tokens::PANEL_BORDER)).pt_2()
+                .when(!single_row, |d| d.border_t_1().border_color(rgb(tokens::PANEL_BORDER)).pt_2())
                 .child(attach)
                 .child(crate::decisions::icon_action("chat-mention", "at-sign", "Mention an account or media")
                     .on_click(cx.listener(|app, _, window, cx| {
@@ -201,14 +203,15 @@ impl PusherApp {
                         window.focus(&app.input_focus, cx);
                         cx.notify();
                     })))
+                .when(single_row, |d| d.child(div().flex_1().min_w_0().children(draft.take())))
                 .child(chat_stage::LocalMode {
-                    compact: tight,
+                    compact: tight || single_row,
                     session: self.current,
                     status: if self.daemon_online { "pusherd is connected. The agent makes videos, templates, variants and schedules from what you ask." }
                         else { "pusherd is offline. Messages are kept; try again when it is back." },
                 })
-                .child(div().flex_1())
-                .children((width > 660. && !compact && focused && can_send).then(|| {
+                .when(!single_row, |d| d.child(div().flex_1()))
+                .children((!single_row && width > 660. && !compact && focused && can_send).then(|| {
                     div().text_size(px(11.)).text_color(muted(0.6)).pr_2().child(if send_enter { "Enter to send" } else { "Ctrl / ⌘ + Enter to send" })
                 }))
                 .child(send));

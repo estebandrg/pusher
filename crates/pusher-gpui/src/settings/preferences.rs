@@ -44,7 +44,8 @@ impl Density {
 
     pub fn rail_pitch(self, height: f32) -> f32 {
         // Title bar, outer padding and the always-accessible media button.
-        self.pick(35_f32, 42., 51.).min(((height - 96.) / crate::RAIL.len() as f32).max(31.))
+        self.pick(35_f32, 42., 51.)
+            .min(((height - 96.) / crate::RAIL.len() as f32).max(31.))
     }
     fn parse(v: &Value) -> Option<Self> {
         let key = v.as_str()?;
@@ -188,6 +189,11 @@ pub(crate) struct Preferences {
     pub recent: bool,
     pub timestamps: bool,
     pub activity: bool,
+    pub chats_right: bool,
+    pub media_right: bool,
+    pub nav_right: bool,
+    pub auto_rail: bool,
+    pub rail_titles: bool,
 }
 
 impl Default for Preferences {
@@ -203,6 +209,11 @@ impl Default for Preferences {
             recent: true,
             timestamps: true,
             activity: true,
+            chats_right: false,
+            media_right: true,
+            nav_right: true,
+            auto_rail: true,
+            rail_titles: true,
         }
     }
 }
@@ -240,6 +251,12 @@ impl Preferences {
             }
             Section::Panels => {
                 self.recent = base.recent;
+                self.chats_right = base.chats_right;
+                self.media_right = base.media_right;
+                self.nav_right = base.nav_right;
+                self.auto_rail = base.auto_rail;
+                self.rail_titles = base.rail_titles;
+
                 self.timestamps = base.timestamps;
             }
             Section::Studio => {}
@@ -254,7 +271,7 @@ impl Preferences {
         }
         json!({"global":self.global.label(),"areas":areas,"home":self.home.label(),
             "intro":self.intro,"background":self.background,"atmosphere":self.atmosphere.label(),"send_enter":self.send_enter,
-            "recent":self.recent,"timestamps":self.timestamps,"activity":self.activity})
+            "recent":self.recent,"timestamps":self.timestamps,"activity":self.activity,"chats_right":self.chats_right,"media_right":self.media_right,"nav_right":self.nav_right,"auto_rail":self.auto_rail,"rail_titles":self.rail_titles})
         .to_string()
     }
     fn decode(raw: &str) -> Self {
@@ -263,11 +280,17 @@ impl Preferences {
         };
         let mut p = Self::default();
         p.global = Density::parse(&data["global"]).unwrap_or_default();
-        p.atmosphere = Atmosphere::ALL.into_iter().find(|a| data["atmosphere"].as_str() == Some(a.label())).unwrap_or_default();
+        p.atmosphere = Atmosphere::ALL
+            .into_iter()
+            .find(|a| data["atmosphere"].as_str() == Some(a.label()))
+            .unwrap_or_default();
         for a in Area::ALL {
             p.set(a, Density::parse(&data["areas"][a.key()]));
         }
-        p.home = crate::RAIL.into_iter().find(|page| data["home"].as_str() == Some(page.label())).unwrap_or(Page::Chat);
+        p.home = crate::RAIL
+            .into_iter()
+            .find(|page| data["home"].as_str() == Some(page.label()))
+            .unwrap_or(Page::Chat);
         for (key, target) in [
             ("intro", &mut p.intro),
             ("background", &mut p.background),
@@ -275,6 +298,11 @@ impl Preferences {
             ("recent", &mut p.recent),
             ("timestamps", &mut p.timestamps),
             ("activity", &mut p.activity),
+            ("chats_right", &mut p.chats_right),
+            ("media_right", &mut p.media_right),
+            ("nav_right", &mut p.nav_right),
+            ("auto_rail", &mut p.auto_rail),
+            ("rail_titles", &mut p.rail_titles),
         ] {
             if let Some(v) = data[key].as_bool() {
                 *target = v;
@@ -333,7 +361,10 @@ mod tests {
 
     #[test]
     fn atmosphere_selection_round_trips_and_resets_without_touching_layout() {
-        let mut p = Preferences { global: Density::Expanded, ..Preferences::default() };
+        let mut p = Preferences {
+            global: Density::Expanded,
+            ..Preferences::default()
+        };
         for color in Atmosphere::ALL {
             p.atmosphere = color;
             assert_eq!(Preferences::decode(&p.encode()).atmosphere, color);
@@ -345,7 +376,11 @@ mod tests {
 
     #[test]
     fn resetting_a_section_does_not_clear_other_overrides() {
-        let mut p = Preferences { recent: false, intro: false, ..Default::default() };
+        let mut p = Preferences {
+            recent: false,
+            intro: false,
+            ..Default::default()
+        };
         p.set(Area::Composer, Some(Density::Compact));
         p.set(Area::Library, Some(Density::Expanded));
         p.reset(Section::Chat);
@@ -379,4 +414,16 @@ mod sizing_tests {
         assert!(Density::Expanded.rail_pitch(365.) * 7. + 96. <= 365.);
         assert!(Density::Standard.rail_pitch(800.) < Density::Expanded.rail_pitch(800.));
     }
+}
+
+#[test]
+fn docking_round_trips_and_resets_independently() {
+    let mut p = Preferences::decode("{}");
+    assert!(!p.chats_right && p.media_right && p.nav_right);
+    p.chats_right = true;
+    p.media_right = false;
+    p.nav_right = false;
+    assert_eq!(Preferences::decode(&p.encode()), p);
+    p.reset(Section::Panels);
+    assert_eq!(p, Preferences::default());
 }

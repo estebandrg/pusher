@@ -2,7 +2,10 @@ use crate::*;
 
 impl PusherApp {
     pub(crate) fn workspace_layout(&self, viewport: f32) -> Layout {
-        self.widths.resolve(viewport, self.media.open, self.compact_sidebar)
+        let prefs = self.settings.prefs;
+        let slim = prefs.density(Area::Sessions) == Density::Compact
+            || (prefs.auto_rail && viewport < if self.media.open { 1120. } else { 850. });
+        self.widths.adaptive(viewport, self.media.open, self.compact_sidebar, slim)
     }
 
     pub(crate) fn splitter(&self, panel: Panel, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -11,6 +14,11 @@ impl PusherApp {
             Panel::Media => "resize-media",
         };
         let app = cx.weak_entity();
+        let mirrored = match panel {
+            Panel::Sessions => self.settings.prefs.chats_right,
+            Panel::Media => !self.settings.prefs.media_right,
+        };
+        let step = if mirrored { -SPLITTER_STEP } else { SPLITTER_STEP };
         div()
             .id(id)
             .tab_index(0)
@@ -26,7 +34,7 @@ impl PusherApp {
             .on_mouse_down(MouseButton::Left, cx.listener(|app, event: &MouseDownEvent, _, _| {
                 app.splitter_press_x = event.position.x.as_f32();
             }))
-            .on_drag(SplitterDrag { panel, width, origin_x: Cell::new(0.0) }, move |drag, _, window, cx| {
+            .on_drag(SplitterDrag { panel, width, mirrored, origin_x: Cell::new(0.0) }, move |drag, _, window, cx| {
                 let _ = app.update(cx, |app, cx| {
                     drag.origin_x.set(app.splitter_press_x);
                     app.apply_splitter_width(drag.panel, drag.target(window.mouse_position().x.as_f32()), window, cx);
@@ -41,8 +49,8 @@ impl PusherApp {
                 let layout = app.workspace_layout(window.viewport_size().width.as_f32());
                 let Some(width) = layout.width(panel) else { return; };
                 match key.key.as_str() {
-                    "left" => app.widths.resize(panel, width + panel.width_delta(-SPLITTER_STEP), layout),
-                    "right" => app.widths.resize(panel, width + panel.width_delta(SPLITTER_STEP), layout),
+                    "left" => app.widths.resize(panel, width + panel.width_delta(-step), layout),
+                    "right" => app.widths.resize(panel, width + panel.width_delta(step), layout),
                     "home" => app.widths.preset(panel,app.settings.prefs),
                     _ => return,
                 }

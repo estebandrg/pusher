@@ -9,6 +9,7 @@ impl Render for PusherApp {
             self.page_since = now;
         }
         let transparency = self.settings.look.transparency();
+        ui::set_glass(transparency);
         let native_background = match (transparency, self.settings.look.blur()) {
             (0, _) => WindowBackgroundAppearance::Opaque,
             (_, true) => WindowBackgroundAppearance::Blurred,
@@ -57,6 +58,25 @@ impl Render for PusherApp {
 
         let content = div().flex().flex_1().min_h_0().flex_col().child(content);
         let content = if self.page == Page::Chat { content } else { reveal(content, page_t) };
+        let prefs = self.settings.prefs;
+        let slim = layout.sessions == Some(layout::CHAT_RAIL);
+        let mut sessions = layout.sessions.map(|width| div().flex().flex_none()
+            .when(prefs.chats_right, |d| d.flex_row_reverse())
+            .child(self.left_panel(now, Some(width), cx))
+            .when(!slim, |d| d.child(self.splitter(Panel::Sessions, width, cx))));
+        let mut media = layout.media.map(|width| div().flex().flex_none()
+            .when(!prefs.media_right, |d| d.flex_row_reverse())
+            .child(self.splitter(Panel::Media, width, cx))
+            .child(self.media_drawer(width, cx).flex_none().w(px(width))));
+        let mut rail = Some(self.rail(now, vh, cx));
+        let mut dock = |right: bool| {
+            let mut children = Vec::new();
+            if prefs.chats_right == right { children.extend(sessions.take()); }
+            if prefs.media_right == right { children.extend(media.take()); }
+            if prefs.nav_right == right { children.extend(rail.take()); }
+            if !right { children.reverse(); }
+            children
+        };
         div()
             .id("studio-workspace")
             .on_drag_move(cx.listener(Self::resize_splitter))
@@ -72,7 +92,7 @@ impl Render for PusherApp {
             } else {
                 ui::backdrop(vw, vh, self.settings.prefs.atmosphere)
             }))
-            .child(self.top_strip(now, vw, layout.sessions.is_none(), cx))
+            .child(self.top_strip(now, vw, layout.sessions.is_none() || slim || self.compact_sidebar, cx))
             .child(
                 div()
                     .flex()
@@ -81,13 +101,11 @@ impl Render for PusherApp {
                     .gap(px(tokens::GAP))
                     .px(px(tokens::GAP))
                     .pb(px(tokens::GAP))
-                    .children(layout.sessions.map(|width| div().flex().flex_none()
-                        .child(self.left_panel(now, Some(width), cx))
-                        .child(self.splitter(Panel::Sessions, width, cx))))
+                    .children(dock(false))
                     .children((layout.compact == Some(Panel::Sessions)).then(|| self.left_panel(now, None, cx)))
                     .children(layout.compact.is_none().then(||
                         ui::panel()
-                            .bg(hex_a(tokens::PANEL, if self.page == Page::Chat { 0x38 } else { 0xf4 }))
+                            .bg(hex_a(tokens::PANEL, ui::surface_alpha(transparency, self.page == Page::Chat && !self.settings_open)))
                             .flex()
                             .flex_1()
                             .min_w_0()
@@ -97,10 +115,7 @@ impl Render for PusherApp {
                             .child(content),
                     ))
                     .children((layout.compact == Some(Panel::Media)).then(|| self.media_drawer((vw - tokens::RAIL_W - 18.).max(0.), cx).flex_1()))
-                    .child(self.rail(now, vh, cx))
-                    .children(layout.media.map(|width| div().flex().flex_none()
-                        .child(self.splitter(Panel::Media, width, cx))
-                        .child(self.media_drawer(width, cx).flex_none().w(px(width))))),
+                    .children(dock(true)),
             )
             .children(
                 (self.notif_open || notif_m > 0.01).then(|| self.notifications(notif_m, now, cx)),

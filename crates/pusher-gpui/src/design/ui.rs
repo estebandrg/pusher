@@ -20,6 +20,7 @@ use std::time::Duration;
 pub const SPRITE_FPS: f32 = 30.0;
 
 thread_local! {
+    static GLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -105,6 +106,18 @@ pub fn orbit() -> Svg {
         .text_color(hex_a(tokens::ACCENT, 0xb0))
 }
 
+pub fn set_glass(level: u8) { GLASS.set(level.min(48)); }
+
+pub fn card_wash(first: u32, last: u32) -> gpui::Background {
+    let alpha = 255 - 3 * GLASS.get();
+    linear_gradient(155., linear_color_stop(hex_a(first, alpha), 0.), linear_color_stop(hex_a(last, alpha), 1.))
+}
+
+pub fn surface_alpha(transparency: u8, chat: bool) -> u8 {
+    let alpha = sidebar_alpha(transparency);
+    if chat { alpha / 3 } else { alpha }
+}
+
 fn sidebar_alpha(transparency: u8) -> u8 {
     247 - transparency.min(48) * 4
 }
@@ -119,7 +132,7 @@ pub fn sidebar(transparency: u8) -> Div {
 pub fn panel() -> Div {
     div()
         .rounded(px(tokens::PANEL_RADIUS))
-        .bg(linear_gradient(168., linear_color_stop(hex_a(0x160f16, 0xf7), 0.), linear_color_stop(hex_a(0x09080c, 0xf4), 1.)))
+        .bg(linear_gradient(168., linear_color_stop(hex_a(0x160f16, sidebar_alpha(GLASS.get())), 0.), linear_color_stop(hex_a(0x09080c, sidebar_alpha(GLASS.get())), 1.)))
         .border_1()
         .border_color(hex_a(0xf2bad6, 0x24))
 }
@@ -128,11 +141,7 @@ pub fn panel() -> Div {
 pub fn glass_card() -> Div {
     div()
         .rounded(px(14.0))
-        .bg(linear_gradient(
-            155.0,
-            linear_color_stop(rgb(0x221923), 0.0),
-            linear_color_stop(rgb(0x110f16), 1.0),
-        ))
+        .bg(card_wash(0x221923, 0x110f16))
         .border_1()
         .border_color(hex_a(0xffc8e0, 0x25))
         .shadow(vec![shadow(0.22, 14.0, 5.0, -4.0)])

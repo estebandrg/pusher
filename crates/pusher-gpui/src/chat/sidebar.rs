@@ -3,6 +3,9 @@ use crate::*;
 impl PusherApp {
     /// Sessions list, shared by the inline, compact, and focus-mode views.
     pub(crate) fn left_panel(&self, now: Instant, width: Option<f32>, cx: &mut Context<Self>) -> Div {
+        if width == Some(layout::CHAT_RAIL) {
+            return self.chat_strip(now, cx);
+        }
         let clock = now_secs();
         let sessions: Vec<_> = self
             .store
@@ -78,6 +81,37 @@ impl PusherApp {
             )
             .children(self.settings.prefs.recent.then(|| self.recent_panel(cx)))
     }
+    fn chat_strip(&self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let prefs = self.settings.prefs;
+        let chats: Vec<_> = self.store.ordered_ids().into_iter().enumerate().map(|(index,id)| {
+            let active = self.current == id && self.page == Page::Chat;
+            let title = self.store.get(id).unwrap().title.clone();
+            div().id(("quick-chat",index)).tab_index(0)
+                .aria_label(format!("Chat {}: {title}", index+1)).aria_selected(active)
+                .flex().flex_none().items_center().justify_center().relative()
+                .size(px(44.)).rounded(px(13.)).cursor_pointer()
+                .bg(hex_a(tokens::ACCENT, if active { 48 } else { 5 }))
+                .hover(|d| d.bg(hex_a(tokens::LILAC,43)))
+                .focus(|d| d.bg(hex_a(tokens::ACCENT,60)))
+                .child(ui::icon("message-square",24.,if active {rgb(tokens::ACCENT)} else {muted(0.8)}))
+                .child(div().absolute().bottom_0().right_0().px_1().rounded_full()
+                    .text_size(px(11.)).font_weight(FontWeight::BOLD)
+                    .bg(rgb(if active {tokens::ACCENT} else {tokens::LILAC}))
+                    .text_color(rgb(tokens::BG)).child((index+1).to_string()))
+                .when(prefs.rail_titles,|d| d.tooltip(move |_,cx| cx.new(|_| ChatHint(title.clone())).into()))
+                .on_click(cx.listener(move |app,_,w,cx| {
+                    app.rename = None;
+                    app.select_session(id,cx);
+                    app.input_focus.focus(w,cx);
+                }))
+        }).collect();
+        ui::sidebar(self.settings.look.transparency()).flex().flex_col().items_center().gap_2()
+            .w(px(layout::CHAT_RAIL)).h_full().flex_none().py_2()
+            .child(self.mini_button("quick-add","message-square-plus",now,cx,Self::new_session).aria_label("New chat"))
+            .child(div().id("chat-strip").flex().flex_col().items_center().gap_1()
+                .w_full().flex_1().min_h_0().overflow_y_scroll().children(chats))
+    }
+
     fn session_item(
         &self,
         id: u64,
@@ -433,5 +467,13 @@ mod delete_tests {
         assert_eq!(pending, Some(4));
         assert!(delete_click(&mut pending, 4));
         assert_eq!(pending, None);
+    }
+}
+
+struct ChatHint(String);
+impl Render for ChatHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        ui::panel().px_3().py_2().max_w(px(290.)).text_size(px(13.))
+            .text_color(rgb(tokens::TEXT)).child(self.0.clone())
     }
 }
