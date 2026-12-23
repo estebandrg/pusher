@@ -22,7 +22,7 @@ const POLL: Duration = Duration::from_millis(700);
 const POLL_CAP: usize = 3000;
 const TOLERATED_ERRORS: usize = 5;
 /// Confirming runs the action (it may talk to a network): longer than a poll.
-const DECIDE: Duration = Duration::from_secs(60);
+const DECIDE: Duration = Duration::from_secs(620);
 
 /// Only the active reply lives here. Saved replies own their video state.
 pub(crate) struct AgentRun {
@@ -319,10 +319,16 @@ impl PusherApp {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let body = json!({ "id": id });
+            let workspace = client.local_dir();
             let command = if confirm { "agent.confirm" } else { "agent.cancel" };
             let reply = cx.background_executor().spawn(async move { client.call(command, &body, DECIDE) }).await;
             let _ = this.update(cx, |app, cx| {
+                if app.client.local_dir() != workspace { return; }
                 app.chat_agent.deciding.remove(&id);
+                if reply.as_ref().is_ok_and(|v| v["result"]["file"].is_string()) {
+                    app.mention.fetched = false;
+                    app.refresh_media(cx);
+                }
                 let (state, note) = am::outcome(confirm, &reply);
                 app.agent_decided(sid, job, step_id, state, note, cx);
             });

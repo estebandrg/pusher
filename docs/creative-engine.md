@@ -47,3 +47,10 @@ A revision stores editable source and references to workspace media, including t
 ### Optional offline word alignment
 
 In **Models → Voiceover → Kokoro**, choose **Whisper · Local** to align the original narration to the synthesized WAV. Install `faster-whisper` in the Kokoro environment or set `PUSHER_WHISPER_PYTHON` to its Python executable. Supply a complete local CTranslate2 directory (including tokenizer and `model.bin`) at `~/.local/share/pusher-whisper/model` or set `PUSHER_WHISPER_MODEL`. No weights download at runtime. Missing words between matched anchors are interpolated and reported as `whisper+estimated`; alignment below 65% fails instead of silently reverting or using Fish. The default remains **Estimated**. Fish uses provider timestamps.
+
+### Music generation
+
+Choose **Settings → Studio → Music engine**. Procedural stays the default; the Media presets always work offline. For model-generated music, describe an instrumental and duration in chat. Review the provider, prompt and duration before confirming. Use the finished WAV from Media; a pending request is not an audio file.
+
+- **MusicGen · Local:** set `PUSHER_MUSICGEN_PYTHON` to a Python environment with PyTorch, Transformers and SentencePiece. Set `PUSHER_MUSICGEN_DIR` to an absolute path containing an entire local MusicGen checkpoint (safetensors, processor and tokenizer). No automatic downloads. Check the [model license](https://huggingface.co/facebook/musicgen-small): Meta's weights are non-commercial.
+- **Lyria · Google:** store a dedicated API key in `lyria.key` in the Pusher data directory, readable only by its owner (0600). Never paste it into chat. The [Google Lyria 3 Clip API](https://ai.google.dev/gemini-api/docs/music-generation) receives the text and may charge for the entire 30-second clip, even if Pusher trims the result. No automatic retries or fallbacks.

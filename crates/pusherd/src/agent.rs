@@ -885,6 +885,10 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
     let brief = direction::brief(ctx, &profile);
     let storyboard = profile.get("storyboard");
+    let music = match profile.get("music") {
+        "musicgen" | "lyria" => format!("Request pusher music.generate with provider={}. Wait for the owner to confirm; do not claim it exists, guess its path or substitute a different engine.", profile.get("music")),
+        _ => "Use pusher music.create, then audio.music with its returned file. Use beat_seconds to time cuts exactly.".to_owned(),
+    };
     let rounds = profile.rounds();
     let (width, height) = profile.dimensions();
     let narration = if profile.provider() == "kokoro" {
@@ -955,7 +959,7 @@ a video is composed with create_video from any library files (assets) and audio;
 A request for a video means one finished mp4 made by create_video with its sound inside: do not create templates, variants, approvals, schedules or posts for it. Never approve, schedule, publish or delete unless the owner asked for exactly that. \
 When the owner gives a length, write the voice script to fit it (about 2.3 words per second in Spanish) and say the final length that create_video reports. \
 When the owner describes a voice (\"mujer motivadora\", \"voz grave\"), search with the pusher command voice.search (query, language), pick the best match and say which voice you used; use the exact title or id in audio.voice.voice. \
-Captions only when the owner asks for them. Use library.list for existing music and effects. For an original instrumental use pusher music.create, then audio.music with its returned file. Use beat_seconds to time cuts exactly. For requested new or missing sound effects, use pusher sound.create (local Earshot, describe the sound in English), then reuse its returned file in audio.sfx with at in seconds. Never invent paths or synthesize speech or songs with Earshot. \
+Captions only when the owner asks for them. Use library.list for existing music and effects. For an original instrumental: {music} For requested new or missing sound effects, use pusher sound.create (local Earshot, describe the sound in English), then reuse its returned file in audio.sfx with at in seconds. Never invent paths or synthesize speech or songs with Earshot. \
 If the only remaining task is one final video, include a short final message in the owner’s language as finish_reply on the action (outside args). It will be used only if the file passes measurement. Otherwise omit it. After create_video, check the measured result against what was asked (length, has_audio, size, the voice) and fix it with another create_video or say plainly what differs. \
 When something is truly not possible with the tools, say exactly what is missing instead of detouring through templates, variants or scheduling.\n\
 {generic}\

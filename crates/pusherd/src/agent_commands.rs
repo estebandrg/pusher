@@ -70,6 +70,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("library.trash_list", Ws, NOW, false, "{}", "{items:[{id,original,deleted_at,kind}]}"),
     c("library.restore", Ws, NOW, false, "{id: a trash id}", "{path}"),
     c("library.empty_trash", Ws, ASK, false, "{}: deletes the trash for good", "{removed}"),
+    c("music.generate", Ws, ASK, true, "{provider: musicgen|lyria, prompt: short instrumental description, duration: integer seconds 1-30}", "{file,duration,source} after confirmation; never assume a file while pending"),
     c("music.create", Ws, NOW, true, "{duration: 1-60 seconds, mood?: orbit|lift|dusk, bpm?: integer 50-180}", "{file,duration,bpm,beat_seconds,mood,source}: local procedural instrumental WAV"),
     c("sound.create", Ws, NOW, true, "{description: short English sound effect, duration?: 0.1-30 seconds}", "{file,duration,source}: Earshot WAV in this library"),
     // --- photos and stills ---
@@ -213,7 +214,7 @@ an effect's `at` is the second of the video where it starts. All of this must be
     for cmd in COMMANDS {
         let mark = if cmd.confirm { " [needs the owner's confirmation]" } else { "" };
         let long = if cmd.long { " [takes a while]" } else { "" };
-        let args = if cmd.args == "{}" || matches!(cmd.name, "sound.create" | "music.create" | "voice.search" | "voice.get" | "voice.create" |
+        let args = if cmd.args == "{}" || matches!(cmd.name, "sound.create" | "music.create" | "music.generate" | "voice.search" | "voice.get" | "voice.create" |
             "photos.create" | "slot.publish" | "still.render" | "library.create_folder" | "library.move" | "library.rename") {
             cmd.args
         } else { "" };
@@ -324,7 +325,13 @@ pub(crate) fn confirm(store: &flow::Shared, runner: &flow::Runner, ws: i64, id: 
         Ok(result) => {
             let library = crate::still::workspace_dirs(store, ws).ok().map(|d| d.0);
             let mut paths = Vec::new();
-            collect_paths(result, library.as_deref(), &mut paths);
+            if p.command == "music.generate" {
+                if let (Some(root), Some(file)) = (library, result["file"].as_str()) {
+                    paths.push(root.join(file));
+                }
+            } else {
+                collect_paths(result, library.as_deref(), &mut paths);
+            }
             let (result, detail) = (result.clone(), format!("Confirmed: {}", p.summary));
             crate::agent::patch_step(key, p.job, p.step, move |s| {
                 s["data"]["pending"]["state"] = json!("confirmed");
@@ -422,6 +429,7 @@ fn as_i64(args: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String>
 /// The fields each gated command takes (besides the workspace the daemon puts), so a typo is refused before the owner is asked.
 fn fields(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
+        "music.generate" => &["workspace", "prompt", "provider", "duration"],
         "library.empty_trash" => &["workspace"],
         "models.test" => &["workspace", "provider", "model"],
         "slot.cancel" | "slot.mark_published" | "campaign.remove" | "experiment.cancel" | "variant.unschedule" => &["workspace", "id"],
@@ -482,6 +490,14 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
         auto(v)?;
     }
     Ok(match name {
+        "music.generate" => {
+            let req = crate::music::request(&flow::data_dir()?, ctx.ws, args)?;
+            let action = match req.provider {
+                "lyria" => "Send this prompt to Google Lyria (a full 30-second clip may be billed)",
+                _ => "Run local MusicGen (Meta weights are non-commercial)",
+            };
+            format!("{action} and save {}s: “{}”", req.seconds, req.prompt)
+        }
         "library.empty_trash" => {
             let (library, _) = crate::still::workspace_dirs(&ctx.store, ctx.ws)?;
             let n = crate::library::handle(&library, "trash_list", &json!({}))?["items"].as_array().map_or(0, Vec::len);

@@ -363,7 +363,7 @@ fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<String, 
 
 // ------------------------------------------------------------------ stream --
 
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {

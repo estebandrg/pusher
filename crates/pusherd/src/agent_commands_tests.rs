@@ -654,7 +654,7 @@ fn every_irreversible_command_asks_the_owner_and_nothing_else_does() {
     let mut asked: Vec<&str> = COMMANDS.iter().filter(|c| c.confirm).map(|c| c.name).collect();
     asked.sort();
     let mut want = vec![
-        "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
+        "music.generate", "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
         "account.remove", "account.set_oauth", "account.clear_oauth", "account.link_start", "account.link_finish", "account.unlink", "account.update",
         "workspace.link_account", "workspace.unlink_account", "models.set", "models.test", "variant.unschedule",
     ];
@@ -1169,4 +1169,19 @@ fn original_music_in_chat_is_a_workspace_wav_with_a_tempo_grid() {
     assert_eq!(&wav[..4],b"RIFF");
     assert!(wav[44..].iter().any(|v| *v>0));
     assert!(plan.prompts.lock().unwrap()[1].contains(rel));
+}
+
+#[test]
+fn music_generation_is_bound_to_the_profile_and_waits_for_a_click() {
+    let e = env();
+    let request=json!({"provider":"lyria","prompt":"Soft piano","duration":5});
+    let err=call(&e,"music.generate",request.clone()).unwrap_err();
+    assert!(err.contains("Studio"),"{err}");
+    let file=e.base.join("creative.json");
+    std::fs::write(&file,r#"{"music":"lyria"}"#).unwrap();
+    let (_,rows)=chat(&e,"Compose",Plan::new(done_after(1,vec![pusher("music.generate",request)])));
+    assert!(rows[0]["data"]["pending"]["summary"].as_str().unwrap().contains("Soft piano"));
+    std::fs::write(&file,r#"{"music":"musicgen"}"#).unwrap();
+    assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
+    assert!(ls(&e.lib).is_empty());
 }

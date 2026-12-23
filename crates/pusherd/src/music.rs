@@ -1,5 +1,7 @@
-//! Short instrumental beds. Procedural synthesis, not a hosted music service.
+//! Procedural instrumentals and explicitly selected music engines.
+mod generated;
 use crate::flow;
+pub(crate) use generated::{generate, request};
 use serde_json::{Map, Value, json};
 use std::{f64::consts::TAU, fs, io::Write, path::Path};
 
@@ -105,4 +107,92 @@ pub(crate) fn create(library: &Path, o: &Map<String, Value>) -> Result<Value, St
     Ok(
         json!({"file":name,"source":"Pusher procedural","duration":seconds,"bpm":bpm,"beat_seconds":60./bpm as f64,"mood":mood}),
     )
+}
+
+/// Decode into private scratch and expose only a complete, probed track.
+pub(crate) struct Stage {
+    pub dir: std::path::PathBuf,
+    id: String,
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl Stage {
+    pub fn new(library: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let id = crate::tiktok::random_bytes(12)?
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let dir = library.join(format!(".audio-{id}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { dir, id })
+    }
+    pub fn wav(&self) -> std::path::PathBuf {
+        self.dir.join("track.wav")
+    }
+    pub fn decode(&self, seconds: i64) -> Result<(), String> {
+        let out = crate::stop::output(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-f",
+                    "mp3",
+                    "-i",
+                ])
+                .arg(self.dir.join("clip.mp3"))
+                .args([
+                    "-t",
+                    &seconds.to_string(),
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_s16le",
+                ])
+                .arg(self.wav()),
+        )
+        .map_err(|_| "Cannot start ffmpeg.")?;
+        if !out.status.success() {
+            return Err("Could not decode the downloaded MP3.".into());
+        }
+        Ok(())
+    }
+    pub fn publish(
+        &self,
+        library: &Path,
+        source: &str,
+        credit: Option<&Value>,
+    ) -> Result<Value, String> {
+        let probe = crate::compose::probe(&self.wav())?;
+        if !probe.has_audio || !probe.duration.is_finite() || probe.duration <= 0. {
+            return Err("The track contains no audio.".into());
+        }
+        crate::stop::check()?;
+        let file = format!("{source}-{}.wav", self.id);
+        let sidecar = library.join(format!("{file}.credit.json"));
+        if let Some(info) = credit {
+            let tmp = self.dir.join("credit.json");
+            fs::write(&tmp, info.to_string())
+                .and_then(|_| fs::hard_link(tmp, &sidecar))
+                .map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = fs::hard_link(self.wav(), library.join(&file)) {
+            if credit.is_some() {
+                let _ = fs::remove_file(sidecar);
+            }
+            return Err(e.to_string());
+        }
+        Ok(json!({"file":file,"duration":probe.duration,"source":source,"credit":credit}))
+    }
 }
