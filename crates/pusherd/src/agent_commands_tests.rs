@@ -654,7 +654,7 @@ fn every_irreversible_command_asks_the_owner_and_nothing_else_does() {
     let mut asked: Vec<&str> = COMMANDS.iter().filter(|c| c.confirm).map(|c| c.name).collect();
     asked.sort();
     let mut want = vec![
-        "openverse.import", "music.generate", "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
+        "youtube.import", "openverse.import", "music.generate", "library.empty_trash", "publish.photos", "slot.set_auto_publish", "slot.publish", "slot.cancel", "slot.mark_published", "campaign.remove", "experiment.cancel",
         "account.remove", "account.set_oauth", "account.clear_oauth", "account.link_start", "account.link_finish", "account.unlink", "account.update",
         "workspace.link_account", "workspace.unlink_account", "models.set", "models.test", "variant.unschedule",
     ];
@@ -1202,6 +1202,27 @@ fn external_catalogs_require_workspace_opt_in_and_import_confirmation() {
     let (_,rows)=chat(&e,"Import",Plan::new(done_after(1,vec![pusher("openverse.import",json!({"id":id}))])));
     assert!(rows[0]["data"]["pending"]["summary"].as_str().unwrap().contains(id));
     std::fs::write(e.base.join("creative.json"),"{}").unwrap();
+    assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
+    assert!(ls(&e.lib).is_empty());
+}
+
+#[test]
+fn public_footage_needs_opt_in_and_a_separate_bound_approval() {
+    let e=env();
+    let args=json!({"id":"abc_123-AZ9","start":12,"duration":7});
+    assert!(call(&e,"youtube.search",json!({"query":"posing"})).unwrap_err().contains("Studio"));
+    assert!(call(&e,"youtube.import",args.clone()).unwrap_err().contains("Studio"));
+    let config=e.base.join("creative.json");
+    std::fs::write(&config,r#"{"youtube":"anonymous"}"#).unwrap();
+    for bad in [json!({"id":"../bad","duration":3}),json!({"id":"abc_123-AZ9","duration":65}),json!({"id":"abc_123-AZ9","duration":7,"cookies":"browser"})] {
+        assert!(call(&e,"youtube.import",bad).is_err());
+    }
+    assert!(call(&e,"youtube.import",args.clone()).unwrap_err().contains("confirm"));
+    let (_,rows)=chat(&e,"Import",Plan::new(done_after(1,vec![pusher("youtube.import",args)])));
+    let summary=rows[0]["data"]["pending"]["summary"].as_str().unwrap();
+    assert!(summary.contains("abc_123-AZ9") && summary.contains("12") && summary.contains("19"),"{summary}");
+    assert!(ls(&e.lib).is_empty());
+    std::fs::write(&config,"{}").unwrap();
     assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
     assert!(ls(&e.lib).is_empty());
 }

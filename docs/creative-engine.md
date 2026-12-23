@@ -77,3 +77,13 @@ For stock sound, ask for a Freesound preview via Openverse. Confirm the import i
 Put the authorized clip in Media. In chat, choose **Footage** and specify the subject, duration and soundtrack. For example: “Cut seven seconds of the posing routine from my stage clip. Dark grade, bass-heavy music.” For a graphic overlay choose **Hybrid** instead. A missing shot is not permission to draw the person.
 
 Pusher samples brightness, contrast and motion. Those cues help avoid pauses, black frames and abrupt transitions; they cannot verify a person's identity or the meaning of a gesture. Identify the right source and give exact in-points when they matter. For multi-shot edits Pusher snaps nearby cuts to measured musical attacks, otherwise it keeps even spacing.
+
+### Use an authorized YouTube source
+
+**Settings → Studio → YouTube footage → Public search · No login** lets the agent send public search keywords to YouTube. This switch is off by default and separate from the audio and graphics catalogs. The daemon needs `yt-dlp`, `ffmpeg` and `ffprobe` on PATH.
+
+1. Choose **Footage** or **Hybrid** and describe the person and action, or supply a YouTube link and a time range.
+2. Check the proposed source and interval. Confirm only if you have permission to download and reuse that material. Cancel to skip the import. Pusher does not use your publishing login or browser cookies.
+3. After the muted MP4 appears in Media, send **Continue** in that conversation. Pusher can select in-points and cut the footage to a separate soundtrack. The library keeps a `.source.json` record next to the MP4.
+
+Search metadata does not establish permission or identity. If a source requires authentication, is restricted or cannot be retrieved, add an authorized local file instead. Motion mode does not search for or download videos.

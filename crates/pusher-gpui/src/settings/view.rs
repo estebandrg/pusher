@@ -828,6 +828,8 @@ impl PusherApp {
                     "fish" => "Fish Audio · Cloud",
                     "kokoro" => "Kokoro · Local",
                     "whisper" => "Whisper · Local",
+                    "disabled" => "Off",
+                    "anonymous" => "Public search · No login",
                     "online" => "Allow online lookup",
                     "offline" => "Cache only",
                     "procedural" => "Procedural · Local",
@@ -859,6 +861,9 @@ impl PusherApp {
                 );
             }
             body = body.child(title(label)).child(choices);
+            if key == "youtube" {
+                body = body.child(hint("Allow public search terms to be sent to YouTube via yt-dlp. Approve each video and time range separately. No publishing account or cookies."));
+            }
             if key == "catalogs" {
                 body = body.child(hint("Online lookup sends search terms to Openverse and component requests to GitHub. Audio imports require confirmation."));
             }

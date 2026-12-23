@@ -334,6 +334,13 @@ impl PusherApp {
                 }
                 let (state, note) = am::outcome(confirm, &reply);
                 app.agent_decided(sid, job, step_id, state, note, cx);
+                if let Ok(answer) = &reply {
+                    let source = &answer["result"];
+                    if source["source"] == "youtube" && let Some(file) = source["file"].as_str() {
+                        app.say_card(sid, format!("Imported `{file}` into Media. Send “Continue” to edit this clip with your original brief."), None);
+                        if app.current == sid { app.chat_scroll.scroll_to_bottom(); }
+                    }
+                }
             });
         })
         .detach();

@@ -93,9 +93,9 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 58] = [
+const SCOPED: [&str; 60] = [
     "sound.create", "music.create", "music.generate",
-    "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
+    "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
     "variant.set_status", "variant.schedule", "variant.unschedule", "ai.job", "account.add", "account.list", "board.get",
     "slots.overview", "slot.set_auto_publish", "slot.publish", "publish.status", "chat.plan", "chat.agent", "metrics.post", "metrics.overview",
@@ -640,9 +640,9 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 86] = [
+pub(crate) const OURS: [&str; 88] = [
     "sound.create", "music.create", "music.generate",
-    "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
+    "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "agent.stop",
     "workspace.list", "workspace.create", "workspace.get", "workspace.rename", "workspace.remove", "workspace.link_account", "workspace.unlink_account",
     "models.get", "models.set", "models.test", "models.suggest", "template.create", "template.list", "template.get",
@@ -1280,6 +1280,11 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 only(o, allowed)?;
                 let (library, _) = crate::still::workspace_dirs(store, ws)?;
                 crate::library::handle(&library, cmd, &Value::Object(o.clone()))
+            }
+            "youtube.search" => crate::youtube_media::search(ws, o),
+            "youtube.import" => {
+                crate::youtube_media::summary(ws, o)?;
+                Err("Request the clip in chat and confirm the specific video and range on its card.".into())
             }
             "footage.analyze" => {
                 let (library, _) = crate::still::workspace_dirs(store, ws)?;

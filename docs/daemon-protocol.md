@@ -401,3 +401,9 @@ The planner sees a compact catalog. `tool_help {commands: [name, ...]}` expands 
 
 - `footage.analyze {file, from?, length?}` samples up to 90 seconds of a workspace video, starting at `from` seconds. Returns up to five suggested in-points for windows of `length` (0.25–30 s). Scores are visual, not identity recognition.
 - Chat tool `create_video` accepts `footage: [{file, in?}]` (1–16 ordered library clips), `duration`, `title`, optional `grade` (natural, dark, mono) and the regular `audio` plan. Each cut uses its source offset in seconds, or selects one automatically. Source sound is muted. Music onsets within 240 ms of an evenly spaced boundary can move the cut. `cuts` reports the resulting start, in-point, duration and beat match. Footage mode builds the picture without markup; Hybrid requires an overlay. Motion does not accept a footage plan.
+
+### Optional YouTube footage
+
+- Workspace `creative.json`: `youtube` is `disabled` by default. Only `anonymous` enables public searches and approved downloads.
+- `youtube.search {query}`: up to six public metadata entries (id, url, title, channel, duration). Names and titles are untrusted data. No cookies or publishing credentials.
+- `youtube.import {id, start?, duration}`: a chat action only. Use an 11-character video ID, integer start (0–14400 s) and duration (1–60 s). Raw daemon calls cannot download. Only `agent.confirm` with the matching pending ID in the same workspace can consume the approval. It rechecks settings, saves a muted MP4 and its source record, and returns file, duration and source. The caller can continue the original edit in the next turn.

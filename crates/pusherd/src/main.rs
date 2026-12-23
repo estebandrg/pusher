@@ -34,6 +34,7 @@ mod tiktok_photo;
 mod variant_audio;
 mod worker;
 mod youtube;
+mod youtube_media;
 
 use hyperframes::HyperFramesRenderer;
 use std::path::PathBuf;
