@@ -59,9 +59,63 @@ fn safe_name(rel: &str) -> String {
     format!("{}.{}", if stem.is_empty() { "asset" } else { &stem }, ext)
 }
 
+/// Lives only for one chat turn. No cross-workspace cache or on-disk prompt history.
+#[derive(Default)]
+pub(crate) struct VideoTurn {
+    pub attempts: usize,
+    pub failed: Option<(i64, Value)>,
+    voices: std::collections::HashMap<String, Value>,
+}
+
+impl VideoTurn {
+    /// Patch the model's source, not the emitted page, then run the normal
+    /// asset, path, timing and HyperFrames checks again in a fresh project.
+    pub fn resolve(&self, args: &Value) -> Result<Value, String> {
+        let Some(step) = args.get("repair_step") else { return Ok(args.clone()) };
+        let (_, source) = self.failed.as_ref().filter(|(id, _)| Some(*id) == step.as_i64())
+            .ok_or("Only the latest failed video in this request can be repaired.")?;
+        let fields = flow::only(args.as_object().unwrap(), &["repair_step", "edits", "append_css"])?;
+        let mut video = source.clone();
+        if let Some(changes) = fields.get("edits") {
+            let edits = changes.as_array().filter(|a| a.len() <= 20).ok_or("edits must contain at most 20 changes")?;
+            for edit in edits {
+                let field = edit["field"].as_str().filter(|s| matches!(*s, "html" | "css" | "script"))
+                    .ok_or("Edit only html, css or script.")?;
+                let from = edit["find"].as_str().filter(|s| !s.is_empty()).ok_or("find must be non-empty")?;
+                let to = edit["replace"].as_str().ok_or("replace must be text")?;
+                let original = video[field].as_str().unwrap_or("");
+                if original.matches(from).count() != 1 { return Err("Each edit must match exactly once.".into()); }
+                video[field] = json!(original.replacen(from, to, 1));
+            }
+        }
+        if let Some(css) = fields.get("append_css") {
+            let extra = css.as_str().ok_or("append_css must be text")?;
+            video["css"] = json!(format!("{}\n{}", video["css"].as_str().unwrap_or(""), extra));
+        }
+        if video == *source { return Err("A repair must change the source.".into()); }
+        Ok(video)
+    }
+}
+
+fn voice_key(r: &fish::CreateRequest) -> String {
+    json!([r.text.trim(),r.voice.trim(),r.model,r.speed,r.language.trim(),r.format]).to_string()
+}
+
+#[test]
+fn voice_cache_distinguishes_performance_and_script_changes() {
+    let mut r = fish::CreateRequest { text:"One".into(), voice:"Ana".into(), model:Some("s3".into()),
+        format:"mp3".into(), speed:None, language:"es".into(), folder:String::new(), name:String::new() };
+    let first = voice_key(&r);
+    r.speed = Some(1.2);
+    assert_ne!(voice_key(&r), first);
+    r.speed = None;
+    r.text = "Two".into();
+    assert_ne!(voice_key(&r), first);
+}
+
 /// Resolve `assets` and `audio` of a `create_video` call. Nothing is written; the only side effect
 /// is the Fish call for a voice made from text, done after every library path was checked.
-pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64) -> Result<Prepared, String> {
+pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64, turn: &mut VideoTurn) -> Result<Prepared, String> {
     let listed = strings(a.get("assets"), "assets")?;
     let audio_map = match a.get("audio") {
         None | Some(Value::Null) => None,
@@ -87,7 +141,7 @@ pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64) -> Result<Prepared, 
 
     let mut sounds: Vec<compose::SoundFile> = Vec::new();
     if let Some(m) = audio_map {
-        let (tracks, files, total, report) = audio_part(ctx, &library, m, requested)?;
+        let (tracks, files, total, report) = audio_part(ctx, &library, m, requested, turn)?;
         let mut body = String::new();
         let css = compose::write_tracks(&tracks, None, &mut body);
         prepared.extra = Some(Extra { body, css, marker: compose::marker_attr(&tracks) });
@@ -117,7 +171,7 @@ pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64) -> Result<Prepared, 
 
 type AudioPart = (compose::Tracks, Vec<compose::SoundFile>, f64, Value);
 
-fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64) -> Result<AudioPart, String> {
+fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64, turn: &mut VideoTurn) -> Result<AudioPart, String> {
     let o = flow::only(m, &["voice", "music", "sfx", "captions"])?;
     let mut req = Map::new();
     let make = match o.get("voice").filter(|v| !v.is_null()) {
@@ -162,11 +216,23 @@ fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64)
             m => Some(m.to_owned()),
         };
         let data = flow::data_dir()?;
+        let model = Some(model.unwrap_or_else(|| fish::default_model(&data)));
         let r = fish::CreateRequest { text: text.clone(), voice, model, format: "mp3".into(), speed, language: opt("language")?, folder: variant_audio::VOICE_FOLDER.into(), name: String::new() };
-        let made = fish::create(&data, library, &r).map_err(|e| format!("The voice could not be made, so no video was created: {}", fish::redact(&data, &e)))?;
+        let key = voice_key(&r);
+        let cached = turn.voices.get(&key).filter(|v| variant_audio::parse_voice(library,
+            &json!({"file":v["audio"], "words_file":v["words_file"]})).is_ok());
+        let (made, reused) = if let Some(made) = cached {
+            (made.clone(), true)
+        } else {
+            crate::stop::check()?;
+            let made = fish::create(&data, library, &r)
+                .map_err(|e| format!("The voice could not be made, so no video was created: {}", fish::redact(&data, &e)))?;
+            turn.voices.insert(key, made.clone());
+            (made, false)
+        };
         let (file, words) = (made["audio"].as_str().unwrap_or("").to_owned(), made["words_file"].as_str().unwrap_or("").to_owned());
         req.insert("voice".into(), json!({"file": file, "words_file": words}));
-        voice_report = json!({"made": true, "title": made["voice"]["title"], "id": made["voice"]["id"], "file": file, "words_file": words, "model": made["model"], "spoken": text});
+        voice_report = json!({"made": !reused, "reused": reused, "title": made["voice"]["title"], "id": made["voice"]["id"], "file": file, "words_file": words, "model": made["model"], "spoken": text});
         saved = format!(" The voice was saved as {file} in the library.");
     } else if let Some(v) = req.get("voice") {
         voice_report = json!({"made": false, "title": null, "id": null, "file": v["file"], "words_file": v["words_file"]});

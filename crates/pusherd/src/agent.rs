@@ -207,6 +207,7 @@ fn opt_str<'a>(a: &'a Value, k: &str) -> &'a str {
 fn step_title(tool: &str, a: &Value) -> String {
     let name = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").chars().take(60).collect::<String>();
     match tool {
+        "create_video" if a.get("repair_step").is_some() => "Repairing video".into(),
         "create_video" => format!("Creating video “{}”", name("title")),
         "create_template" => format!("Creating template “{}”", name("name")),
         "analyze_template" => "Analysing the template".into(),
@@ -225,14 +226,23 @@ fn step_title(tool: &str, a: &Value) -> String {
     }
 }
 
-fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut usize) -> Out {
+fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::agent_video::VideoTurn) -> Out {
     if !a.is_object() {
         return Err("args must be an object".into());
     }
     match tool {
         "create_video" => {
-            *videos += 1;
-            create_video(ctx, step, a, *videos)
+            let source = videos.resolve(a)?;
+            videos.attempts += 1;
+            let result = create_video(ctx, step, &source, videos);
+            if let Err(f) = &result {
+                if f.data.is_some() {
+                    videos.failed = Some((step, source));
+                }
+            } else {
+                videos.failed = None;
+            }
+            result
         }
         "create_template" => create_template(ctx, a),
         "analyze_template" => analyze_template(ctx, a),
@@ -316,7 +326,8 @@ fn project_files(dir: &Path, n: usize, job: i64, title: &str, index: &str, now: 
     w("meta.json", serde_json::to_string_pretty(&meta).unwrap_or_default())
 }
 
-fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
+fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::VideoTurn) -> Out {
+    let n = turn.attempts;
     let title = arg_str(a, "title")?.trim().to_owned();
     if title.is_empty() || title.chars().count() > MAX_NAME || title.chars().any(char::is_control) {
         return Err(format!("title must be 1-{MAX_NAME} characters on one line.").into());
@@ -334,14 +345,14 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, n: usize) -> Out {
         return Err("html, css and script are limited to 60000 characters each.".into());
     }
     // Library files and the audio plan: every path is checked (and a voice made) before anything is written.
-    let prep = crate::agent_video::prepare(ctx, a, duration)?;
-    let names: Vec<String> = prep.copy.iter().map(|(n, _)| n.clone()).collect();
     let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).map(|d| d.0).unwrap_or_default();
     for code in [html, css, script] {
         crate::still::check_page_references(code, &library).map_err(|_| {
             "The page names a local file (file:, an absolute path or ..). A video reads only the library files listed in `assets` (as assets/<name>), data: and https addresses.".to_owned()
         })?;
     }
+    let prep = crate::agent_video::prepare(ctx, a, duration, turn)?;
+    let names: Vec<String> = prep.copy.iter().map(|(n, _)| n.clone()).collect();
     crate::agent_video::check_asset_names(&[html, css, script], &names)?;
     let final_duration = prep.duration;
     let dir = ctx.videos_base.join("agent-videos").join(format!("job-{}-{n}", ctx.job));
@@ -796,6 +807,7 @@ you use it in the markup as assets/<name>: the answer gives the mapping (library
 `audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon speaks `text` with the Fish Audio voice named by `voice`, a title or a 32-hex id, saves it in the library folder voiceovers/, and spends the owner's credit) \
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
+If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
 If something fails, the reason comes back (no Fish key, no credit, an unknown voice with its close titles, a missing library file, a failed check or render): fix it and call create_video again.\n\
 - create_template {{name, notes, media?: [paths]}}: a reusable template; media are files of the media library, files the owner attached to this message, or the \"output\" path of a create_video of this run.\n\
 - analyze_template {{template_id}}: analyse a template (needed before variants).\n\
@@ -843,7 +855,7 @@ fn run_loop(ctx: &Ctx) {
         let a = assignment_for(&ctx.store, Role::Planner)?;
         let schema = agent_schema();
         let mut transcript: Vec<String> = Vec::new();
-        let mut videos = 0usize;
+        let mut videos = crate::agent_video::VideoTurn::default();
         let mut reply = String::new();
         for round in 1..=MAX_ROUNDS {
             crate::stop::check()?;
@@ -881,7 +893,10 @@ fn run_loop(ctx: &Ctx) {
                     }
                     Err(f) => {
                         ctx.update(step, "failed", Some(&f.msg), f.data);
-                        transcript.push(format!("Round {round} action {} {tool}: FAILED: {}", n + 1, clip(&f.msg, MAX_RESULT)));
+                        let repair = if videos.failed.as_ref().is_some_and(|(id, _)| *id == step) {
+                            format!("repair_step={step}. ")
+                        } else { String::new() };
+                        transcript.push(format!("Round {round} action {} {tool}: FAILED: {repair}{}", n + 1, clip(&f.msg, MAX_RESULT)));
                     }
                 }
             }

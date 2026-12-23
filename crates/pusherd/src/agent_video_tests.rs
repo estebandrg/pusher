@@ -460,3 +460,45 @@ fn the_prompt_teaches_the_general_rules_not_one_case() {
         assert!(p.contains(want), "{want}");
     }
 }
+
+#[test]
+fn retry_repairs_only_the_requested_css_and_reuses_identical_fish_audio() {
+    let w = world("patch");
+    let f = fake(voice_routes());
+    let video = with(circle(), json!({"audio":{"voice":{"voice":ID_A,"text":"Hola mundo, adiós."}}}));
+    let repair = json!({"repair_step":2,"edits":[{"field":"css","find":"440px","replace":"442px"}]});
+    let r = Script::new(vec![
+        act("Create", vec![("create_video",video)]),
+        act("Fix", vec![("create_video",repair)]),
+        act("Done",vec![])
+    ]);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let mut c = ctx(&w.s, r.clone(), &w.base, Box::new(move |dir| {
+        if checks.fetch_add(1, Ordering::SeqCst) == 0 { return Err(vec!["Move #dot".into()]); }
+        let page = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        assert!(page.contains("left:442px") && page.contains("tl.fromTo('#dot'"));
+        Ok(())
+    }));
+    c.probe = probe_by_sidecar();
+    run(&c);
+    let got = steps(&c);
+    assert_eq!(got[3]["status"], "done", "{got:?}");
+    assert_eq!(got[3]["data"]["voice"]["reused"], true);
+    assert_eq!(got[3]["data"]["voice"]["file"], got[1]["data"]["voice"]["file"]);
+    assert_eq!(f.requests().iter().filter(|q| q.starts_with("POST /v1/tts")).count(), 1);
+    assert!(r.prompts.lock().unwrap()[1].contains("repair_step=2"));
+}
+
+#[test]
+fn ambiguous_repair_never_rewrites_an_unrelated_element() {
+    let w = world("ambiguous");
+    let r = Script::new(vec![
+        act("Create", vec![("create_video", circle())]),
+        act("Edit", vec![("create_video", json!({"repair_step":2,"edits":[{"field":"css","find":"px","replace":"em"}]}))]),
+        act("End",vec![])
+    ]);
+    let c = ctx(&w.s, r, &w.base, Box::new(|_| Err(vec!["bad css".into()])));
+    run(&c);
+    assert!(steps(&c)[3]["detail"].as_str().unwrap().contains("exactly once"));
+    assert!(lock(&w.s).claim_next().unwrap().is_none());
+}

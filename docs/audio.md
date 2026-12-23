@@ -86,3 +86,12 @@ TikTok's API cannot add a trending sound. There are two ways to a video with mus
 ## Not done here
 
 Loudness normalization (target -16..-14 LUFS), looping music shorter than the video, trimming long effects, a screen to edit the settings in the app (the Flow page only shows them).
+
+### Chat retries
+
+Within a single chat request, an identical Fish narration (script, voice,
+language, model, speed and format) can reuse the validated audio file.
+A missing or invalid file requires a new synthesis. A new request starts
+with an empty cache. The agent can repair the latest failed composition via
+`create_video` with `repair_step` and `append_css` or unique find/replace
+`edits` in html, css or script. The normal checks run again on the new source.
