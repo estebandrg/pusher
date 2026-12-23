@@ -1,0 +1,627 @@
+//! Publishing calendar. The same filtered civil-day buckets drive every layout.
+use super::planner::{Days, Period, platform, upload_start};
+use super::*;
+use crate::social;
+use jiff::civil::Date;
+
+fn row_bar() -> Div {
+    div().flex().flex_none().items_center().flex_wrap().gap_2()
+}
+fn column() -> Div {
+    div().flex().flex_col().flex_none().min_w_0().gap_2()
+}
+fn light(hue: u32, size: f32) -> Div {
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(rgb(hue))
+        .shadow(vec![ui::glow_shadow(hue, 0.48, size * 1.7)])
+}
+
+impl PusherApp {
+    pub(crate) fn close_calendar_upload(&mut self) {
+        self.overview.planner.adding = false;
+        self.reset_upload_choice();
+    }
+
+    pub(crate) fn calendar_scheduled(&mut self, at: i64, cx: &mut Context<Self>) {
+        if self.page != Page::Calendar {
+            return;
+        }
+        self.close_calendar_upload();
+        self.overview.planner = planner::Planner {
+            focus: om::local_date(at, &tz()),
+            ..Default::default()
+        };
+        self.overview.message = Some((
+            Tone::Good,
+            format!("Scheduled for {} · local time", fmt_local(at, &tz())),
+        ));
+        self.overview_reload(cx);
+    }
+
+    fn open_upload(&mut self, day: Date, cx: &mut Context<Self>) {
+        let (next, time) = example_slot_now();
+        let date = upload_start(day, next.parse().unwrap_or(day));
+        let p = &mut self.overview.planner;
+        p.adding = true;
+        let (network, account) = (p.network, p.account.clone());
+        self.overview.selected = None;
+        self.overview.message = None;
+        self.prepare_upload(date.to_string(), time, network, account.as_deref());
+        self.calendar_load_studio(false, cx);
+        cx.notify();
+    }
+
+    fn focus_date(&mut self, date: Option<Date>, period: Period, cx: &mut Context<Self>) {
+        let o = &mut self.overview;
+        o.planner.focus = date;
+        o.planner.period = period;
+        o.selected = None;
+        o.resched = None;
+        cx.notify();
+    }
+
+    pub(crate) fn calendar_view(&self, _f: &Frame, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let o = &self.overview;
+        let p = &o.planner;
+        let density = self.settings.density(crate::Area::Calendar);
+        let zone = tz();
+        let today = jiff::Timestamp::now().to_zoned(zone.clone()).date();
+        let focus = p.focus.unwrap_or(today);
+        let prefs = self.settings.prefs;
+        let days = p.buckets(focus, &zone, &o.slots, self.calendar_accounts(), prefs.sunday_first);
+        let total: usize = days.values().map(Vec::len).sum();
+        let period = p.period;
+        let mut page = div()
+            .id(if p.adding {
+                "upload-editor"
+            } else if o.selected.is_some() {
+                "calendar-inspector"
+            } else {
+                "orbit-calendar"
+            })
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .p(px(density.padding()))
+            .gap(px(density.gap()));
+        if p.adding {
+            return page.child(self.calendar_upload_form(cx)).into_any_element();
+        }
+        if let Some(gate) = self.overview_gate("your publishing calendar", cx) {
+            return page.child(gate).into_any_element();
+        }
+        if let Some(slot) = days.values().flatten().find(|s| Some(s.id) == o.selected) {
+            return page
+                .child(
+                    row_bar()
+                        .child(
+                            button("back-to-calendar", "Back to calendar", false).on_click(cx.listener(
+                                |app, _, _, cx| {
+                                    app.overview.selected = None;
+                                    cx.notify()
+                                },
+                            )),
+                        )
+                        .child(social::logo(platform(self.calendar_accounts(), &slot.account), 22.))
+                        .child(caption(&fmt_local(slot.at, &zone))),
+                )
+                .children(o.message.as_ref().map(|(t, m)| note(*t, m)))
+                .child(self.slot_details(slot, &zone, cx))
+                .into_any_element();
+        }
+        let modes = [(Period::Day, "Day"), (Period::Week, "Week"), (Period::Month, "Month")].map(|(mode, name)| {
+            chip_button(
+                format!("period-{name}").into(),
+                name.into(),
+                period == mode,
+                tokens::LILAC,
+            )
+            .on_click(cx.listener(move |app, _, _, cx| app.focus_date(app.overview.planner.focus, mode, cx)))
+        });
+        let title = column()
+            .gap_1()
+            .child(
+                row_bar()
+                    .child(light(tokens::SKY_BLUE, 6.))
+                    .child(caption("Publishing calendar")),
+            )
+            .child(
+                div()
+                    .text_size(px(if width < 540. { 19. } else { 26. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(period.label(focus, prefs.sunday_first)),
+            )
+            .child(
+                row_bar()
+                    .gap_1()
+                    .child(icon_action("orbit-prev", "chevron-left", "Previous period").on_click(
+                        cx.listener(move |app, _, _, cx| app.focus_date(Some(period.shift(focus, -1)), period, cx)),
+                    ))
+                    .child(
+                        button("orbit-today", "Today", false)
+                            .on_click(cx.listener(|app, _, _, cx| app.focus_date(None, Period::Day, cx))),
+                    )
+                    .child(icon_action("orbit-next", "chevron-right", "Next period").on_click(
+                        cx.listener(move |app, _, _, cx| app.focus_date(Some(period.shift(focus, 1)), period, cx)),
+                    ))
+                    .child(ui::badge(
+                        &format!("{total} post{}", if total == 1 { "" } else { "s" }),
+                        tokens::SKY_BLUE,
+                    )),
+            );
+        let hero = row_bar()
+            .relative()
+            .overflow_hidden()
+            .justify_between()
+            .rounded(px(18.))
+            .p_4()
+            .border_1()
+            .border_color(hex_a(tokens::LILAC, 55))
+            .bg(ui::card_wash(0x201b43, 0x391730))
+            .children((width > 630.).then(|| {
+                div()
+                    .absolute()
+                    .right(px(114.))
+                    .top(px(4.))
+                    .w(px(272.))
+                    .h(px(112.))
+                    .child(ui::orbit().text_color(hex_a(tokens::LILAC, 130)))
+                    .child(light(tokens::PEACH, 20.).absolute().left(px(126.)).top(px(46.)))
+                    .child(light(tokens::SKY_BLUE, 7.).absolute().left(px(208.)).top(px(64.)))
+            }))
+            .child(title)
+            .child(
+                button("add-upload", "Add upload", true)
+                    .child(ui::icon("plus", 15., rgb(tokens::BG)))
+                    .on_click(cx.listener(move |app, _, _, cx| app.open_upload(focus, cx))),
+            );
+        let toolbar = row_bar()
+            .children(modes)
+            .child(div().flex_1())
+            .children(
+                [
+                    (
+                        false,
+                        match period {
+                            Period::Day => "Timeline",
+                            Period::Week => "Board",
+                            Period::Month => "Grid",
+                        },
+                    ),
+                    (true, "Agenda"),
+                ]
+                .map(|(agenda, label)| {
+                    chip_button(
+                        format!("view-{label}").into(),
+                        label.into(),
+                        agenda == prefs.calendar_agenda,
+                        tokens::SKY_BLUE,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| app.customize(|p, _| p.calendar_agenda = agenda, cx)))
+                }),
+            )
+            .child(
+                icon_action("cal-refresh", "refresh-cw", "Refresh posts and accounts").on_click(cx.listener(
+                    |app, _, _, cx| {
+                        app.calendar_load_studio(true, cx);
+                        app.overview_reload(cx)
+                    },
+                )),
+            );
+        page = page
+            .child(hero)
+            .child(toolbar)
+            .child(self.calendar_filters(cx))
+            .children(o.message.as_ref().map(|(t, m)| note(*t, m)));
+        // Missed uploads must remain discoverable outside the displayed period.
+        let missed = om::missed(&o.slots);
+        if let Some(slot) = missed.first() {
+            let id = slot.id;
+            let date = om::local_date(slot.at, &zone);
+            page = page.child(
+                row_bar()
+                    .child(ui::badge(
+                        &format!("{} missed across all dates", missed.len()),
+                        tokens::PEACH,
+                    ))
+                    .child(button("review-missed", "Review oldest", false).on_click(cx.listener(
+                        move |app, _, _, cx| {
+                            app.overview.planner = planner::Planner {
+                                focus: date,
+                                ..Default::default()
+                            };
+                            app.select_slot(id, cx);
+                        },
+                    ))),
+            );
+        }
+        let body = if prefs.calendar_agenda {
+            self.agenda(&days, &zone, false, cx)
+        } else {
+            match period {
+                Period::Day => self.agenda(&days, &zone, true, cx),
+                Period::Week => self.week_board(&days, &zone, today, density.agenda(width), cx),
+                Period::Month => self.month_grid(&days, today, width, cx),
+            }
+        };
+        page.child(body).into_any_element()
+    }
+
+    fn calendar_filters(&self, cx: &mut Context<Self>) -> Div {
+        let p = &self.overview.planner;
+        let handles = om::accounts_of(&self.overview.slots);
+        let unknown = handles
+            .iter()
+            .any(|h| platform(self.calendar_accounts(), h) == "Unknown");
+        let networks = ["All", "TikTok", "Instagram", "YouTube", "Unknown"]
+            .into_iter()
+            .filter(|&name| name != "Unknown" || unknown || name == p.network)
+            .map(|name| {
+                ui::choice(format!("cal-{name}").into(), name, p.network == name, tokens::LILAC)
+                    .child(social::logo(name, 16.))
+                    .child(name)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let o = &mut app.overview;
+                        o.planner.network = name;
+                        o.planner.account = None;
+                        o.selected = None;
+                        cx.notify()
+                    }))
+            });
+        let mut controls = column().child(row_bar().children(networks).child(
+            chip_button("cal-cancelled".into(), "Cancelled".into(), p.cancelled, tokens::PEACH).on_click(cx.listener(
+                |app, _, _, cx| {
+                    let o = &mut app.overview;
+                    o.planner.cancelled = !o.planner.cancelled;
+                    o.selected = None;
+                    cx.notify()
+                },
+            )),
+        ));
+        if (self.settings.prefs.account_filters && handles.len() > 1) || p.account.is_some() {
+            let mut handles = handles;
+            if let Some(selected) = &p.account {
+                if !handles.contains(selected) {
+                    handles.push(selected.clone());
+                }
+            }
+            controls = controls.child(
+                row_bar().children(
+                    handles
+                        .into_iter()
+                        .filter(|h| {
+                            p.network == "All"
+                                || platform(self.calendar_accounts(), h) == p.network
+                                || p.account.as_ref() == Some(h)
+                        })
+                        .map(|h| {
+                            let on = p.account.as_ref() == Some(&h);
+                            chip_button(format!("handle-{h}").into(), h.clone(), on, om::account_hue(&h)).on_click(
+                                cx.listener(move |app, _, _, cx| {
+                                    app.overview.planner.account = (!on).then(|| h.clone());
+                                    app.overview.selected = None;
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                ),
+            );
+        }
+        controls
+    }
+
+    fn post_tile(&self, s: &OvSlot, zone: &TimeZone, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (state, icon, hue) = om::state_label(&s.state);
+        let name = platform(self.calendar_accounts(), &s.account);
+        let time = om::local_hm(s.at, zone);
+        let title = om::display_title(s);
+        let id = s.id;
+
+        div()
+            .id(SharedString::from(format!("calendar-post-{id}")))
+            .tab_index(0)
+            .aria_label(format!("{time}, {title}, {name}, {}, {state}", s.account))
+            .flex()
+            .flex_none()
+            .min_w_0()
+            .gap_2()
+            .p_2()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(hex_a(hue, 46))
+            .bg(hex_a(hue, 20))
+            .cursor_pointer()
+            .hover(move |d| d.bg(hex_a(hue, 37)))
+            .focus(move |d| d.border_color(rgb(hue)))
+            .when(small, |d| d.flex_col())
+            .when(!small, |d| d.items_center().flex_wrap())
+            .child(
+                row_bar()
+                    .gap_1()
+                    .child(social::logo(name, 16.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(time)),
+            )
+            .children(
+                (!small
+                    && self.settings.density(crate::Area::Calendar) != crate::Density::Compact
+                    && self.settings.prefs.calendar_previews
+                    && s.output_exists)
+                    .then(|| {
+                        div()
+                            .w(px(44.))
+                            .h(px(54.))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.post_picture(s))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .min_w_0()
+                    .gap_1()
+                    .when(!small, |d| d.flex_1().min_w(px(100.)))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(if small { 12. } else { 14. }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(muted(0.78))
+                            .child(s.account.clone()),
+                    ),
+            )
+            .child(
+                row_bar()
+                    .gap_1()
+                    .child(ui::icon(icon, 13., rgb(hue)))
+                    .child(div().text_size(px(11.)).text_color(rgb(hue)).child(state)),
+            )
+            .on_click(cx.listener(move |app, _, _, cx| app.select_slot(id, cx)))
+    }
+
+    fn agenda(&self, days: &Days, zone: &TimeZone, timeline: bool, cx: &mut Context<Self>) -> Div {
+        let mut list = column();
+        let mut last = None;
+        for (&date, slots) in days {
+            if slots.is_empty() {
+                continue;
+            }
+            if !timeline {
+                list = list.child(caption(&date.strftime("%A · %d %B").to_string()));
+            }
+            for s in slots {
+                if timeline {
+                    let hour = jiff::Timestamp::from_second(s.at)
+                        .unwrap()
+                        .to_zoned(zone.clone())
+                        .hour();
+                    let section = match hour {
+                        0..=5 => "Night",
+                        6..=11 => "Morning",
+                        12..=17 => "Afternoon",
+                        _ => "Evening",
+                    };
+                    if last != Some(section) {
+                        list = list.child(
+                            row_bar()
+                                .py_1()
+                                .child(light(tokens::LILAC, 7.))
+                                .child(caption(section))
+                                .child(div().flex_1().h(px(1.)).bg(hex_a(tokens::LILAC, 44))),
+                        );
+                        last = Some(section);
+                    }
+                }
+                let tile = self.post_tile(s, zone, false, cx);
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .when(timeline, |d| {
+                            d.ml_1().border_l_1().border_color(hex_a(tokens::LILAC, 68)).pl_3()
+                        })
+                        .child(tile),
+                );
+            }
+        }
+        if days.values().all(Vec::is_empty) {
+            let p = &self.overview.planner;
+            let filtered = p.account.is_some() || p.network != "All";
+            list = list.child(
+                column()
+                    .items_center()
+                    .py_4()
+                    .child(ui::orbit())
+                    .child(
+                        div()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(if filtered {
+                                "No matching posts"
+                            } else {
+                                "Nothing scheduled yet"
+                            }),
+                    )
+                    .child(div().text_size(px(13.)).text_color(muted(0.78)).child(if filtered {
+                        "Try another platform or account."
+                    } else {
+                        "Choose an approved video to plan your next upload."
+                    })),
+            );
+        }
+        list
+    }
+
+    fn week_board(&self, days: &Days, zone: &TimeZone, today: Date, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let mut board = div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap_1()
+            .when(narrow, |d| d.flex_col());
+        for (&date, slots) in days {
+            let current = date == today;
+            let (dow, day) = om::day_head(date);
+            let head = div()
+                .id(SharedString::from(format!("week-{date}")))
+                .tab_index(0)
+                .aria_label(format!("Open {date}, {} posts", slots.len()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .py_1()
+                .rounded_md()
+                .hover(|d| d.bg(hex_a(tokens::LILAC, 35)))
+                .focus(|d| d.bg(hex_a(tokens::LILAC, 42)))
+                .child(div().text_size(px(11.)).text_color(muted(0.85)).child(dow))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if current { tokens::PEACH } else { tokens::TEXT }))
+                        .child(day),
+                )
+                .on_click(cx.listener(move |app, _, _, cx| app.focus_date(Some(date), Period::Day, cx)));
+            let mut lane = div()
+                .flex()
+                .min_w_0()
+                .gap_1()
+                .p_1()
+                .rounded(px(13.))
+                .border_1()
+                .border_color(hex_a(tokens::LILAC, if current { 118 } else { 29 }))
+                .bg(hex_a(tokens::LILAC, if current { 23 } else { 8 }))
+                .when(narrow, |d| d.w_full().items_start().flex_none())
+                .when(!narrow, |d| d.flex_1().flex_col().min_h(px(200.)))
+                .child(head);
+            let mut cards = column().when(narrow, |d| d.flex_1());
+            for s in slots {
+                cards = cards.child(self.post_tile(s, zone, !narrow, cx));
+            }
+            if date >= today {
+                cards = cards.child(
+                    icon_action(
+                        SharedString::from(format!("add-{date}")),
+                        "plus",
+                        "Add upload for this day",
+                    )
+                    .w_full()
+                    .bg(hex_a(tokens::TEXT, 10))
+                    .on_click(cx.listener(move |app, _, _, cx| app.open_upload(date, cx))),
+                );
+            } else if slots.is_empty() {
+                cards = cards.child(caption("—"));
+            }
+            lane = lane.child(cards);
+            board = board.child(lane);
+        }
+        board
+    }
+
+    fn month_grid(&self, days: &Days, today: Date, width: f32, cx: &mut Context<Self>) -> Div {
+        let sunday = self.settings.prefs.sunday_first;
+        let mut weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        if sunday {
+            weekdays.rotate_right(1);
+        }
+        let mut grid = column().gap_1().child(
+            div()
+                .flex()
+                .gap_1()
+                .children(weekdays.map(|name| div().flex_1().text_center().child(caption(name)))),
+        );
+        let Some(first) = days.keys().next().copied() else {
+            return grid;
+        };
+        let mut start = planner::week_start(first, sunday);
+        for _ in 0..6 {
+            let mut line = div().flex().flex_none().gap_1();
+            for date in om::week_days(start) {
+                let Some(slots) = days.get(&date) else {
+                    line = line.child(div().flex_1());
+                    continue;
+                };
+                let current = today == date;
+                let mut cell = div()
+                    .id(SharedString::from(format!("month-{date}")))
+                    .tab_index(0)
+                    .aria_label(format!("Open {date}, {} posts", slots.len()))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .p(px(if width < 540. { 4. } else { 8. }))
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(hex_a(tokens::LILAC, if current { 180 } else { 32 }))
+                    .bg(hex_a(
+                        tokens::LILAC,
+                        if current {
+                            40
+                        } else if slots.is_empty() {
+                            6
+                        } else {
+                            20
+                        },
+                    ))
+                    .h(px(if width < 600. { 56. } else { 80. }))
+                    .cursor_pointer()
+                    .overflow_hidden()
+                    .hover(|d| d.bg(hex_a(tokens::LILAC, 56)))
+                    .focus(|d| d.border_color(rgb(tokens::ACCENT)))
+                    .on_click(cx.listener(move |app, _, _, cx| app.focus_date(Some(date), Period::Day, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if current { tokens::PEACH } else { tokens::TEXT }))
+                            .child(date.day().to_string())
+                            .children((!slots.is_empty()).then(|| {
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(tokens::SKY_BLUE))
+                                    .child(slots.len().to_string())
+                            })),
+                    );
+                if let Some(first) = slots.first() {
+                    if width >= 600. {
+                        cell = cell.child(div().truncate().text_size(px(11.)).child(om::display_title(first)));
+                    }
+                    cell = cell.child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children(slots.iter().take(4).map(|s| light(om::state_label(&s.state).2, 5.))),
+                    );
+                }
+                line = line.child(cell);
+            }
+            grid = grid.child(line);
+            start = Period::Week.shift(start, 1);
+            if start.month() != first.month() {
+                break;
+            }
+        }
+        grid
+    }
+}

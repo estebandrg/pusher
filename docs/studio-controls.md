@@ -21,13 +21,13 @@ Use the plus beside **Chats** to start a new chat. The vector Pusher signature s
 
 Open the **gear**. Changes apply immediately across workspaces on this computer. **Reset section** restores only the current section. **Escape** closes Settings.
 
-- **Appearance** previews Rose, Iris, Lagoon and Amber lighting. Transparency affects the window and both sidebars, not their text. Blur depends on compositor support. Background light and animations can be switched off separately.
-- **Layout** sets the opening page, toolbar activity and default density. **Compact** fits more rows; **Standard** keeps regular spacing; **Expanded** gives content more room.
+- **Appearance** previews Rose, Iris, Lagoon and Amber lighting. Drag the transparency slider or use the arrow keys for 1% steps (Home: opaque, End: 48%). The window, panels, composer and glass cards change together; text stays sharp. Blur depends on compositor support. Background light and animations can be switched off separately.
+- **Layout** sets the opening page, toolbar activity and default density. **Compact** turns the chat list into numbered shortcuts, combines the composer into one row when it fits and stacks split views; **Standard** keeps regular spacing; **Expanded** gives content more room.
 - **Chat** adjusts the conversation and composer independently. Turn off the opening animation to skip the intro. Turn off **Enter to send** to type multiple lines and send with **Ctrl+Enter** or **Cmd+Enter**.
-- **Sidebars** controls the chat list, navigation rail, library, timestamps and recent videos. Search in **Chats** filters conversations by title. The list/gallery button in the library also updates its density.
+- **Sidebars** docks Chats, navigation and media independently on either side. Hover over a numbered chat to see its title. Open **Find chats** for search, rename and delete. You can disable title previews, adaptive collapse, timestamps or recent videos. The list/gallery button in the library also updates its density.
 - **Studio** overrides the density of Flow, Models, Calendar, Posts, Metrics, Accounts and Decisions. Choose **Default** in any area to follow Layout again.
 
-The window can temporarily stack panes or switch the weekly calendar to an agenda without replacing your saved choices. Settings use the existing `appearance.conf` and a separate `desktop.json` in the app data directory.
+The window can temporarily stack panes or turn the weekly board into rows without replacing your saved choices. Settings use the existing `appearance.conf` and a separate `desktop.json` in the app data directory.
 
 ## Plan a channel upload
 
@@ -49,7 +49,14 @@ Write what you want in the chat, for example “post both approved variants tomo
 
 ## Calendar and Posts
 
-**Calendar** shows the week in your local time, per account. Slots that passed while Pusher was not running appear at the top as **missed**, with three choices: run now, reschedule, or discard. A missed slot is never rendered or posted by itself. **Posts** lists rendered and published videos with a frame from each one and its publishing status.
+Choose **Today** for the local timeline, **Week** for a seven-day board or **Month** for a grid. Select a day to open its timeline, or choose **Agenda** to list posts across the range. Use the arrows to move by one day, week or month.
+
+- **Add upload** opens the scheduler. Choose an approved video, check the destination account and local date and time, then select **Schedule**. In the weekly board, **+** starts from that date. If the chosen day has passed, check the suggested future date before saving.
+- Scheduling alone prepares a video for manual publishing. To post automatically, turn on **Publish automatically at this time**, review the audience and caption, then confirm for this video.
+- Filter by platform, then select an account. Select the account again to clear it. **Unknown** includes missing or ambiguous account matches. **Cancelled** includes cancelled slots.
+- Open a post for details. **Review oldest** takes you to a missed upload even outside the date range. Run it now, reschedule it or discard it. Missed slots never run automatically.
+
+In **Settings → Studio**, choose Sunday or Monday as the start of the week, switch to Agenda, or hide video previews and account filters. **Posts** shows rendered and published videos with their status. Compact mode omits thumbnails.
 
 ## Publishing on schedule
 

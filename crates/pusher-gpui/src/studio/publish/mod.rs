@@ -4,7 +4,7 @@
 //! An account whose `readiness` says it cannot publish never opens the panel: it shows what is missing.
 
 use super::*;
-use crate::flow_model::*;
+mod calendar;
 
 fn caption(text: &str) -> Div {
     div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(muted(0.55)).child(text.to_uppercase())
@@ -50,6 +50,8 @@ impl PusherApp {
     /// A plain command whose reply only needs a reload and a message.
     fn pub_call(&mut self, name: &'static str, body: Value, what: &'static str, after: impl FnOnce(&mut Self) + 'static, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let calendar_time = (self.page == Page::Calendar && name == "variant.schedule")
+            .then(|| body["at"].as_i64()).flatten();
         self.studio.message = Some((Tone::Info, format!("{what}…")));
         cx.spawn(async move |this, cx| {
             let reply = cx.background_executor().spawn(async move { client.call(name, &body, SHORT) }).await;
@@ -58,6 +60,9 @@ impl PusherApp {
                     Ok(_) => {
                         app.studio.message = Some((Tone::Good, format!("{what}: done.")));
                         after(app);
+                        if let Some(at) = calendar_time {
+                            app.calendar_scheduled(at, cx);
+                        }
                         app.studio_reload(cx);
                     }
                     Err(e) => app.studio.message = Some((Tone::Bad, format!("{what} failed: {e}"))),
@@ -263,33 +268,7 @@ impl PusherApp {
                 cx.notify();
             })));
             if open {
-                let accounts: Vec<_> = s.accounts.iter().map(|a| {
-                    let aid = a.id;
-                    let suffix = if a.auth_state != "linked" { " · not linked" } else if a.cannot_publish() { " · cannot publish yet" } else { "" };
-                    chip_button(SharedString::from(format!("sched-acc-{id}-{aid}")), format!("{} · {}{suffix}", a.handle, a.network_label()), s.sched_account == Some(aid), tokens::MINT)
-                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                            app.studio.sched_account = Some(aid);
-                            if app.studio.sched_auto { app.load_creator(aid, cx); }
-                            cx.notify();
-                        }))
-                }).collect();
-                let vv = v.clone();
-                let vn = v.clone();
-                let example = example_slot_now();
-                out = out.child(div().flex().flex_col().gap(px(8.0)).p(px(10.0)).rounded_md().bg(rgb(tokens::PANEL))
-                    .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher renders the video ahead of time and keeps it ready. Unless you turn on automatic posting below, it never posts by itself: you publish it from here when it is ready."))
-                    .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Account")).children(accounts))
-                    .children(s.accounts.is_empty().then(|| note(Tone::Bad, "Add an account in Accounts first.")))
-                    .children(s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a)).filter(|a| a.cannot_publish()).map(|a| {
-                        note(Tone::Info, &format!("{} cannot publish to {} yet ({}). You can still schedule it and post by hand once it is ready.", a.handle, a.network_label(), a.missing_messages().first().cloned().unwrap_or_default()))
-                    }))
-                    .child(div().flex().flex_wrap().gap(px(10.0))
-                        .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, &example.0, false, cx)))
-                        .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, &example.1, false, cx))))
-                    .child(self.auto_publish_choice(v, cx))
-                    .child(div().flex().flex_wrap().gap(px(8.0))
-                        .child(button(SharedString::from(format!("sched-go-{id}")), "Schedule", true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vv, false, cx))))
-                        .child(button(SharedString::from(format!("sched-now-{id}")), "Render now", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vn, true, cx))))));
+                out = out.child(self.schedule_form(v, cx));
             }
         }
 
@@ -313,6 +292,38 @@ impl PusherApp {
             out = out.child(self.publish_panel(v, cx));
         }
         any.then_some(out)
+    }
+
+    fn schedule_form(&self, v: &VariantView, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let id = v.id;
+        let accounts: Vec<_> = s.accounts.iter().map(|a| {
+            let aid = a.id;
+            let suffix = if a.auth_state != "linked" { " · not linked" } else if a.cannot_publish() { " · cannot publish yet" } else { "" };
+            chip_button(SharedString::from(format!("sched-acc-{id}-{aid}")), format!("{} · {}{suffix}", a.handle, a.network_label()), s.sched_account == Some(aid), tokens::MINT)
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    app.studio.sched_account = Some(aid);
+                    if app.studio.sched_auto { app.load_creator(aid, cx); }
+                    cx.notify();
+                }))
+        }).collect();
+        let vv = v.clone();
+        let vn = v.clone();
+        let example = example_slot_now();
+        div().flex().flex_col().gap(px(8.0)).p(px(10.0)).rounded_md().bg(ui::card_wash(0x20182c,0x101020))
+            .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher renders the video ahead of time and keeps it ready. Unless you turn on automatic posting below, it never posts by itself: you publish it from here when it is ready."))
+            .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(caption("Account")).children(accounts))
+            .children(s.accounts.is_empty().then(|| note(Tone::Bad, "Add an account in Accounts first.")))
+            .children(s.sched_account.and_then(|a| s.accounts.iter().find(|x| x.id == a)).filter(|a| a.cannot_publish()).map(|a| {
+                note(Tone::Info, &format!("{} cannot publish to {} yet ({}). You can still schedule it and post by hand once it is ready.", a.handle, a.network_label(), a.missing_messages().first().cloned().unwrap_or_default()))
+            }))
+            .child(div().flex().flex_wrap().gap(px(10.0))
+                .child(div().w(px(150.0)).child(self.studio_field(Field::SchedDate, "sched-date".into(), "Date (your time)", &s.sched_date, &example.0, false, cx)))
+                .child(div().w(px(110.0)).child(self.studio_field(Field::SchedTime, "sched-time".into(), "Time", &s.sched_time, &example.1, false, cx))))
+            .child(self.auto_publish_choice(v, cx))
+            .child(div().flex().flex_wrap().gap(px(8.0))
+                .child(button(SharedString::from(format!("sched-go-{id}")), "Schedule", true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vv, false, cx))))
+                .when(self.page != Page::Calendar, |d| d.child(button(SharedString::from(format!("sched-now-{id}")), "Render now", false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.variant_schedule(&vn, true, cx))))))
     }
 
     /// Opt-in: post automatically at the scheduled time, with choices made now.

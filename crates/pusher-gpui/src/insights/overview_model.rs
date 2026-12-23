@@ -235,7 +235,7 @@ pub fn posts(slots: &[OvSlot]) -> Vec<&OvSlot> {
 
 // -------------------------------------------------------------------- week --
 
-fn local_date(at: i64, tz: &TimeZone) -> Option<Date> {
+pub(crate) fn local_date(at: i64, tz: &TimeZone) -> Option<Date> {
     Timestamp::from_second(at)
         .ok()
         .map(|t| t.to_zoned(tz.clone()).date())

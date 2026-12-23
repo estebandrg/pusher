@@ -67,7 +67,7 @@ impl PusherApp {
         .detach();
     }
 
-    fn post_picture(&self, s: &OvSlot) -> AnyElement {
+    pub(super) fn post_picture(&self, s: &OvSlot) -> AnyElement {
         let placeholder = |text: &str| -> AnyElement {
             div()
                 .flex()

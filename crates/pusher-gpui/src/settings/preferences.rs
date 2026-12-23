@@ -194,6 +194,10 @@ pub(crate) struct Preferences {
     pub nav_right: bool,
     pub auto_rail: bool,
     pub rail_titles: bool,
+    pub account_filters: bool,
+    pub calendar_previews: bool,
+    pub calendar_agenda: bool,
+    pub sunday_first: bool,
 }
 
 impl Default for Preferences {
@@ -214,6 +218,10 @@ impl Default for Preferences {
             nav_right: true,
             auto_rail: true,
             rail_titles: true,
+            account_filters: true,
+            calendar_previews: true,
+            calendar_agenda: false,
+            sunday_first: false,
         }
     }
 }
@@ -259,7 +267,12 @@ impl Preferences {
 
                 self.timestamps = base.timestamps;
             }
-            Section::Studio => {}
+            Section::Studio => {
+                self.sunday_first = base.sunday_first;
+                self.calendar_agenda = base.calendar_agenda;
+                self.calendar_previews = base.calendar_previews;
+                self.account_filters = base.account_filters;
+            }
         }
     }
     pub fn encode(self) -> String {
@@ -271,7 +284,13 @@ impl Preferences {
         }
         json!({"global":self.global.label(),"areas":areas,"home":self.home.label(),
             "intro":self.intro,"background":self.background,"atmosphere":self.atmosphere.label(),"send_enter":self.send_enter,
-            "recent":self.recent,"timestamps":self.timestamps,"activity":self.activity,"chats_right":self.chats_right,"media_right":self.media_right,"nav_right":self.nav_right,"auto_rail":self.auto_rail,"rail_titles":self.rail_titles})
+            "recent":self.recent,"timestamps":self.timestamps,"activity":self.activity,
+            "chats_right":self.chats_right,"media_right":self.media_right,
+            "nav_right":self.nav_right,"auto_rail":self.auto_rail,"rail_titles":self.rail_titles,
+            "account_filters":self.account_filters,
+            "calendar_previews":self.calendar_previews,
+            "calendar_agenda":self.calendar_agenda,
+            "sunday_first":self.sunday_first})
         .to_string()
     }
     fn decode(raw: &str) -> Self {
@@ -303,6 +322,10 @@ impl Preferences {
             ("nav_right", &mut p.nav_right),
             ("auto_rail", &mut p.auto_rail),
             ("rail_titles", &mut p.rail_titles),
+            ("account_filters", &mut p.account_filters),
+            ("calendar_previews", &mut p.calendar_previews),
+            ("calendar_agenda", &mut p.calendar_agenda),
+            ("sunday_first", &mut p.sunday_first),
         ] {
             if let Some(v) = data[key].as_bool() {
                 *target = v;
@@ -427,4 +450,25 @@ fn docking_round_trips_and_resets_independently() {
     assert_eq!(Preferences::decode(&p.encode()), p);
     p.reset(Section::Panels);
     assert_eq!(p, Preferences::default());
+}
+
+#[test]
+fn calendar_choices_survive_reopening_and_studio_reset_only_resets_studio() {
+    let mut p = Preferences {
+        chats_right: true,
+        sunday_first: true,
+        calendar_agenda: true,
+        calendar_previews: false,
+        account_filters: false,
+        ..Default::default()
+    };
+    assert_eq!(Preferences::decode(&p.encode()), p);
+    p.reset(Section::Studio);
+    assert_eq!(
+        p,
+        Preferences {
+            chats_right: true,
+            ..Default::default()
+        }
+    );
 }

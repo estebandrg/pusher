@@ -667,6 +667,41 @@ impl PusherApp {
                         cx,
                     )),
             ),
+            Section::Studio => content.child(
+                group()
+                    .child(title("Calendar"))
+                    .child(switch(
+                        "Sunday first",
+                        "Start both the weekly board and month grid on Sunday.",
+                        p.sunday_first,
+                        |p, _| p.sunday_first = !p.sunday_first,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Agenda view",
+                        "Show scheduled posts as a list for every date range.",
+                        p.calendar_agenda,
+                        |p, _| p.calendar_agenda = !p.calendar_agenda,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Video previews",
+                        "Show available thumbnails outside Compact mode.",
+                        p.calendar_previews,
+                        |p, _| p.calendar_previews = !p.calendar_previews,
+                        cx,
+                    ))
+                    .child(line())
+                    .child(switch(
+                        "Account filters",
+                        "Show account selectors below the platform filters.",
+                        p.account_filters,
+                        |p, _| p.account_filters = !p.account_filters,
+                        cx,
+                    )),
+            ),
             _ => content,
         }
     }

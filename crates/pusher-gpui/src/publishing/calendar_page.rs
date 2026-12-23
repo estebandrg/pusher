@@ -1,6 +1,6 @@
-//! The Calendar page: the week's real slots from the daemon (`slots.overview`),
-//! the missed-slot decisions (run now, reschedule, discard) and the shared
-//! overview state that the Posts page reads too.
+//! Calendar and the live publishing overview shared with Posts.
+mod planner;
+mod orbit;
 
 use crate::decisions::{button, icon_action};
 use crate::flow_model::{
@@ -47,9 +47,7 @@ pub(crate) struct Overview {
     pub loaded: bool,
     tried_at: Option<Instant>,
     pub slots: Vec<OvSlot>,
-    week: i32,
-    account: Option<String>,
-    show_cancelled: bool,
+    planner: planner::Planner,
     selected: Option<i64>,
     live_publish: HashMap<i64, OvPublish>,
     resched: Option<i64>,
@@ -70,9 +68,7 @@ impl Overview {
             loaded: false,
             tried_at: None,
             slots: vec![],
-            week: 0,
-            account: None,
-            show_cancelled: false,
+            planner: planner::Planner::default(),
             selected: None,
             live_publish: HashMap::new(),
             resched: None,
@@ -127,6 +123,11 @@ impl PusherApp {
     // ------------------------------------------------------------- loading --
 
     pub(crate) fn overview_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Calendar {
+            self.calendar_load_studio(false, cx);
+        } else if self.overview.planner.adding {
+            self.close_calendar_upload();
+        }
         if !matches!(page, Page::Calendar | Page::Posts) {
             return;
         }
@@ -591,360 +592,9 @@ impl PusherApp {
         )
     }
 
-    pub(crate) fn calendar_view(&self, _f: &Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
-        let o = &self.overview;
-        let zone = tz();
-        let now = now_secs();
-        let monday = om::week_start(now, o.week, &zone);
-        let density = self.settings.density(crate::Area::Calendar);
-        let agenda = density.agenda(width);
-        let header = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(ui::page_title("calendar", "Calendar"))
-            .child(icon_action("cal-prev", "chevron-left", "Previous week").on_click(cx.listener(
-                |app, _: &ClickEvent, _, cx| {
-                    app.overview.week -= 1;
-                    cx.notify();
-                },
-            )))
-            .child(button("cal-today", "Today", false).on_click(cx.listener(
-                |app, _: &ClickEvent, _, cx| {
-                    app.overview.week = 0;
-                    cx.notify();
-                },
-            )))
-            .child(icon_action("cal-next", "chevron-right", "Next week").on_click(cx.listener(
-                |app, _: &ClickEvent, _, cx| {
-                    app.overview.week += 1;
-                    cx.notify();
-                },
-            )))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(13.0))
-                    .text_color(muted(0.85))
-                    .child(om::week_range_label(monday)),
-            )
-            .child(div().flex_1())
-            .child(
-                chip_button(
-                    "cal-cancelled".into(),
-                    "Show cancelled".into(),
-                    o.show_cancelled,
-                    tokens::ACCENT,
-                )
-                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    app.overview.show_cancelled = !app.overview.show_cancelled;
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_action("cal-refresh", "refresh-cw", "Refresh calendar")
-                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx))),
-            );
-
-        let body = self
-            .overview_gate("The calendar and its posts", cx)
-            .unwrap_or_else(|| self.calendar_body(&zone, now, monday, agenda, cx));
-        div()
-            .id("calendar-page")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .p(px(density.padding()))
-            .gap(px(density.gap()))
-            .child(header)
-            .children(
-                o.message
-                    .clone()
-                    .map(|(t, m)| div().flex_none().child(note(t, &m))),
-            )
-            .child(body)
-            .into_any_element()
-    }
-
-    fn calendar_body(
-        &self,
-        zone: &TimeZone,
-        now: i64,
-        monday: jiff::civil::Date,
-        agenda: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let density = self.settings.density(crate::Area::Calendar);
-        let o = &self.overview;
-        let accounts = om::accounts_of(&o.slots);
-        let mut filters = vec![
-            chip_button(
-                "cal-acc-all".into(),
-                "All accounts".into(),
-                o.account.is_none(),
-                tokens::ACCENT,
-            )
-            .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                app.overview.account = None;
-                cx.notify();
-            })),
-        ];
-        for (i, a) in accounts.iter().enumerate() {
-            let pick = a.clone();
-            let on = o
-                .account
-                .as_deref()
-                .is_some_and(|x| x.eq_ignore_ascii_case(a));
-            filters.push(
-                chip_button(
-                    SharedString::from(format!("cal-acc-{i}")),
-                    a.clone(),
-                    on,
-                    om::account_hue(a),
-                )
-                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                    app.overview.account = Some(pick.clone());
-                    cx.notify();
-                })),
-            );
-        }
-
-        let banner = self.missed_banner(zone, cx);
-
-        let account = o.account.as_deref();
-        let days = om::bucket_week(&o.slots, monday, zone, |s| {
-            om::is_visible(s, o.show_cancelled, account)
-        });
-        let week_total: usize = days.iter().map(Vec::len).sum();
-        let columns: Vec<_> = om::week_days(monday)
-            .into_iter()
-            .zip(days)
-            .map(|(date, idx)| {
-                let today = om::is_today(date, now, zone);
-                let (name, num) = om::day_head(date);
-                let head = div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(5.0))
-                    .py(px(4.0))
-                    .rounded_md()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(hex_a(tokens::ACCENT, if today { 0x16 } else { 0x00 }))
-                    .text_color(if today { rgb(tokens::ACCENT) } else { muted(0.75) })
-                    .child(name)
-                    .child(div().flex().items_center().justify_center()
-                        .size(px(22.0)).rounded_full()
-                        .bg(hex_a(tokens::ACCENT, if today { 0xff } else { 0x00 }))
-                        .text_color(rgb(if today { tokens::BG } else { tokens::TEXT }))
-                        .child(num));
-                let entries: Vec<_> = idx
-                    .iter()
-                    .map(|&i| self.slot_entry(&o.slots[i], zone, cx))
-                    .collect();
-                div()
-                    .flex()
-                    .flex_col()
-                    .when(agenda, |d| d.flex_none().w_full())
-                    .when(!agenda, |d| d.flex_1())
-                    .min_w_0()
-                    .gap(px(density.pick(3.,5.,9.)))
-                    .child(head.when(agenda, |d| d.justify_start().px_2()
-                        .child(div().flex_1()).child(caption(&format!("{} posts",entries.len())))))
-                    .children(entries)
-            })
-            .collect();
-
-        let empty = if o.slots.is_empty() {
-            Some((
-                "No posts yet",
-                "Ask the agent in Chat to create and schedule a video, or schedule a variant from Flow.",
-            ))
-        } else if week_total == 0 {
-            Some((
-                "Nothing this week",
-                "No posts on these days for the chosen account. Use the arrows to look at other weeks.",
-            ))
-        } else {
-            None
-        };
-        let details = o
-            .selected
-            .and_then(|id| o.slots.iter().find(|s| s.id == id))
-            .map(|s| self.slot_details(s, zone, cx));
-
-        div()
-            .id("cal-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(10.0))
-            .overflow_y_scroll()
-            .children(banner)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(caption("Account"))
-                    .children(filters),
-            )
-            .child(div().flex().flex_none().items_start().gap(px(density.pick(4.,6.,10.)))
-                .when(agenda, |d| d.flex_col()).children(columns))
-            .children(empty.map(|(t, h)| ui::empty_state("calendar", t, h)))
-            .children(details)
-            .into_any_element()
-    }
-
-    fn slot_entry(&self, s: &OvSlot, zone: &TimeZone, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (_, icon, state_hue) = om::state_label(&s.state);
-        let hue = om::account_hue(&s.account);
-        let id = s.id;
-        let selected = self.overview.selected == Some(id);
-        let cancelled = om::kind(&s.state) == Kind::Cancelled;
-        div()
-            .id(SharedString::from(format!("slot-{id}")))
-            .flex()
-            .gap(px(6.0))
-            .px(px(6.0))
-            .py(px(self.settings.density(crate::Area::Calendar).pick(3.,5.,10.)))
-            .rounded_md()
-            .border_1()
-            .border_color(if selected {
-                rgb(tokens::ACCENT)
-            } else {
-                hex_a(tokens::TEXT, 0x1a)
-            })
-            .bg(hex_a(hue, 0x14))
-            .cursor_pointer()
-            .opacity(if cancelled { 0.55 } else { 1.0 })
-            .hover(|st| st.bg(hex_a(tokens::ACCENT, 0x1c)))
-            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.select_slot(id, cx)))
-            .child(div().flex_none().w(px(3.0)).rounded_full().bg(rgb(hue)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(om::local_hm(s.at, zone)),
-                            )
-                            .child(if om::kind(&s.state) == Kind::Creating {
-                                ui::spinner(12.0, rgb(state_hue)).into_any_element()
-                            } else {
-                                ui::icon(icon, 12.0, rgb(state_hue)).into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .truncate()
-                            .child(om::display_title(s)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .truncate()
-                            .text_color(rgb(hue))
-                            .child(s.account.clone()),
-                    ),
-            )
-    }
-
-    fn missed_banner(&self, zone: &TimeZone, cx: &mut Context<Self>) -> Option<Div> {
-        let missed = om::missed(&self.overview.slots);
-        if missed.is_empty() {
-            return None;
-        }
-        let items: Vec<_> = missed
-            .iter()
-            .map(|s| {
-                let hue = om::account_hue(&s.account);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(8.0))
-                    .rounded_md()
-                    .bg(hex_a(tokens::BG, 0x90))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(om::display_title(s)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(hue))
-                                    .child(s.account.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(muted(0.65))
-                                    .child(format!("was due {}", fmt_local(s.at, zone))),
-                            ),
-                    )
-                    .children(
-                        s.reason
-                            .clone()
-                            .map(|r| div().text_size(px(11.5)).text_color(muted(0.6)).child(r)),
-                    )
-                    .child(self.decision_row(s, true, cx))
-            })
-            .collect();
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(8.0))
-                .p(px(10.0))
-                .rounded_md()
-                .border_1()
-                .border_color(hex_a(tokens::WARN, 0x88))
-                .bg(hex_a(tokens::WARN, 0x14))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(ui::icon("triangle-alert", 16.0, rgb(tokens::WARN)))
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(format!("{} missed post{}", missed.len(), if missed.len() == 1 { "" } else { "s" }))),
-                )
-                .child(div().text_size(px(12.0)).text_color(muted(0.7)).child("Pusher was offline. Nothing was posted. Choose what to do with each post."))
-                .children(items),
-        )
-    }
-
     /// Run now / Reschedule / Discard for a slot that did not run. The date and
-    /// time fields live in one place only: `with_fields` says whether this is it.
-    fn decision_row(&self, s: &OvSlot, with_fields: bool, cx: &mut Context<Self>) -> Div {
+    /// time fields are scoped to the selected post.
+    fn decision_row(&self, s: &OvSlot, cx: &mut Context<Self>) -> Div {
         let id = s.id;
         let o = &self.overview;
         let open = o.resched == Some(id);
@@ -979,7 +629,7 @@ impl PusherApp {
                     ),
                 ),
         );
-        if open && with_fields {
+        if open {
             let example = example_slot_now();
             out = out.child(
                 div()
@@ -1062,7 +712,7 @@ impl PusherApp {
         };
         let can_cancel = matches!(kind, Kind::Planned | Kind::Ready | Kind::SentToInbox);
         let can_turn_off = s.auto_publish.is_some() && matches!(kind, Kind::Planned | Kind::Ready);
-        let decide = matches!(kind, Kind::Failed);
+        let decide = matches!(kind, Kind::Failed | Kind::Missed);
         let mut actions = div().flex().flex_wrap().gap(px(8.0));
         if can_turn_off {
             actions = actions.child(
@@ -1131,42 +781,7 @@ impl PusherApp {
             .child(row("Auto-publish", auto))
             .child(row("Publishing", publishing))
             .child(crate::metrics::numbers(&s.metrics))
-            .children(decide.then(|| self.decision_row(s, false, cx)))
-            .children((decide && self.overview.resched == Some(id)).then(|| {
-                let o = &self.overview;
-                let example = example_slot_now();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap(px(10.0))
-                    .child(div().w(px(150.0)).child(self.ov_field(
-                        OvField::Date,
-                        "resched-date",
-                        "Date (your time)",
-                        &o.date,
-                        &example.0,
-                        cx,
-                    )))
-                    .child(div().w(px(110.0)).child(self.ov_field(
-                        OvField::Time,
-                        "resched-time",
-                        "Time",
-                        &o.time,
-                        &example.1,
-                        cx,
-                    )))
-                    .child(
-                        button(
-                            SharedString::from(format!("resched-go-{id}")),
-                            "Reschedule",
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |app, _: &ClickEvent, _, cx| app.slot_reschedule(id, cx),
-                        )),
-                    )
-            }))
+            .children(decide.then(|| self.decision_row(s, cx)))
             .child(actions)
     }
 }
