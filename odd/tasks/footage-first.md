@@ -7,8 +7,8 @@ S2 "Pedi un edit de mike mentzer posando y me lo hizo todo en animaciones." — 
 S3 "Análisis y selección de fragmentos relevantes." "Cortes sincronizados con música." Inspect local video, select useful segments and time real clips against detected transients. Test with synthetic media.
 S4 "cuando deberia haber decididio descargar videos de internet de youtube para hacerlo." — "Búsqueda y descarga de material autorizado de YouTube." Test opt-in, approval, constrained public source, import and follow-up via fixtures.
 ## Tasks
-T1 S1 inline active · chat selector, persistence and request
-T2 S2,S3 inline pending · source policy, analysis and beat-aware edit
+T1 S1 inline verified c9d46ee · chat selector, persistence and request
+T2 S2,S3 inline active · source policy, analysis and beat-aware edit
 T3 S4 inline pending · optional anonymous YouTube search and authorized import
 T4 S1-S4 inline pending · offline integration and release checks
 ## Log
@@ -16,3 +16,4 @@ L1 Parece que la unica manera que conoce para generar un video es creando un htm
 L2 Deberia haber una opcion en el chat que especifique que trabaje creando representando todo en motions? de esa manera le ahorraria decidir como carajos debe entregar las cosas.
 L3 dale
 L4 Confirmed job 21 searched the media and scene libraries, then rendered five inline SVGs and zero video elements. Local yt-dlp present but not exposed. Baseline 1c4f8e8 with 19 modified files plus one untracked file.
+L5 T1 c9d46ee. RED parser accepted invalid source values; GREEN 4 focused tests, including per-chat reload and legacy history. Risk: item 1 (optional history field); RDD off.

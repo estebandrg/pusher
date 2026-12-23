@@ -71,3 +71,9 @@ Choose **Settings → Studio → Music engine**. Procedural stays the default; t
 **Settings → Studio → External catalogs** starts in **Cache only**. Ask chat for a transition or title: it can search the HyperFrames manifests in `~/.cache/hyperframes/registry` by name, tags and description. **Allow online lookup** enables the public GitHub index and HTML references, and sends sound search terms to Openverse. Only use public keywords. Reference markup is data, never installed or executed by the catalog.
 
 For stock sound, ask for a Freesound preview via Openverse. Confirm the import in chat. Pusher checks the ID and license again, converts up to 60 seconds to WAV and saves a `.wav.credit.json` sidecar. Keep it with the WAV when moving or renaming files. Include title, creator, source, license link and changes when publishing CC BY audio. Check the original license before use.
+
+### Edit a real performance
+
+Put the authorized clip in Media. In chat, choose **Footage** and specify the subject, duration and soundtrack. For example: “Cut seven seconds of the posing routine from my stage clip. Dark grade, bass-heavy music.” For a graphic overlay choose **Hybrid** instead. A missing shot is not permission to draw the person.
+
+Pusher samples brightness, contrast and motion. Those cues help avoid pauses, black frames and abrupt transitions; they cannot verify a person's identity or the meaning of a gesture. Identify the right source and give exact in-points when they matter. For multi-shot edits Pusher snaps nearby cuts to measured musical attacks, otherwise it keeps even spacing.

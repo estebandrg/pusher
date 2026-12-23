@@ -114,12 +114,12 @@ pub(super) fn resolve(ctx: &Ctx, args: &Value) -> Result<Value, String> {
     flow::only(
         args.as_object().unwrap(),
         &[
-            "revision", "scene", "changes", "title", "audio", "assets", "css",
+            "revision", "scene", "changes", "title", "audio", "assets", "css", "footage", "grade",
         ],
     )?;
     let mut source = read(ctx, id)?["source"].take();
     source["parent"] = json!(id);
-    for k in ["title", "audio", "assets", "css"] {
+    for k in ["title", "audio", "assets", "css", "footage", "grade"] {
         if let Some(v) = args.get(k) {
             source[k] = v.clone();
         }

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod direction;
+pub(crate) mod footage;
 mod scenes;
 mod revisions;
 mod review;
@@ -389,7 +390,9 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     let (width,height) = profile.dimensions();
     let quality = match profile.get("quality") { "fast" => Quality::Draft, "cinematic" => Quality::Delivery, _ => Quality::Looks };
     let original = a;
-    let compiled = scenes::compile(a, None)?;
+    let mut compiled = scenes::compile(a, None)?;
+    let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).map(|d| d.0).unwrap_or_default();
+    let takes = footage::plan(ctx, &mut compiled, &library)?;
     let a = &compiled;
     let n = turn.attempts;
     let title = arg_str(a, "title")?.trim().to_owned();
@@ -409,7 +412,6 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
         return Err("html, css and script are limited to 60000 characters each.".into());
     }
     // Library files and the audio plan: every path is checked (and a voice made) before anything is written.
-    let library = crate::still::workspace_dirs(&ctx.store, ctx.ws).map(|d| d.0).unwrap_or_default();
     for code in [html, css, script] {
         crate::still::check_page_references(code, &library).map_err(|_| {
             "The page names a local file (file:, an absolute path or ..). A video reads only the library files listed in `assets` (as assets/<name>), data: and https addresses.".to_owned()
@@ -424,6 +426,9 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
         timed = Value::Null;
         (html, css, script)
     };
+    let (mut picture, cuts) = footage::compose_cuts(&takes, &library, &prep, original.get("grade"))?;
+    picture.push_str(html);
+    let html = picture.as_str();
     let names: Vec<String> = prep.copy.iter().map(|(n, _)| n.clone()).collect();
     crate::agent_video::check_asset_names(&[html, css, script], &names)?;
     let final_duration = prep.duration;
@@ -431,6 +436,8 @@ fn create_video(ctx: &Ctx, step: i64, a: &Value, turn: &mut crate::agent_video::
     let output = ctx.renders_dir.join(format!("agent-{}-{n}.mp4", ctx.job));
     let mut data = json!({"title": title, "duration": final_duration, "project_dir": dir, "output": output, "render_job": null,
                           "render_state": "checking", "render_error": null});
+    if !cuts.is_empty() { data["cuts"] = json!(cuts); }
+    data["visual_mode"] = json!(ctx.visual_mode.key());
     if !timed.is_null() { data["storyboard"] = timed["storyboard"].clone(); }
     data["canvas"] = json!({"width":width,"height":height,"fps":profile.get("fps"),"quality":profile.get("quality")});
     if final_duration != duration {
@@ -887,6 +894,7 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
     let brief = direction::brief(ctx, &profile);
     let visual_mode = ctx.visual_mode.key();
+    let source_rule = footage::instruction(ctx);
     let storyboard = profile.get("storyboard");
     let catalogs = profile.get("catalogs");
     let music = match profile.get("music") {
@@ -923,9 +931,13 @@ and say so.\n\n",
     };
     Ok(format!(
         "You are Pusher's agent. Pusher is a tool that makes short vertical videos and posts them on TikTok and other networks. \
-You DO things with tools; you never just talk about doing them, and you NEVER refuse, never say you cannot, and never answer that there is \
-nothing to do. If something the owner asks for is missing (no accounts, no templates, no variants, no media), create it or do the closest useful \
-thing with your tools, and say plainly in your reply what you did and what is still missing. Always reply in the owner's language. Use Markdown inside the JSON reply string, without wrapping the JSON in code fences.\n\n\
+Act through tools. Never fabricate missing inputs or substitute another deliverable. If blocked, ask for the specific missing material or approval. \
+VIDEO SOURCE • {visual_mode}: {source_rule} This source contract outranks style and creative freedom. First inspect attachments and library.list. \
+Use footage.analyze on a relevant library video. It ranks readable, active moments, NOT identity; establish relevance from the owner's selection or reliable source context. \
+For real clips call create_video {{title, duration, footage:[{{file: library video path, in?: source seconds}}], grade?: natural|dark|mono, audio?, html?, css?, script?}}. \
+1–16 ordered cuts divide the duration, snap to detected music beats and fill the canvas. Source sound is muted; supply audio.music when requested. Omit in for automatic selection. \
+Do not create video tags manually for these cuts. Footage mode: omit html/css/script/scenes entirely. Hybrid: add transparent graphic overlays in html or scenes above the clips. \
+Always reply in the owner's language. Use Markdown inside the JSON reply string, without wrapping the JSON in code fences.\n\n\
 Answer with JSON {{\"reply\": string, \"actions\": [{{\"tool\": string, \"args\": object}}]}}. The daemon runs your actions in order, shows each to the owner as a live \
 card, then calls you again with their results. When all the work is done, answer with \"actions\": [] and a final \"reply\" that says what was done and what is still missing, by name. The owner already sees every video, template and schedule as a card with live progress, so never \
 write file paths or numeric ids, and never say a render is queued or where its file will be (the card shows the state); say the video is being rendered. A round without actions ends the run. If an action failed, read its reason and fix it in the next round. Keep the reply short.\n\
@@ -1094,6 +1106,9 @@ fn run_loop(ctx: &Ctx) {
                     }
                     Err(f) => {
                         ctx.update(step, "failed", Some(&f.msg), f.data);
+                        if tool == "create_video" && f.msg == footage::MISSING {
+                            return Ok("Real footage is missing. Attach a matching video or authorize a source before rendering. No illustrated substitute was made.".into());
+                        }
                         let repair = if videos.failed.as_ref().is_some_and(|(id, _)| *id == step) {
                             format!("repair_step={step}. ")
                         } else { String::new() };

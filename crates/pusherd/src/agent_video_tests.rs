@@ -521,3 +521,80 @@ fn economical_finish_only_skips_the_summary_for_a_verified_file() {
         assert_eq!(get(&w.s,c.job).unwrap()["reply"], if duration == 2.0 { "Listo." } else { "Revisar" });
     }
 }
+
+#[test]
+fn footage_policy_refuses_an_illustrated_substitute_before_render() {
+    let w = world("actual-footage");
+    for (mode, message) in [
+        (VisualMode::Auto, "Creame un video de 7 segundos de mike mentzer posando. edit oara tiktok, efectos oscuros musica grave."),
+        (VisualMode::Footage, "Seven seconds, dark edit"),
+        (VisualMode::Hybrid, "Seven seconds with overlay"),
+    ] {
+        let runner = Script::new(vec![act("Creating", vec![("create_video", circle())]), act("Done", vec![])]);
+        let mut c = ctx(&w.s, runner, &w.base, ok_check());
+        c.visual_mode = mode;
+        c.message = message.into();
+        run(&c);
+        let step = steps(&c).into_iter().find(|s|s["tool"]=="create_video").unwrap();
+        assert_eq!(step["status"], "failed", "{step}");
+        assert!(step["detail"].as_str().unwrap().contains("footage"));
+        nothing_rendered(&w, &c);
+    }
+}
+
+#[test]
+fn footage_policy_motion_draws_graphics_but_refuses_video_sources() {
+    for (extra, success) in [(json!({}), true), (json!({"html":"<video src='https://example.org/movie.mp4'></video>"}), false)] {
+        let w = world("motion-only");
+        let runner = Script::new(vec![act("Creating", vec![("create_video", with(circle(),extra))]), act("Done",vec![])]);
+        let mut c = ctx(&w.s,runner,&w.base,ok_check());
+        c.visual_mode = VisualMode::Motion;
+        run(&c);
+        let step = steps(&c).into_iter().find(|s|s["tool"]=="create_video").unwrap();
+        assert_eq!(step["status"] == "done", success, "{step}");
+        if !success { nothing_rendered(&w,&c); }
+    }
+}
+
+#[test]
+fn footage_policy_places_real_clips_with_measured_cuts() {
+    let w = world("footage-beats");
+    let path = w.lib.join("take.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin","-v","error","-f","lavfi","-i","testsrc2=size=128x96:rate=12:duration=4","-c:v","libx264"])
+        .arg(&path).status().unwrap();
+    assert!(made.success());
+    let mut track = wav(4);
+    track[44+7200..44+7520].fill(64);
+    put(&w,"pulse.wav",&track);
+    let spec = json!({"title":"Cut","duration":2,"footage":[{"file":"take.mp4","in":0.2},{"file":"take.mp4","in":1.5}],"audio":{"music":{"file":"pulse.wav"}}});
+    let (c, step, _) = run_video(&w,spec);
+    assert_eq!(step["status"],"done","{step}");
+    let page = index_of(&c);
+    assert_eq!(page.matches("<video ").count(),2);
+    assert!(page.contains("data-media-start=\"1.5\"") && page.contains("assets/take.mp4"));
+    assert_eq!(step["data"]["cuts"][1]["start"],0.9);
+    assert_eq!(step["data"]["cuts"][1]["duration"],1.1);
+}
+
+#[test]
+fn footage_analysis_finds_the_action_and_hybrid_adds_it_behind_graphics() {
+    let w = world("hybrid");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin","-v","error","-f","lavfi","-i","color=c=black:s=128x96:r=12:d=2","-f","lavfi","-i","testsrc2=s=128x96:r=12:d=2","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0","-c:v","libx264"])
+        .arg(w.lib.join("demo.mp4")).status().unwrap();
+    assert!(status.success());
+    let spec=with(circle(),json!({"footage":[{"file":"demo.mp4"}]}));
+    let runner=Script::new(vec![
+        act("Inspect",vec![("pusher",json!({"command":"footage.analyze","args":{"file":"demo.mp4","length":1}}))]),
+        act("Compose",vec![("create_video",spec)]),act("Done",vec![])]);
+    let mut c=ctx(&w.s,runner,&w.base,ok_check());
+    c.visual_mode=VisualMode::Hybrid;
+    run(&c);
+    let cards=steps(&c);
+    let info=&cards.iter().find(|s|s["tool"]=="pusher").unwrap()["data"]["result"];
+    assert!(info["suggested_in"][0].as_f64().unwrap()>=2.0,"{info}");
+    let page=index_of(&c);
+    assert!(page.find("<video ").unwrap()<page.find("id=\"dot\"").unwrap());
+    assert!(page.contains("data-media-start=\"2\""));
+}

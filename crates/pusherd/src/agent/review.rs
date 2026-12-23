@@ -15,7 +15,7 @@ use std::fs;
 fn samples(data: &Value, deep: bool) -> BTreeSet<u64> {
     let end = (data["duration"].as_f64().unwrap_or(1.) * 1000.).round() as u64;
     let mut times = BTreeSet::from([0, end.saturating_sub(50)]);
-    if let Some(board) = data["storyboard"].as_array() {
+    for board in [data["storyboard"].as_array(), data["cuts"].as_array()].into_iter().flatten() {
         for shot in board {
             let at = shot["start"].as_f64().unwrap_or(0.);
             let len = shot["duration"].as_f64().unwrap_or(0.);
@@ -25,7 +25,8 @@ fn samples(data: &Value, deep: bool) -> BTreeSet<u64> {
                 times.extend([cut.saturating_sub(50), cut + 50]);
             }
         }
-    } else {
+    }
+    if !data["storyboard"].is_array() && !data["cuts"].is_array() {
         let divisions = if deep { 8 } else { 2 };
         for n in 1..divisions {
             times.insert(n * end / divisions);
