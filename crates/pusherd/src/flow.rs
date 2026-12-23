@@ -1183,7 +1183,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 Ok(json!({"job": job}))
             }
             "chat.agent" => {
-                only(o, &["message", "time_zone", "history", "renders_dir", "media", "accounts", "quick_model"])?;
+                only(o, &["message", "time_zone", "history", "renders_dir", "media", "accounts", "quick_model", "visual_mode"])?;
                 let input = crate::agent::parse_input(o)?;
                 crate::agent::start(store, runner, ws, input)
             }

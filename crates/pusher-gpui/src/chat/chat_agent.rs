@@ -70,6 +70,7 @@ fn agent_error(reason: &str) -> &'static str {
 /// Everything the chat keeps about agent runs.
 #[derive(Default)]
 pub(crate) struct AgentState {
+    pub visual_picker: Option<u64>,
     pub quick_model: Option<(String, String)>,
     pub runs: HashMap<u64, AgentRun>,
     pub retrying: HashSet<(u64, i64, i64)>,
@@ -140,6 +141,7 @@ impl PusherApp {
         earlier.retain(|(user, t)| *user || !crate::is_greeting(t));
         let mut body = json!({
             "message": am::clip_message(&text),
+            "visual_mode": self.store.visual_mode(sid).key(),
             "time_zone": time_zone(),
             "history": am::history(&earlier),
         });
@@ -153,6 +155,7 @@ impl PusherApp {
         if !accounts.is_empty() {
             body["accounts"] = json!(accounts.iter().take(am::MEDIA_MAX).map(|a| json!({"id": a.id, "handle": a.handle, "network": a.network})).collect::<Vec<_>>());
         }
+        self.chat_agent.visual_picker = None;
         let run = AgentRun::new();
         let started_at = run.started;
         self.chat_agent.runs.insert(sid, run);

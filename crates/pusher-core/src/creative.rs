@@ -181,3 +181,30 @@ fn production_choices_control_budgets_and_canvas() {
     assert_eq!(p.dimensions(), (1920, 1080));
     assert!(p.set("fps", "120").is_err());
 }
+
+/// A conversation chooses its source material independently of motion intensity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VisualMode {
+    #[default]
+    Auto,
+    Footage,
+    Motion,
+    Hybrid,
+}
+
+impl VisualMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Footage, Self::Motion, Self::Hybrid];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Footage => "footage",
+            Self::Motion => "motion",
+            Self::Hybrid => "hybrid",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+}

@@ -1,5 +1,16 @@
 # Creative Engine
 
+## Choose a video source
+
+Use the selector next to **Agent** in the composer. Each conversation remembers its choice. A new or older chat starts in **Auto**.
+
+- **Auto** follows the brief. Ask for a real performance or an edit of a person to use video, not a drawn substitute.
+- **Footage** uses actual clips as the picture. Cuts, grading and music still apply.
+- **Motion** builds graphics and type without stock footage.
+- **Hybrid** combines real clips and graphic overlays.
+
+This is separate from **Settings → Studio → Motion**, which controls how much things move.
+
 ## Narration
 
 Choose **Models → Voiceover** in each workspace. Fish Audio keeps its existing key, model and credit billing. Kokoro never calls Fish, downloads weights or needs that key. Chat, variant voiceovers and the voice commands follow the same setting. Changing a request's model cannot switch providers. Existing recordings stay in the library.

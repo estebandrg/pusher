@@ -1,6 +1,7 @@
 //! Chat sessions persisted on disk (one JSON file in the Pusher data dir).
 
 use crate::persist::Saver;
+use pusher_core::creative::VisualMode;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ pub struct ChatSession {
     pub id: u64,
     pub title: String,
     custom_title: bool,
+    visual_mode: VisualMode,
     pub updated: u64,
     pub messages: Vec<StoredMsg>,
 }
@@ -133,6 +135,17 @@ impl Store {
         Ok(())
     }
 
+    pub fn visual_mode(&self, id: u64) -> VisualMode {
+        self.get(id).map(|s| s.visual_mode).unwrap_or_default()
+    }
+
+    pub fn set_visual_mode(&mut self, id: u64, mode: VisualMode) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            session.visual_mode = mode;
+            self.save();
+        }
+    }
+
     pub fn get(&self, id: u64) -> Option<&ChatSession> {
         self.sessions.iter().find(|s| s.id == id)
     }
@@ -144,6 +157,7 @@ impl Store {
             id,
             title: NEW_TITLE.to_string(),
             custom_title: false,
+            visual_mode: VisualMode::Auto,
             updated: now,
             messages: vec![StoredMsg { from_user: false, text: greeting.to_string(), card: None }],
         });
@@ -202,6 +216,7 @@ fn write_sessions(path: &std::path::Path, sessions: &[ChatSession]) -> std::io::
                 "id": s.id,
                 "title": s.title,
                 "custom_title": s.custom_title,
+                "visual_mode": s.visual_mode.key(),
                 "updated": s.updated,
                 "messages": s.messages.iter()
                     .map(|m| match &m.card {
@@ -223,6 +238,7 @@ fn write_sessions(path: &std::path::Path, sessions: &[ChatSession]) -> std::io::
 fn parse_session(v: &Value) -> Option<ChatSession> {
     Some(ChatSession {
         id: v.get("id")?.as_u64()?,
+        visual_mode: v["visual_mode"].as_str().and_then(VisualMode::parse).unwrap_or_default(),
         custom_title: v["custom_title"].as_bool().unwrap_or(false),
         title: v.get("title")?.as_str()?.to_string(),
         updated: v.get("updated")?.as_u64().unwrap_or(0),
@@ -243,6 +259,21 @@ fn parse_session(v: &Value) -> Option<ChatSession> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visual_mode_survives_reload_without_affecting_other_chats() {
+        let path = tmp("visual-mode");
+        let mut store = Store::load(path.clone());
+        let a = store.create("hello", 1);
+        let b = store.create("hello", 2);
+        store.set_visual_mode(a, VisualMode::Hybrid);
+        store.flush();
+        let reloaded = Store::load(path.clone());
+        assert_eq!(reloaded.visual_mode(a), VisualMode::Hybrid);
+        assert_eq!(reloaded.visual_mode(b), VisualMode::Auto);
+        let old = json!({"id":9,"title":"old","updated":0,"messages":[]});
+        assert_eq!(parse_session(&old).unwrap().visual_mode, VisualMode::Auto);
+        let _ = std::fs::remove_file(path);
+    }
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {

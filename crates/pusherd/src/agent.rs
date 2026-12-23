@@ -6,6 +6,7 @@
 use crate::flow::{self, RULES, Shared, assignment_for, lock, mine, run_recorded};
 use crate::store::Owned;
 use pusher_core::models::{Assignment, ModelRunner, Provider, Role, check_shape, valid_assignment};
+use pusher_core::creative::VisualMode;
 use pusher_core::render::{Quality, RenderJob};
 use pusher_core::slots::SlotState;
 use serde_json::{Value, json};
@@ -87,6 +88,7 @@ pub(crate) struct Ctx {
     pub ws: i64,
     pub job: i64,
     pub message: String,
+    pub visual_mode: VisualMode,
     pub history: Vec<(String, String)>,
     pub quick_model: Option<Assignment>,
     /// Files the owner attached to this message (validated absolute paths).
@@ -884,6 +886,7 @@ fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, Stri
     let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
     let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
     let brief = direction::brief(ctx, &profile);
+    let visual_mode = ctx.visual_mode.key();
     let storyboard = profile.get("storyboard");
     let catalogs = profile.get("catalogs");
     let music = match profile.get("music") {
@@ -940,7 +943,7 @@ you use it in the markup as assets/<name>: the answer gives the mapping (library
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
 - creative_library {{query?, revision?, scene?}}: search recent workspace projects by shot or title. For edits across turns first locate the correct project. Inspect a shot by revision and scene. To reuse it in a NEW video, put {{id, reuse:{{revision,scene}}, duration?}} in scenes. Media paths must still exist. \
-Storyboard mode: {storyboard}. Interactive stops before export: tell the owner to use Render on the card, never claim an MP4 exists. For an edit or rollback use create_video {{revision: string, scene?: id, changes?: {{duration?,html?,css?,script?,word?,beat?}}, title?, assets?, audio?, css?}}. Omitted fields and recorded narration stay intact. \
+Visual source mode: {visual_mode} (auto selects from the brief; footage requires real video; motion uses only drawn graphics; hybrid requires real video plus graphics). Storyboard mode: {storyboard}. Interactive stops before export: tell the owner to use Render on the card, never claim an MP4 exists. For an edit or rollback use create_video {{revision: string, scene?: id, changes?: {{duration?,html?,css?,script?,word?,beat?}}, title?, assets?, audio?, css?}}. Omitted fields and recorded narration stay intact. \
 Prefer modular create_video {{title, scenes:[{{id,title,duration,html,css?,script?,word?,beat?}}],css?,assets?,audio?}} for multiple shots. Use 1–16 scenes, unique short ASCII ids, total 0.5–60 s. No top-level html/script/duration in this mode. Each section is already a timed clip: its children need no clip attributes. CSS is scoped; script gets root, local tl and duration. Cuts follow durations or a 1-based narration word or detected music onset after the opening scene. Keep cuts chronological. \
 If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{scene?:id, field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \
 If something fails, the reason comes back (no Fish key, no credit, an unknown voice with its close titles, a missing library file, a failed check or render): fix it and call create_video again.\n\
@@ -1124,6 +1127,7 @@ fn run_loop(ctx: &Ctx) {
 
 pub struct Input {
     pub message: String,
+    pub visual_mode: VisualMode,
     pub time_zone: String,
     pub history: Vec<(String, String)>,
     pub quick_model: Option<Assignment>,
@@ -1174,7 +1178,12 @@ pub fn parse_input(o: &serde_json::Map<String, Value>) -> Result<Input, String> 
             Some(Assignment { role: Role::Planner, provider, model })
         }
     };
-    Ok(Input { message, time_zone, quick_model, history, media, accounts, renders_dir: dir.into() })
+    let visual_mode = match o.get("visual_mode") {
+        None => VisualMode::Auto,
+        Some(v) => v.as_str().and_then(VisualMode::parse)
+            .ok_or("visual_mode must be auto, footage, motion or hybrid.")?,
+    };
+    Ok(Input { message, visual_mode, time_zone, quick_model, history, media, accounts, renders_dir: dir.into() })
 }
 
 /// `media`: at most 20 absolute paths of existing files, a repeated path counted once.
@@ -1253,6 +1262,7 @@ pub fn start(store: &Shared, runner: &Arc<dyn ModelRunner>, ws: i64, input: Inpu
         ws,
         job,
         message: input.message,
+        visual_mode: input.visual_mode,
         history: input.history,
         quick_model: input.quick_model,
         media: input.media,
@@ -1427,6 +1437,7 @@ pub(super) mod tests {
             ws: DEFAULT_WORKSPACE,
             job,
             message: "hazme un video".into(),
+            visual_mode: VisualMode::Auto,
             quick_model: None,
             history: vec![("user".into(), "hola".into()), ("assistant".into(), "¿qué video?".into())],
             media: Vec::new(),
@@ -1866,5 +1877,19 @@ pub(super) mod tests {
         project_files(&dir, 1, 1, "Circle", &composition(2.0, a["html"].as_str().unwrap(), a["css"].as_str().unwrap(), a["script"].as_str().unwrap()), 0).unwrap();
         assert_eq!(hf_check(&dir), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn visual_mode_must_be_an_explicit_supported_choice() {
+    let mut request = json!({"message":"Create an edit", "time_zone":"UTC","renders_dir":"/tmp"});
+    assert!(parse_input(request.as_object().unwrap()).is_ok());
+    for mode in ["auto", "footage", "motion", "hybrid"] {
+        request["visual_mode"] = json!(mode);
+        assert!(parse_input(request.as_object().unwrap()).is_ok());
+    }
+    for bad in [json!("unknown"), json!(42), Value::Null] {
+        request["visual_mode"] = bad;
+        assert!(parse_input(request.as_object().unwrap()).is_err());
     }
 }

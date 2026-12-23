@@ -28,6 +28,38 @@ impl PusherApp {
         chat_stage::intro(f.since.as_secs_f32() * 1000., ui::reduced_motion()).1
     }
 
+    fn visual_picker(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        use pusher_core::creative::VisualMode::*;
+        let selected = self.store.visual_mode(self.current);
+        let mut choices = div().flex().flex_wrap().gap_1().w_full();
+        for (mode, label, symbol, help, color) in [
+            (Auto, "Auto", "sparkles", "Follow the brief", tokens::ACCENT),
+            (Footage, "Footage", "video", "Edit real clips", tokens::MINT),
+            (Motion, "Motion", "wand-sparkles", "Animate graphics", tokens::LILAC),
+            (Hybrid, "Hybrid", "layers", "Clips + graphics", tokens::PEACH),
+        ] {
+            let active = selected == mode;
+            choices = choices.child(div().id(mode.key()).tab_index(0)
+                .aria_label(format!("{label}: {help}")).aria_selected(active)
+                .flex().flex_col().flex_1().min_w(px(if narrow { 85. } else { 114. }))
+                .rounded_lg().p_2().gap_1().border_1().cursor_pointer()
+                .border_color(hex_a(color, if active { 0x88 } else { 0x20 }))
+                .bg(hex_a(color, if active { 0x20 } else { 0x06 }))
+                .hover(move |d| d.bg(hex_a(color, 0x24)))
+                .focus(move |d| d.border_color(rgb(color)))
+                .child(div().flex().items_center().gap_1().text_color(rgb(color)).text_size(px(12.))
+                    .child(icon(symbol, 14., rgb(color))).child(label))
+                .when(!narrow, |d| d.child(div().text_size(px(11.)).text_color(muted(0.8)).child(help)))
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.store.set_visual_mode(app.current, mode);
+                    app.chat_agent.visual_picker = None;
+                    window.focus(&app.input_focus, cx);
+                    cx.notify();
+                })));
+        }
+        choices
+    }
+
     pub(crate) fn chat_view(
         &self, f: &Frame, focused: bool, width: f32, height: f32, cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -167,6 +199,14 @@ impl PusherApp {
             .child(icon("arrow-up", 19.0, rgb(if can_send { tokens::BG } else { tokens::TEXT })))
         };
 
+        let picker_open = self.chat_agent.visual_picker == Some(self.current);
+        let mode = self.store.visual_mode(self.current);
+        let (mode_name, symbol, tint) = match mode {
+            pusher_core::creative::VisualMode::Auto => ("Auto", "clapperboard", tokens::ACCENT),
+            pusher_core::creative::VisualMode::Footage => ("Footage", "video", tokens::MINT),
+            pusher_core::creative::VisualMode::Motion => ("Motion", "wand-sparkles", tokens::LILAC),
+            pusher_core::creative::VisualMode::Hybrid => ("Hybrid", "layers", tokens::PEACH),
+        };
         let single_row = (composer == crate::Density::Compact || tight) && width >= 410.;
         let mut draft = Some(input_line);
         let card = chat_cards::column(compact,chat).relative().children(popup).flex().flex_col().flex_none().gap(px(composer.pick(4.,8.,12.)))
@@ -189,6 +229,7 @@ impl PusherApp {
                         .tab_index(0).border_1().border_color(hex_a(tokens::TEXT, 0x30))
                         .focus(|s| s.border_color(rgb(tokens::ACCENT))))
             }))
+            .when(picker_open, |d| d.child(self.visual_picker(width < 560., cx)))
             .when(!single_row, |d| d.children(draft.take()))
             .child(div().flex().items_center().gap_1().w_full()
                 .when(!single_row, |d| d.border_t_1().border_color(rgb(tokens::PANEL_BORDER)).pt_2())
@@ -210,8 +251,18 @@ impl PusherApp {
                     status: if self.daemon_online { "pusherd is connected. The agent makes videos, templates, variants and schedules from what you ask." }
                         else { "pusherd is offline. Messages are kept; try again when it is back." },
                 })
+                .child(chat_stage::face_button("chat-visual-mode")
+                    .aria_label(format!("Video source: {mode_name}"))
+                    .bg(hex_a(tint, if picker_open { 0x28 } else { 0x10 }))
+                    .text_color(rgb(tint)).text_size(px(12.))
+                    .child(icon(symbol, 15., rgb(tint)))
+                    .when(width >= 360. && (!single_row || width >= 500.), |d| d.child(mode_name).child(icon("chevron-down", 12., rgb(tint))))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.chat_agent.visual_picker = (!picker_open).then_some(app.current);
+                        cx.notify();
+                    })))
                 .when(!single_row, |d| d.child(div().flex_1()))
-                .children((!single_row && width > 660. && !compact && focused && can_send).then(|| {
+                .children((!single_row && width > 780. && !compact && focused && can_send).then(|| {
                     div().text_size(px(11.)).text_color(muted(0.6)).pr_2().child(if send_enter { "Enter to send" } else { "Ctrl / ⌘ + Enter to send" })
                 }))
                 .child(send));
