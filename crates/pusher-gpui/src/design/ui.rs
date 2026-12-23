@@ -375,15 +375,16 @@ impl Rng {
 }
 
 /// Soft pink glows and falling Rosefall petals, all retained-scene sprites.
-pub fn backdrop(w: f32, h: f32) -> Div {
+pub fn backdrop(w: f32, h: f32, palette:crate::settings::Atmosphere) -> Div {
     let mut layer = div().absolute().inset_0().overflow_hidden();
 
-    if reduced_motion() || backdrop_paused() { return chat_atmosphere(w, h); }
+    if reduced_motion() || backdrop_paused() { return chat_atmosphere(w, h, palette); }
     // Breathing, drifting radial glows behind everything.
+    let lights = palette.lights();
     let glows: [(f32, f32, f32, u32, u8, u64, f32); 3] = [
-        (0.12, 0.18, 760.0, tokens::ACCENT, 0x40, 13_000, 46.0),
-        (0.86, 0.78, 880.0, tokens::LILAC, 0x2c, 17_000, -52.0),
-        (0.58, 0.02, 560.0, tokens::ACCENT_STRONG, 0x30, 11_000, 38.0),
+        (0.12, 0.18, 760.0, lights[0], 0x40, 13_000, 46.0),
+        (0.86, 0.78, 880.0, lights[1], 0x2c, 17_000, -52.0),
+        (0.58, 0.02, 560.0, lights[2], 0x30, 11_000, 38.0),
     ];
     for (fx_, fy, d, hue, a, period, drift) in glows {
         let grow = size(d / GLOW_BASE, d / GLOW_BASE);
@@ -445,19 +446,20 @@ pub fn backdrop(w: f32, h: f32) -> Div {
 
 /// An asymmetrical rose-ink wash behind the chat itself. Soft edges are part
 /// of the artwork; they are not a substitute for native backdrop blur.
-pub fn chat_atmosphere(w: f32, h: f32) -> Div {
+pub fn chat_atmosphere(w: f32, h: f32, palette:crate::settings::Atmosphere) -> Div {
+    let shadows = palette.shadows();
     let scale = (w * 0.8).max(h);
     let mut layer = div().absolute().inset_0().overflow_hidden();
     let reduced_motion = reduced_motion() || backdrop_paused() ||
         std::env::var_os("PUSHER_REDUCED_MOTION").is_some_and(|value| value == "1");
     let clouds = [
         // x, y, diameter, color, alpha, drift
-        (0.71, 0.15, 1.16, 0x642139, 0xc0, -26.0),
-        (0.48, 0.32, 0.89, 0x401328, 0xce, 19.0),
-        (0.78, 0.40, 0.80, 0x752642, 0x96, 32.0),
-        (0.28, 0.69, 0.68, 0x5a2449, 0xaa, -22.0),
-        (0.58, 0.70, 0.90, 0x200914, 0xcf, 17.0),
-        (0.94, 0.73, 0.67, 0x4d182c, 0xc8, -18.0),
+        (0.71, 0.15, 1.16, shadows[0], 0xc0, -26.0),
+        (0.48, 0.32, 0.89, shadows[1], 0xce, 19.0),
+        (0.78, 0.40, 0.80, shadows[2], 0x96, 32.0),
+        (0.28, 0.69, 0.68, shadows[3], 0xaa, -22.0),
+        (0.58, 0.70, 0.90, shadows[4], 0xcf, 17.0),
+        (0.94, 0.73, 0.67, shadows[5], 0xc8, -18.0),
     ];
     for (i, (x, y, diameter, hue, alpha, drift)) in clouds.into_iter().enumerate() {
         let d = scale * diameter;

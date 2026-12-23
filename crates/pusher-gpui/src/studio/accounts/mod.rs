@@ -53,12 +53,12 @@ impl PusherApp {
         cx.notify();
     }
 
-    pub(crate) fn accounts_view(&self, _frame: &Frame, _cx_narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn accounts_view(&self, _frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         self.accounts_ui_init(cx);
         let s = &self.studio;
         let onboarding = s.network_filter == "All" && !s.linked_only && s.accounts.is_empty()
             && s.available_accounts.is_empty() && !s.acc_form_open;
-        let header = div().flex().flex_none().items_center().gap(px(8.0))
+        let header = div().flex().flex_none().items_center().when(narrow,|d|d.flex_wrap()).gap(px(8.0))
             .child(ui::page_title("users", "Accounts"))
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.0))
                 .text_color(muted(0.65)).children((!s.accounts.is_empty()).then(|| format!("{} in workspace", s.accounts.len()))))
@@ -78,7 +78,7 @@ impl PusherApp {
             let visible = |a: &&AccountView| a.matches_filter(s.network_filter, s.linked_only);
             let available: Vec<_> = s.available_accounts.iter().filter(visible).collect();
             let cards: Vec<_> = s.accounts.iter().filter(visible).map(|a| self.account_card(a, cx)).collect();
-            div().id("accounts-body").flex().flex_col().flex_1().min_h_0().gap(px(10.0)).overflow_y_scroll()
+            div().id("accounts-body").flex().flex_col().flex_1().min_h_0().gap(px(self.settings.density(crate::Area::Accounts).gap())).overflow_y_scroll()
                 .child(div().flex().flex_none().flex_wrap().gap_2()
                     .children(["All", "TikTok", "YouTube", "Instagram"].map(|name| {
                         social::filter(name, s.network_filter == name)

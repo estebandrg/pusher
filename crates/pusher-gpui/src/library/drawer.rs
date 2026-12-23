@@ -141,7 +141,6 @@ pub(crate) struct MediaDrawer {
     name_focus: FocusHandle,
     query: String,
     filter: Filter,
-    compact: bool,
     focus: FocusHandle,
     busy: bool,
     refresh_pending: bool,
@@ -163,7 +162,6 @@ impl MediaDrawer {
             name_focus: cx.focus_handle().tab_stop(true),
             query: String::new(),
             filter: Filter::All,
-            compact: false,
             focus: cx.focus_handle().tab_stop(true),
             busy: false,
             refresh_pending: false,
@@ -527,11 +525,12 @@ impl PusherApp {
         let selected = position.is_some();
         let (icon, hue) = if folder { ("folder", tokens::LILAC) } else { kind_of(path) };
         let name = label(path);
+        let preview_height = self.settings.density(crate::Area::Library).pick(72.,92.,130.);
         let key = path.to_string_lossy().to_string();
         let mut cover = div().relative().flex_none().rounded(px(10.)).overflow_hidden()
             .bg(ui::wash(0x322338, 0x18141e)).flex().items_center().justify_center()
             .when(compact, |d| d.w(px(50.)).h(px(50.)))
-            .when(!compact, |d| d.w_full().h(px(92.)));
+            .when(!compact, |d| d.w_full().h(px(preview_height)));
         let info;
         if folder {
             let contents: Vec<_> = self.media.entries.iter().filter(|p| p.starts_with(path)).collect();
@@ -598,7 +597,7 @@ impl PusherApp {
         let mut tile = div().id(SharedString::from(key.clone())).tab_index(0).aria_label(name.clone()).aria_selected(selected)
             .flex().flex_1().min_w_0().gap_2().p(px(7.)).rounded(px(15.)).border_1().cursor_pointer()
             .when(compact, |d| d.items_center().h(px(66.)))
-            .when(!compact, |d| d.flex_col().h(px(154.)))
+            .when(!compact, |d| d.flex_col().h(px(preview_height + 62.)))
             .bg(tokens::hex_a(if selected { tokens::ACCENT } else { hue }, if selected {0x24} else {0x0b}))
             .border_color(tokens::hex_a(if selected { tokens::ACCENT } else { hue }, if selected {0xcd} else {0x30}))
             .hover(move |d| d.bg(tokens::hex_a(hue,0x20)).border_color(rgb(hue)).shadow(vec![ui::glow_shadow(hue,0.12,14.)]))
@@ -692,14 +691,15 @@ impl PusherApp {
         out
     }
 
-    pub(crate) fn media_drawer(&self, width: f32, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn media_drawer(&self, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let m = &self.media;
         let filter = m.query.trim();
         let items = browse(&m.current, &m.folders, &m.entries, &m.selected, m.filter, filter);
         let shown = items.len();
-        let compact = m.compact || width < 274.;
-        let columns = if compact { 1 } else { ((width - 20.) / 129.).floor().max(2.) as usize };
-        let id = format!("media-list-{:?}-{compact}-{columns}-{}", m.filter, m.current.display());
+        let density = self.settings.density(crate::Area::Library);
+        let columns = density.columns(width);
+        let compact = density == crate::Density::Compact || width < 274.;
+        let id = format!("media-list-{:?}-{density:?}-{compact}-{columns}-{}", m.filter, m.current.display());
         let rows = uniform_list(SharedString::from(id), shown.div_ceil(columns), cx.processor(move |app: &mut PusherApp, range: std::ops::Range<usize>, _, cx| {
             range.map(|i| {
                 div().flex().w_full().gap(px(ROW_GAP)).pb(px(ROW_GAP)).children((0..columns).map(|col| {
@@ -709,14 +709,15 @@ impl PusherApp {
                     }
                 }))
             }).collect()
-        })).flex_1().min_h_0();
+        })).flex_1().min_h(px(if compact { 78. } else { density.pick(136.,164.,202.) }));
         let empty = if self.media.busy { "Loading local media…" }
             else if m.filter == Filter::Selected && m.selected.is_empty() { "Select files to build a sequence." }
             else if !filter.is_empty() || m.filter != Filter::All { "No matching media." }
             else if self.media.current != self.media.library { "This folder is empty. Drag media here or import files." }
             else { "Import videos, photos or audio to start your library." };
         let query = if self.media.query.is_empty() { "Search by name or type…".into() } else { self.media.query.clone() };
-        ui::sidebar(self.settings.look.transparency()).flex().flex_col().min_w_0().min_h_0().gap_2().p_3().text_size(px(13.0))
+        ui::sidebar(self.settings.look.transparency()).id("library-panel").overflow_y_scroll()
+            .flex().flex_col().min_w_0().min_h_0().gap(px(density.pick(4.,8.,10.))).p(px(density.pick(7.,12.,14.))).text_size(px(13.0))
             .drag_over::<gpui::ExternalPaths>(|d,_,_,_| d.border_color(rgb(tokens::MINT)).bg(tokens::hex_a(tokens::MINT,0x22)))
             .on_drop(cx.listener(|app, drag: &gpui::ExternalPaths, _, cx| {
                 let paths = drag.paths().to_vec();
@@ -726,8 +727,12 @@ impl PusherApp {
             .child(div().flex_none().flex().items_center().justify_between().gap_2()
                 .child(ui::icon("folder-open", 22., rgb(tokens::LILAC)))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Media library"))
-                .children((width >= 274.).then(|| icon_action("media-display", if compact {"layers"} else {"inbox"}, if compact {"Show gallery"} else {"Show list"})
-                    .on_click(cx.listener(|app, _, _, cx| { app.media.compact = !app.media.compact; cx.notify(); }))))
+                .child(icon_action("media-display", if density == crate::Density::Compact {"layers"} else {"inbox"},
+                    if density == crate::Density::Compact {"Show gallery"} else {"Show list"})
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        let mode = if density == crate::Density::Compact {crate::Density::Standard} else {crate::Density::Compact};
+                        app.customize(|p,_| p.set(crate::Area::Library,Some(mode)),cx);
+                    })))
                 .child(icon_action("close-media", "x", "Close media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
             .child(div().flex_none().flex().flex_wrap().gap_2()
                 .child(crate::decisions::button("import-media", "Import", true).flex_1().px_2()

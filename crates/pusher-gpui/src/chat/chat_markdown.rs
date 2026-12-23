@@ -146,14 +146,18 @@ fn table(id: SharedString, align: &[Alignment], rows: &[Vec<String>]) -> Div {
 }
 
 pub(super) fn markdown(blocks: &[Block], key: usize) -> Div {
+    transcript(blocks, key, crate::Density::Standard)
+}
+
+pub(super) fn transcript(blocks: &[Block], key: usize, density: crate::Density) -> Div {
     let mut col = div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(density.pick(5.,8.,13.)))
         .w_full()
         .min_w_0()
-        .text_size(px(14.5))
-        .line_height(relative(1.55))
+        .text_size(px(density.pick(13.,14.5,16.)))
+        .line_height(relative(density.pick(1.4,1.55,1.65)))
         .text_color(rgb(tokens::TEXT));
     for (index, block) in blocks.iter().enumerate() {
         let scroll_id = || SharedString::from(format!("markdown-{key}-{index}"));
@@ -165,7 +169,7 @@ pub(super) fn markdown(blocks: &[Block], key: usize) -> Div {
                 .min_w_0()
                 .pt_1()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(17.))
+                .text_size(px(density.pick(15.,17.,19.)))
                 .text_color(rgb(0xffc5de))
                 .child(inline(h)),
             Block::Bullet(b) => list_item(div().mt(px(9.)).size(px(5.)).rounded_full().bg(rgb(tokens::ACCENT)), b),

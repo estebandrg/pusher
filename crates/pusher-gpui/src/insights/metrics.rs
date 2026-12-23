@@ -341,7 +341,7 @@ fn platforms(data: &Value, days: u64, selected: Option<&str>, cx: &mut Context<P
         .child(tabs).child(ui::reveal_choice(format!("platform-accounts-{key}-{days}"), panel))
 }
 
-fn overview(data: &Value, days: u64, selected: Option<&str>, cx: &mut Context<PusherApp>) -> Div {
+fn overview(data: &Value, days: u64, selected: Option<&str>, density: Density, cx: &mut Context<PusherApp>) -> Div {
     let hours = rows(&data["hours"])
         .filter_map(|r| Some((format!("{:02}:00", r["local_hour"].as_u64()?), r)))
         .collect::<Vec<_>>();
@@ -363,10 +363,10 @@ fn overview(data: &Value, days: u64, selected: Option<&str>, cx: &mut Context<Pu
                     "heart" | "share" => ui::mark(symbol, 18., hue),
                     _ => ui::icon(symbol, 18., rgb(hue)),
                 };
-                ui::glass_card().min_w(px(150.)).flex_1().p_3().flex().flex_col().gap_1()
+                ui::glass_card().min_w(px(density.pick(118.,150.,180.))).flex_1().p(px(density.padding())).flex().flex_col().gap_1()
                     .border_color(hex_a(hue, 0x36))
                     .child(div().flex().items_center().justify_between()
-                        .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::TEXT))
+                        .child(div().text_size(px(density.pick(18.,22.,28.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::TEXT))
                             .child(if key!="posts" && hours.is_empty(){"—".into()}else{total(key).to_string()}))
                         .child(glyph))
                     .child(caption(label))
@@ -481,7 +481,7 @@ impl PusherApp {
         }
         let content = match (&m.report, &m.error) {
             (Some(data), _) if m.slot.is_some() => history(data),
-            (Some(data), _) => overview(data, m.days, m.platform, cx),
+            (Some(data), _) => overview(data, m.days, m.platform, self.settings.density(Area::Metrics), cx),
             (_, Some(error)) => caption(error.clone()).text_color(rgb(tokens::PEACH)),
             _ => caption("Loading workspace metrics…"),
         };
@@ -490,8 +490,8 @@ impl PusherApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap_3()
-            .p_3()
+            .gap(px(self.settings.density(Area::Metrics).gap()))
+            .p(px(self.settings.density(Area::Metrics).padding()))
             .child(
                 header.child(
                     icon_action("reload-metrics", "refresh-cw", "Refresh metrics")

@@ -8,18 +8,26 @@ Pusher starts the local daemon automatically if it is not already running. Start
 
 ## Chat
 
-Use the plus beside **Chats** to start a new chat. The pixel-art Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
+Use the plus beside **Chats** to start a new chat. The vector Pusher signature stays on the empty stage while you draft and disappears when you send the first prompt. Use the paperclip to choose local media. Paste with **Ctrl+V** or **Cmd+V**, use **Shift+Enter** for another line, and press **Enter** to send. Long drafts wrap and scroll; **Escape** does not erase them. The mode control describes the local session; sending a note does not publish a video.
 
 ## Arrange the workspace
 
 - Drag the divider beside **Chats** or the media library. Pusher reserves room for the composer instead of letting the panels squeeze it away.
 - With the keyboard, **Tab** to a divider. **Left** and **Right** move it horizontally; **Home** restores that panel’s default width.
 - At narrow widths, open chats or media as a single panel instead of dragging a divider. Changing the layout does not clear the draft or selected media.
-- Panel widths apply to the current app session. Restarting restores the defaults.
+- Dragged widths apply to the current app session. Restarting restores the width of each saved density preset.
 
-## Find a chat and tune the surface
+## Customize the desktop
 
-Search by session title in **Chats**, or paste a title into the search field. Clearing the query restores the full list without sending a message. Open the gear for **Appearance**: transparency affects the window surface rather than dimming text, and blur requests a native compositor effect. Blur is a switch, not an adjustable radius; whether it appears depends on the desktop compositor.
+Open the **gear**. Changes apply immediately across workspaces on this computer. **Reset section** restores only the current section. **Escape** closes Settings.
+
+- **Appearance** previews Rose, Iris, Lagoon and Amber lighting. Transparency affects the window and both sidebars, not their text. Blur depends on compositor support. Background light and animations can be switched off separately.
+- **Layout** sets the opening page, toolbar activity and default density. **Compact** fits more rows; **Standard** keeps regular spacing; **Expanded** gives content more room.
+- **Chat** adjusts the conversation and composer independently. Turn off the opening animation to skip the intro. Turn off **Enter to send** to type multiple lines and send with **Ctrl+Enter** or **Cmd+Enter**.
+- **Sidebars** controls the chat list, navigation rail, library, timestamps and recent videos. Search in **Chats** filters conversations by title. The list/gallery button in the library also updates its density.
+- **Studio** overrides the density of Flow, Models, Calendar, Posts, Metrics, Accounts and Decisions. Choose **Default** in any area to follow Layout again.
+
+The window can temporarily stack panes or switch the weekly calendar to an agenda without replacing your saved choices. Settings use the existing `appearance.conf` and a separate `desktop.json` in the app data directory.
 
 ## Plan a channel upload
 
@@ -31,9 +39,9 @@ If Pusher reports a pending save after a crash, close **all** Pusher instances f
 
 ## Reduce chat motion
 
-Set `PUSHER_REDUCED_MOTION=1` when starting the app to show the chat mark in its final position and keep the caret and typing indicator still. This option applies to chat, not to every animation in Pusher.
+Set `PUSHER_REDUCED_MOTION=1` when starting the app to show the chat mark in its final position and keep the caret and typing indicator still. System reduced motion takes priority over the animation switch.
 
-The [chat stage artboard](../design/chat-stage/01-stage.html) shows the new pixel signature and bottom composer. The [Framecut study](../design/studio-identity/01-framecut.html) documents the earlier app-icon direction.
+The [chat stage artboard](../design/chat-stage/01-stage.html) shows an earlier pixel signature and bottom composer. The [Framecut study](../design/studio-identity/01-framecut.html) documents the earlier app-icon direction.
 
 ## Plan posts by chatting
 

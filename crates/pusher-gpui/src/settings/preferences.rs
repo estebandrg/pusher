@@ -29,8 +29,23 @@ impl Density {
     pub fn agenda(self, width: f32) -> bool {
         width < self.pick(720., 850., 1010.)
     }
-    pub fn gap(self) -> f32 { self.pick(6., 10., 16.) }
-    pub fn padding(self) -> f32 { self.pick(8., 12., 18.) }
+    pub fn gap(self) -> f32 {
+        self.pick(6., 10., 16.)
+    }
+    pub fn padding(self) -> f32 {
+        self.pick(8., 12., 18.)
+    }
+    pub fn columns(self, width: f32) -> usize {
+        if self == Self::Compact || width < 274. {
+            return 1;
+        }
+        ((width - 26.) / self.pick(124., 124., 172.)).floor().max(1.) as usize
+    }
+
+    pub fn rail_pitch(self, height: f32) -> f32 {
+        // Title bar, outer padding and the always-accessible media button.
+        self.pick(35_f32, 42., 51.).min(((height - 96.) / crate::RAIL.len() as f32).max(31.))
+    }
     fn parse(v: &Value) -> Option<Self> {
         let key = v.as_str()?;
         Self::ALL.into_iter().find(|d| d.label().eq_ignore_ascii_case(key))
@@ -42,6 +57,7 @@ pub(crate) enum Area {
     Chat,
     Composer,
     Sessions,
+    Navigation,
     Library,
     Flow,
     Models,
@@ -52,10 +68,11 @@ pub(crate) enum Area {
     Decisions,
 }
 impl Area {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Chat,
         Self::Composer,
         Self::Sessions,
+        Self::Navigation,
         Self::Library,
         Self::Flow,
         Self::Models,
@@ -70,6 +87,7 @@ impl Area {
             Self::Chat => "Conversation",
             Self::Composer => "Composer",
             Self::Sessions => "Chat sidebar",
+            Self::Navigation => "Navigation rail",
             Self::Library => "Media library",
             Self::Flow => "Flow",
             Self::Models => "Models",
@@ -85,6 +103,7 @@ impl Area {
             Self::Chat => "chat",
             Self::Composer => "composer",
             Self::Sessions => "sessions",
+            Self::Navigation => "navigation",
             Self::Library => "media",
             Self::Flow => "flow",
             Self::Models => "models",
@@ -98,7 +117,7 @@ impl Area {
     pub fn section(self) -> Section {
         match self {
             Self::Chat | Self::Composer => Section::Chat,
-            Self::Sessions | Self::Library => Section::Panels,
+            Self::Sessions | Self::Navigation | Self::Library => Section::Panels,
             _ => Section::Studio,
         }
     }
@@ -120,6 +139,43 @@ impl Section {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Atmosphere {
+    #[default]
+    Rose,
+    Iris,
+    Lagoon,
+    Amber,
+}
+impl Atmosphere {
+    pub const ALL: [Self; 4] = [Self::Rose, Self::Iris, Self::Lagoon, Self::Amber];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rose => "Rose",
+            Self::Iris => "Iris",
+            Self::Lagoon => "Lagoon",
+            Self::Amber => "Amber",
+        }
+    }
+    /// Foreground accents are unchanged: warning and status colors keep their meaning.
+    pub fn lights(self) -> [u32; 3] {
+        match self {
+            Self::Rose => [0xf65e9f, 0xc4a3f5, 0xff718f],
+            Self::Iris => [0xa987fc, 0x928afa, 0xe49cff],
+            Self::Lagoon => [0x4edabf, 0x81abfc, 0x87dfcd],
+            Self::Amber => [0xffac62, 0xf08384, 0xf4c287],
+        }
+    }
+    pub fn shadows(self) -> [u32; 6] {
+        match self {
+            Self::Rose => [0x642139, 0x401328, 0x752642, 0x5a2449, 0x200914, 0x4d182c],
+            Self::Iris => [0x432765, 0x2a1547, 0x583775, 0x393977, 0x140d27, 0x312262],
+            Self::Lagoon => [0x104951, 0x102936, 0x116064, 0x202e54, 0x071725, 0x153753],
+            Self::Amber => [0x633414, 0x42201a, 0x73401d, 0x5c2430, 0x23150b, 0x44251d],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub global: Density,
@@ -127,6 +183,7 @@ pub(crate) struct Preferences {
     pub home: Page,
     pub intro: bool,
     pub background: bool,
+    pub atmosphere: Atmosphere,
     pub send_enter: bool,
     pub recent: bool,
     pub timestamps: bool,
@@ -141,6 +198,7 @@ impl Default for Preferences {
             home: Page::Chat,
             intro: true,
             background: true,
+            atmosphere: Atmosphere::Rose,
             send_enter: true,
             recent: true,
             timestamps: true,
@@ -167,7 +225,10 @@ impl Preferences {
             }
         }
         match section {
-            Section::Appearance => self.background = base.background,
+            Section::Appearance => {
+                self.background = base.background;
+                self.atmosphere = base.atmosphere;
+            }
             Section::Layout => {
                 self.global = base.global;
                 self.home = base.home;
@@ -192,7 +253,7 @@ impl Preferences {
             }
         }
         json!({"global":self.global.label(),"areas":areas,"home":self.home.label(),
-            "intro":self.intro,"background":self.background,"send_enter":self.send_enter,
+            "intro":self.intro,"background":self.background,"atmosphere":self.atmosphere.label(),"send_enter":self.send_enter,
             "recent":self.recent,"timestamps":self.timestamps,"activity":self.activity})
         .to_string()
     }
@@ -202,6 +263,7 @@ impl Preferences {
         };
         let mut p = Self::default();
         p.global = Density::parse(&data["global"]).unwrap_or_default();
+        p.atmosphere = Atmosphere::ALL.into_iter().find(|a| data["atmosphere"].as_str() == Some(a.label())).unwrap_or_default();
         for a in Area::ALL {
             p.set(a, Density::parse(&data["areas"][a.key()]));
         }
@@ -270,6 +332,18 @@ mod tests {
     }
 
     #[test]
+    fn atmosphere_selection_round_trips_and_resets_without_touching_layout() {
+        let mut p = Preferences { global: Density::Expanded, ..Preferences::default() };
+        for color in Atmosphere::ALL {
+            p.atmosphere = color;
+            assert_eq!(Preferences::decode(&p.encode()).atmosphere, color);
+        }
+        p.reset(Section::Appearance);
+        assert_eq!(p.atmosphere, Atmosphere::Rose);
+        assert_eq!(p.global, Density::Expanded);
+    }
+
+    #[test]
     fn resetting_a_section_does_not_clear_other_overrides() {
         let mut p = Preferences { recent: false, intro: false, ..Default::default() };
         p.set(Area::Composer, Some(Density::Compact));
@@ -289,5 +363,20 @@ mod tests {
         assert!(!Density::Expanded.stacked(1050.));
         assert!(!Section::wide(720.));
         assert!(Section::wide(1000.));
+    }
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+    #[test]
+    fn library_never_squeezes_a_tile_and_navigation_fits_short_windows() {
+        assert_eq!(Density::Compact.columns(500.), 1);
+        assert_eq!(Density::Standard.columns(245.), 1);
+        assert_eq!(Density::Standard.columns(308.), 2);
+        assert_eq!(Density::Expanded.columns(408.), 2);
+        assert!(Density::Standard.columns(500.) > Density::Expanded.columns(500.));
+        assert!(Density::Expanded.rail_pitch(365.) * 7. + 96. <= 365.);
+        assert!(Density::Standard.rail_pitch(800.) < Density::Expanded.rail_pitch(800.));
     }
 }

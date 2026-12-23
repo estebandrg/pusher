@@ -1,5 +1,5 @@
 //! Controls use the width left after both drawers, not the native window width.
-use super::{Appearance, Preferences, Section};
+use super::{Appearance, Atmosphere, Preferences, Section};
 use crate::*;
 use gpui::{relative, svg};
 
@@ -81,7 +81,7 @@ fn switch(
 }
 
 fn desktop_preview(look: Appearance, prefs: Preferences) -> Div {
-    let tint = if prefs.background { 0x56233e } else { 0x1a151e };
+    let tint = if prefs.background { prefs.atmosphere.shadows()[0] } else { 0x1a151e };
     let lines = |selected: bool| {
         div()
             .rounded_full()
@@ -107,7 +107,7 @@ fn desktop_preview(look: Appearance, prefs: Preferences) -> Div {
                 .top(px(-24.))
                 .w(px(510.))
                 .h(px(195.))
-                .text_color(hex_a(tokens::ACCENT, 0x75))
+                .text_color(hex_a(prefs.atmosphere.lights()[0], 0x75))
         }))
         .child(
             div()
@@ -163,7 +163,7 @@ impl PusherApp {
     pub(crate) fn customize(&mut self, edit: impl FnOnce(&mut Preferences, &mut Appearance), cx: &mut Context<Self>) {
         let old = self.settings.prefs;
         self.settings.update(edit);
-        self.widths.apply_presets(old,self.settings.prefs);
+        self.widths.apply_presets(old, self.settings.prefs);
         cx.notify();
     }
 
@@ -175,8 +175,8 @@ impl PusherApp {
 
     pub(crate) fn settings_view(&self, width: f32, height: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let section = self.settings.section;
-        let wide = Section::wide(width);
-        let cramped = width < 490. || height < 560.;
+        let wide = Section::wide(width) && height >= 420.;
+        let cramped = width < 490. || (!wide && height < 560.);
         let (name, icon, hue, subtitle) = section.info();
         let options = Section::ALL.map(|tab| {
             let (label, symbol, color, _) = tab.info();
@@ -243,7 +243,12 @@ impl PusherApp {
                                 }
                             },
                             cx,
-                        )
+                        );
+                        if section == Section::Panels {
+                            for panel in [Panel::Sessions, Panel::Media] {
+                                app.widths.preset(panel, app.settings.prefs);
+                            }
+                        }
                     })),
             );
         let controls = match section {
@@ -326,6 +331,39 @@ impl PusherApp {
             .flex_none()
             .gap_3()
             .child(desktop_preview(a, p))
+            .child(div().flex().flex_wrap().gap_2().children(Atmosphere::ALL.map(|palette| {
+                let lights = palette.lights();
+                let on = palette == p.atmosphere && p.background;
+                ui::choice(
+                    format!("ambient-{}", palette.label()).into(),
+                    format!("Ambient light: {}", palette.label()),
+                    on,
+                    lights[0],
+                )
+                .flex_grow(1.)
+                .justify_center()
+                .py_2()
+                .child(
+                    div()
+                        .size(px(15.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(ui::wash(lights[1], lights[0]))
+                        .when(on, |d| d.child(ui::icon("check", 11., rgb(tokens::BG)))),
+                )
+                .child(palette.label())
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.customize(
+                        |p, _| {
+                            p.atmosphere = palette;
+                            p.background = true;
+                        },
+                        cx,
+                    )
+                }))
+            })))
             .child(
                 group()
                     .child(

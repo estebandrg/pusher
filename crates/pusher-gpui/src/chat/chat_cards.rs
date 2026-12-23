@@ -192,7 +192,7 @@ impl PusherApp {
             let source = m.text.clone();
             col = col.child(div().flex().items_start().gap_2().w_full()
                 .when(m.from_user, |d| d.pl_3().border_l_2().border_color(rgb(tokens::ACCENT)))
-                .child(div().flex_1().min_w_0().child(chat_markdown::markdown(&parsed.blocks, index)))
+                .child(div().flex_1().min_w_0().child(chat_markdown::transcript(&parsed.blocks, index, self.settings.density(crate::Area::Chat))))
                 .child(icon_action("copy-message", "copy", "Copy Markdown").size(px(26.))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(source.to_string())))));
         }

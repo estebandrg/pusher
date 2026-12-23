@@ -15,8 +15,6 @@ use gpui::{
 };
 use std::path::PathBuf;
 
-const THUMB_W: f32 = 64.0;
-const THUMB_H: f32 = 112.0;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Thumb {
@@ -102,7 +100,9 @@ impl PusherApp {
         }
     }
 
-    fn post_card(&self, s: &OvSlot, cx: &mut Context<Self>) -> Div {
+    fn post_card(&self, s: &OvSlot, narrow:bool, cx: &mut Context<Self>) -> Div {
+        let density = self.settings.density(crate::Area::Posts);
+        let thumb = if narrow { 48. } else { density.pick(46.,64.,98.) };
         let zone = jiff::tz::TimeZone::system();
         let (label, _, state_hue) = om::state_label(&s.state);
         let hue = om::account_hue(&s.account);
@@ -191,13 +191,13 @@ impl PusherApp {
         ui::glass_card()
             .flex()
             .items_start()
-            .gap(px(14.0))
-            .p(px(14.0))
+            .flex_none().gap(px(if narrow {6.} else {density.pick(8.,14.,20.)}))
+            .p(px(if narrow {8.} else {density.pick(8.,14.,20.)}))
             .child(
                 div()
                     .flex_none()
-                    .w(px(THUMB_W))
-                    .h(px(THUMB_H))
+                    .w(px(thumb))
+                    .h(px(thumb * 16. / 9.))
                     .rounded(px(10.0))
                     .overflow_hidden()
                     .bg(rgb(tokens::FIELD))
@@ -210,7 +210,7 @@ impl PusherApp {
             .children(go)
     }
 
-    pub(crate) fn posts_view(&self, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn posts_view(&self, f: &Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
         let o = &self.overview;
         let posts = om::posts(&o.slots);
         let header = div()
@@ -230,14 +230,14 @@ impl PusherApp {
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.overview_reload(cx))),
             );
         let body = self.overview_gate("Posts", cx).unwrap_or_else(|| {
-            let cards: Vec<_> = posts.iter().map(|s| self.post_card(s, cx)).collect();
+            let cards: Vec<_> = posts.iter().map(|s| self.post_card(s, width<480., cx)).collect();
             div()
                 .id("posts-scroll")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .gap(px(8.0))
+                .gap(px(self.settings.density(crate::Area::Posts).gap()))
                 .overflow_y_scroll()
                 .children(self.render_queue_card(f))
                 .children(cards.is_empty().then(|| {

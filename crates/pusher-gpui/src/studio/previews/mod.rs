@@ -6,8 +6,6 @@ use super::*;
 use gpui::{ObjectFit, StyledImage, img};
 use std::path::{Path, PathBuf};
 
-const TILE_W: f32 = 150.0;
-const TILE_H: f32 = 100.0;
 /// Tiles drawn at first; the rest wait behind "Show more" so a big library stays light.
 pub(crate) const MEDIA_PAGE: usize = 60;
 
@@ -128,6 +126,7 @@ impl PusherApp {
 
     pub(crate) fn studio_media(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
+        let density = self.settings.density(crate::Area::Library);
         let entries = self.media.entries().iter()
             .filter(|p| s.asset_kind.is_none_or(|kind| crate::drawer::kind_of(p).0 == kind));
         let total = entries.clone().count();
@@ -137,14 +136,14 @@ impl PusherApp {
             let on = s.media_selected.as_ref() == Some(p);
             let pick = p.clone();
             ui::glass_card().id(SharedString::from(format!("tile-{}", p.display())))
-                .flex().flex_col().gap_2().w(px(TILE_W)).flex_none().cursor_pointer()
+                .flex().flex_col().gap_2().w(px(density.pick(120.,150.,206.))).max_w_full().flex_none().cursor_pointer()
                 .p(px(5.0)).border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x20) })
                 .hover(|st| st.border_color(hex_a(tokens::ACCENT, 0x90)))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.studio.media_selected = if app.studio.media_selected.as_ref() == Some(&pick) { None } else { Some(pick.clone()) };
                     cx.notify();
                 }))
-                .child(div().w_full().h(px(TILE_H)).rounded(px(10.0)).overflow_hidden().bg(rgb(tokens::FIELD)).border_1().border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x1c) })
+                .child(div().w_full().h(px(density.pick(74.,100.,145.))).rounded(px(10.0)).overflow_hidden().bg(rgb(tokens::FIELD)).border_1().border_color(if on { rgb(tokens::ACCENT) } else { hex_a(tokens::TEXT, 0x1c) })
                     .child(self.media_picture(p, ObjectFit::Cover, false)))
                  .child(div().flex().items_center().gap_1().px_1().pb_1()
                     .child(ui::icon(crate::drawer::kind_of(p).0, 14.0, rgb(crate::drawer::kind_of(p).1)))
@@ -157,7 +156,7 @@ impl PusherApp {
             let (icon, _) = crate::drawer::kind_of(p);
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             ui::glass_card().flex().flex_col().flex_none().gap(px(8.0)).p(px(12.0))
-                .child(div().h(px(300.0)).w_full().rounded_md().overflow_hidden().bg(rgb(tokens::FIELD)).child(self.media_picture(p, ObjectFit::Contain, true)))
+                .child(div().h(px(density.pick(190.,300.,395.))).w_full().rounded_md().overflow_hidden().bg(rgb(tokens::FIELD)).child(self.media_picture(p, ObjectFit::Contain, true)))
                 .child(div().flex().items_center().gap(px(8.0))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
                     .child(pill(kind_name(icon), crate::drawer::kind_of(p).1))

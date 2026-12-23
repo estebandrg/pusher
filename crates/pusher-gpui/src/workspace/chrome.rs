@@ -46,21 +46,23 @@ impl PusherApp {
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| act(this, cx)))
     }
 
-    pub(crate) fn rail(&self, now: Instant, cx: &mut Context<Self>) -> Div {
-        let items: Vec<_> = RAIL.into_iter().map(|p| self.nav_item(p, now, cx)).collect();
+    pub(crate) fn rail(&self, now: Instant, height:f32, cx: &mut Context<Self>) -> Div {
+        let pitch = self.settings.density(Area::Navigation).rail_pitch(height);
+        let item = pitch-4.;
+        let items: Vec<_> = RAIL.into_iter().map(|p| self.nav_item(p, now, item, cx)).collect();
         let pos = self.nav.value(now);
         let indicator = div()
             .absolute()
             .left_0()
             .right_0()
-            .top(px(pos * NAV_PITCH))
-            .h(px(NAV_ITEM_H))
+            .top(px(pos * pitch))
+            .h(px(item))
             .rounded(px(12.0))
             .bg(ui::wash(0x4d1f37, 0x24111e))
             .shadow(vec![ui::glow_shadow(tokens::ACCENT, 0.15, 14.)])
             .border_1()
             .border_color(hex_a(tokens::ACCENT, 0x64))
-            .opacity(if self.page == Page::Chat { 0.0 } else { 1.0 });
+            .opacity(if self.page == Page::Chat || self.settings_open { 0.0 } else { 1.0 });
         ui::sidebar(self.settings.look.transparency())
             .w(px(tokens::RAIL_W))
             .h_full()
@@ -70,12 +72,14 @@ impl PusherApp {
             .items_center()
             .p(px(4.0))
             .child(
-                div()
+                div().id("navigation-scroll")
                     .relative()
                     .flex()
                     .flex_col()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .w_full()
-                    .gap(px(NAV_PITCH - NAV_ITEM_H))
+                    .gap(px(4.))
                     .child(indicator)
                     .children(items),
             )
@@ -84,26 +88,26 @@ impl PusherApp {
 
     }
 
-    pub(crate) fn nav_item(&self, page: Page, now: Instant, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn nav_item(&self, page: Page, now: Instant, item:f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let sid = SharedString::from(format!("nav-{}", page.label()));
         let m = self.mix(&sid, now);
-        let active = self.page == page;
+        let active = !self.settings_open && self.page == page;
         div()
             .id(sid.clone())
-            .aria_label(page.label())
+            .aria_label(page.label()).tab_index(0).flex_none()
             .relative()
             .flex()
             .items_center()
             .justify_center()
             .w_full()
-            .h(px(NAV_ITEM_H))
+            .h(px(item))
             .rounded(px(12.0))
             .bg(hex_a(tokens::ACCENT, if active { 0 } else { (0x16 as f32 * m) as u8 }))
             .cursor_pointer()
             .on_hover(self.hover_tween(&sid, cx))
             .child(ui::icon(
                 page.icon(),
-                21.0,
+                (item*0.56).clamp(17.,24.),
                 if active {
                     rgb(tokens::ACCENT)
                 } else {

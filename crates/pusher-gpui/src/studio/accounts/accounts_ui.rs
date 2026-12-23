@@ -444,7 +444,8 @@ impl PusherApp {
         let link = s.links.get(&id).filter(|l| l.state != "linked");
         let shown_name = a.display_name.clone().filter(|n| !n.is_empty());
         let keys = key_labels(&a.network);
-        let head = div().id(SharedString::from(format!("acc-{id}"))).flex().items_center().gap(px(12.0)).cursor_pointer()
+        let density = self.settings.density(crate::Area::Accounts);
+        let head = div().id(SharedString::from(format!("acc-{id}"))).flex().flex_wrap().items_center().gap(px(density.padding())).cursor_pointer()
             .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                 app.studio.acc_selected = if app.studio.acc_selected == Some(id) { None } else { Some(id) };
                 app.studio.acc_key.clear();
@@ -453,7 +454,7 @@ impl PusherApp {
                 cx.notify();
             }))
             .child(channel_avatar(&a.handle, hue, a.platform().0))
-            .child(div().flex().flex_col().flex_1().min_w_0()
+            .child(div().flex().flex_col().flex_1().min_w(px(110.))
                 .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(a.handle.clone()))
                 .children(shown_name.clone().map(|n| div().text_size(px(12.0)).text_color(muted(0.75)).truncate().child(n)))
                 .children((!a.note.is_empty()).then(|| div().text_size(px(11.5)).text_color(muted(0.5)).truncate().child(a.note.clone())))
@@ -616,6 +617,6 @@ impl PusherApp {
                         .children(limits_open.then(|| div().flex().flex_col().gap(px(3.0)).pl(px(18.0)).children(limits.iter().map(|l| small(l.clone())))))
                 }))
         });
-        ui::glass_card().flex().flex_none().flex_col().p(px(14.0)).child(head).children(stats).children(details)
+        ui::glass_card().flex().flex_none().flex_col().p(px(density.pick(8.,14.,21.))).child(head).children(stats).children(details)
     }
 }

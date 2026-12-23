@@ -42,13 +42,13 @@ impl Render for PusherApp {
         let page_t = logic::progress(frame.since, Duration::ZERO, Duration::from_millis(260));
         let content = if self.settings_open { self.settings_view(layout.composer, vh, cx).into_any_element() } else { match self.page {
             Page::Chat => self.chat_view(&frame, focused, layout.composer, vh, cx),
-            Page::Calendar => self.calendar_view(&frame, cx),
-            Page::Posts => self.posts_view(&frame, cx),
+            Page::Calendar => self.calendar_view(&frame, layout.composer, cx),
+            Page::Posts => self.posts_view(&frame, layout.composer, cx),
             Page::Metrics => self.metrics_view(cx),
-            Page::Accounts => self.accounts_view(&frame, layout.composer < 700.0, cx),
-            Page::Decisions => self.decisions_view(&frame, layout.composer < 700.0, cx),
-            Page::Studio => self.studio_view(&frame, layout.composer < 700.0, cx),
-            Page::Models => self.models_view(&frame, layout.composer < 700.0, cx),
+            Page::Accounts => self.accounts_view(&frame, self.settings.density(Area::Accounts).stacked(layout.composer), cx),
+            Page::Decisions => self.decisions_view(&frame, self.settings.density(Area::Decisions).stacked(layout.composer), cx),
+            Page::Studio => self.studio_view(&frame, self.settings.density(Area::Flow).stacked(layout.composer), cx),
+            Page::Models => self.models_view(&frame, self.settings.density(Area::Models).stacked(layout.composer), cx),
         }};
 
         if !ui::reduced_motion() && self.motion_active(now) {
@@ -68,9 +68,9 @@ impl Render for PusherApp {
             .bg(hex_a(tokens::CANVAS, canvas_alpha))
             .text_color(rgb(tokens::TEXT))
             .children(self.settings.prefs.background.then(|| if self.page == Page::Chat {
-                ui::chat_atmosphere(vw, vh).opacity(self.atmosphere_entry(&frame))
+                ui::chat_atmosphere(vw, vh, self.settings.prefs.atmosphere).opacity(self.atmosphere_entry(&frame))
             } else {
-                ui::backdrop(vw, vh)
+                ui::backdrop(vw, vh, self.settings.prefs.atmosphere)
             }))
             .child(self.top_strip(now, vw, layout.sessions.is_none(), cx))
             .child(
@@ -97,7 +97,7 @@ impl Render for PusherApp {
                             .child(content),
                     ))
                     .children((layout.compact == Some(Panel::Media)).then(|| self.media_drawer((vw - tokens::RAIL_W - 18.).max(0.), cx).flex_1()))
-                    .child(self.rail(now, cx))
+                    .child(self.rail(now, vh, cx))
                     .children(layout.media.map(|width| div().flex().flex_none()
                         .child(self.splitter(Panel::Media, width, cx))
                         .child(self.media_drawer(width, cx).flex_none().w(px(width))))),

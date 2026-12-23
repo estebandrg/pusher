@@ -4,8 +4,8 @@ mod preferences;
 mod view;
 use crate::persist::Saver;
 use appearance::Appearance;
-pub(crate) use preferences::{Area, Density, Preferences};
 use preferences::Section;
+pub(crate) use preferences::{Area, Atmosphere, Density, Preferences};
 use std::{
     path::Path,
     sync::{

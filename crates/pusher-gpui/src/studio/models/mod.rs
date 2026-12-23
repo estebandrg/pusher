@@ -74,6 +74,7 @@ fn option(id: SharedString, label: String, chosen: bool, hue: u32) -> Stateful<D
 
 impl PusherApp {
     pub(crate) fn models_view(&self, frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let density = self.settings.density(crate::Area::Models);
         let s = &self.studio;
         let nav = [("Setup", false), ("Usage", true)].map(|(label, usage)| {
             option(label.into(), label.into(), usage == s.show_usage, tokens::ACCENT)
@@ -93,9 +94,9 @@ impl PusherApp {
             let voice = roles.len();
             let active = s.open_role.filter(|&i| i <= voice)
                 .or_else(|| roles.iter().position(|(id, _)| id == "planner")).unwrap_or(0);
-            let mut rail = div().flex().flex_col().gap_2().flex_none()
+            let mut rail = div().flex().flex_col().gap(px(density.pick(4.,8.,14.))).flex_none()
                 .when(narrow, |d| d.flex_row().flex_wrap().w_full())
-                .when(!narrow, |d| d.w(px(248.)));
+                .when(!narrow, |d| d.w(px(density.pick(211.,248.,295.))));
             for i in 0..=voice {
                 let (role, label) = roles.get(i).map(|(r,l)| (r.as_str(), l.as_str())).unwrap_or(("voice", "Voiceover"));
                 let saved = s.assignments.iter().find(|a| a.role == role);
@@ -139,10 +140,10 @@ impl PusherApp {
             }
             let panel = div().min_w_0().when(!narrow, |d| d.flex_1()).when(narrow, |d| d.w_full())
                 .child(ui::reveal_choice(format!("setup-{active}-{provider}"), editor));
-            scroll = scroll.child(div().flex().items_start().gap_4().when(narrow, |d| d.flex_col()).child(rail).child(panel));
+            scroll = scroll.child(div().flex().items_start().gap(px(density.pick(8.,16.,22.))).when(narrow, |d| d.flex_col()).child(rail).child(panel));
             scroll.into_any_element()
         });
-        div().id("models-page").flex().flex_col().flex_1().min_h_0().min_w_0().p_4().gap_4()
+        div().id("models-page").flex().flex_col().flex_1().min_h_0().min_w_0().p(px(density.pick(9.,16.,22.))).gap(px(density.gap()))
             .child(div().flex().items_center().flex_wrap().gap_2().child(ui::page_title("cpu", "Models"))
                 .child(div().flex_1()).children(nav)
                 .child(crate::decisions::icon_action("models-reload", "refresh-cw", "Reload models")

@@ -41,8 +41,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokens::{hex_a, muted};
 
 const HOVER_MS: u64 = 190;
-const NAV_PITCH: f32 = 42.0;
-const NAV_ITEM_H: f32 = 38.0;
 
 const SPLITTER_STEP: f32 = 16.0;
 const PAGE_ANIM_MS: u64 = 2_000;

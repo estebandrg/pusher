@@ -591,11 +591,13 @@ impl PusherApp {
         )
     }
 
-    pub(crate) fn calendar_view(&self, _f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn calendar_view(&self, _f: &Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
         let o = &self.overview;
         let zone = tz();
         let now = now_secs();
         let monday = om::week_start(now, o.week, &zone);
+        let density = self.settings.density(crate::Area::Calendar);
+        let agenda = density.agenda(width);
         let header = div()
             .flex()
             .flex_none()
@@ -648,7 +650,7 @@ impl PusherApp {
 
         let body = self
             .overview_gate("The calendar and its posts", cx)
-            .unwrap_or_else(|| self.calendar_body(&zone, now, monday, cx));
+            .unwrap_or_else(|| self.calendar_body(&zone, now, monday, agenda, cx));
         div()
             .id("calendar-page")
             .flex()
@@ -656,8 +658,8 @@ impl PusherApp {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .p(px(12.0))
-            .gap(px(8.0))
+            .p(px(density.padding()))
+            .gap(px(density.gap()))
             .child(header)
             .children(
                 o.message
@@ -673,8 +675,10 @@ impl PusherApp {
         zone: &TimeZone,
         now: i64,
         monday: jiff::civil::Date,
+        agenda: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let density = self.settings.density(crate::Area::Calendar);
         let o = &self.overview;
         let accounts = om::accounts_of(&o.slots);
         let mut filters = vec![
@@ -746,10 +750,12 @@ impl PusherApp {
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
+                    .when(agenda, |d| d.flex_none().w_full())
+                    .when(!agenda, |d| d.flex_1())
                     .min_w_0()
-                    .gap(px(5.0))
-                    .child(head)
+                    .gap(px(density.pick(3.,5.,9.)))
+                    .child(head.when(agenda, |d| d.justify_start().px_2()
+                        .child(div().flex_1()).child(caption(&format!("{} posts",entries.len())))))
                     .children(entries)
             })
             .collect();
@@ -790,7 +796,8 @@ impl PusherApp {
                     .child(caption("Account"))
                     .children(filters),
             )
-            .child(div().flex().items_start().gap(px(6.0)).children(columns))
+            .child(div().flex().flex_none().items_start().gap(px(density.pick(4.,6.,10.)))
+                .when(agenda, |d| d.flex_col()).children(columns))
             .children(empty.map(|(t, h)| ui::empty_state("calendar", t, h)))
             .children(details)
             .into_any_element()
@@ -807,7 +814,7 @@ impl PusherApp {
             .flex()
             .gap(px(6.0))
             .px(px(6.0))
-            .py(px(5.0))
+            .py(px(self.settings.density(crate::Area::Calendar).pick(3.,5.,10.)))
             .rounded_md()
             .border_1()
             .border_color(if selected {
