@@ -245,7 +245,7 @@ fn opt_speed(o: &Map<String, Value>) -> Result<Option<f64>, String> {
     number(o, "speed", false)
 }
 
-/// `variant.voiceover`: speak the variant's script (or `text`) with a Fish voice into `voiceovers/` and attach it.
+/// `variant.voiceover`: speak the variant's script (or `text`) with the workspace voice provider into `voiceovers/` and attach it.
 pub(crate) fn voiceover(store: &Shared, data: &Path, ws: i64, o: &Map<String, Value>) -> Result<Value, String> {
     only(o, &["variant", "voice", "text", "model", "speed", "language"])?;
     let id = int(o, "variant")?;
@@ -262,7 +262,7 @@ pub(crate) fn voiceover(store: &Shared, data: &Path, ws: i64, o: &Map<String, Va
     };
     let req = crate::fish::CreateRequest { text: spoken.clone(), voice, model, format: "mp3".into(), speed: opt_speed(o)?, language: opt_text(o, "language")?.to_owned(), folder: VOICE_FOLDER.into(), name: String::new() };
     let library = library_of(store, ws)?;
-    let made = crate::fish::create(data, &library, &req).map_err(|e| crate::fish::redact(data, &e))?;
+    let made = crate::fish::produce(data, &library, &req, &pusher_core::creative::Profile::load(data, ws)?).map_err(|e| crate::fish::redact(data, &e))?;
     let (audio_file, words_file) = (made["audio"].as_str().unwrap_or(""), made["words_file"].as_str().unwrap_or(""));
     let attach = || -> Result<Option<Value>, String> {
         let st = lock(store);

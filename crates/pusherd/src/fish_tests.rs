@@ -488,3 +488,19 @@ fn voice_commands_search_get_and_create_into_the_workspace_library() {
     drop(f);
     cleanup(&data);
 }
+
+#[test]
+fn kokoro_commands_are_local_and_models_cannot_switch_providers() {
+    let (data, _) = dirs();
+    let s = shared();
+    let ws = s.lock().unwrap().create_workspace("Local", Some(data.parent().unwrap().to_str().unwrap()), 1).unwrap();
+    let path = Profile::path(&data, ws);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, r#"{"voice":"kokoro"}"#).unwrap();
+    let found = run(&s, &data, "voice.search", json!({"workspace":ws,"language":"es","query":"dora"})).unwrap();
+    assert_eq!(found["voices"][0]["id"], "ef_dora");
+    assert_eq!(run(&s, &data, "voice.get", json!({"workspace":ws,"id":"ef_dora"})).unwrap()["languages"], json!(["es"]));
+    let error = run(&s, &data, "voice.create", json!({"workspace":ws,"text":"Hola", "voice":"default","model":"s3-pro"})).unwrap_err();
+    assert!(error.contains("Kokoro"), "{error}");
+    cleanup(&data);
+}

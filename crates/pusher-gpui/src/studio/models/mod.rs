@@ -2,6 +2,12 @@
 
 use super::*;
 
+impl Studio {
+    pub(crate) fn clear_narration_draft(&mut self) {
+        self.fish_key.clear();
+    }
+}
+
 const CHART_H: f32 = 120.0;
 const CHART_DAYS: i64 = 14;
 /// Fish Audio models offered as the default (the daemon accepts any well-formed name).
@@ -52,6 +58,7 @@ fn brand(provider: &str) -> &str {
         "opencode" => "OpenCode",
         "codex" => "Codex",
         "fish" => "Fish Audio",
+        "kokoro" => "Kokoro · Local",
         other => other,
     }
 }
@@ -92,6 +99,8 @@ impl PusherApp {
             }
             let roles = &s.roles[..s.roles.len().min(s.model_text.len())];
             let voice = roles.len();
+            let narration = self.creative.as_ref().map(|p| p.provider()).unwrap_or("unavailable");
+            let speaker = self.creative.as_ref().map(|p| p.get("speaker")).unwrap_or("");
             let active = s.open_role.filter(|&i| i <= voice)
                 .or_else(|| roles.iter().position(|(id, _)| id == "planner")).unwrap_or(0);
             let mut rail = div().flex().flex_col().gap(px(density.pick(4.,8.,14.))).flex_none()
@@ -100,7 +109,7 @@ impl PusherApp {
             for i in 0..=voice {
                 let (role, label) = roles.get(i).map(|(r,l)| (r.as_str(), l.as_str())).unwrap_or(("voice", "Voiceover"));
                 let saved = s.assignments.iter().find(|a| a.role == role);
-                let (provider, model) = if i == voice { ("fish", s.fish_model.as_str()) }
+                let (provider, model) = if i == voice { (narration, if narration == "fish" { s.fish_model.as_str() } else { speaker }) }
                     else { saved.map(|a| (a.provider.as_str(), a.model.as_str())).unwrap_or(("", "")) };
                 let hue = if active == i { tokens::ACCENT } else { tokens::LABEL };
                 let item = option(format!("role-{i}").into(), label.into(), active == i, hue)
@@ -119,7 +128,7 @@ impl PusherApp {
                 rail = rail.child(crate::reveal(item, frame.t(i)));
             }
             let (role, label) = roles.get(active).map(|(r,l)| (r.as_str(),l.as_str())).unwrap_or(("voice", "Voiceover"));
-            let provider = if active == voice { "fish" } else if role == "photos-creator" { "codex" } else { &s.model_provider[active] };
+            let provider = if active == voice { narration } else if role == "photos-creator" { "codex" } else { &s.model_provider[active] };
             let hue = provider_hue(provider);
             let mut editor = div().flex().flex_col().gap_4().rounded(px(20.)).border_1()
                 .border_color(hex_a(hue, 0x42)).bg(ui::wash(0x281d29, 0x110f16))
@@ -131,7 +140,13 @@ impl PusherApp {
                     .child(div().text_size(px(25.)).font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
                     .child(div().max_w(px(470.)).text_size(px(13.)).text_color(muted(0.82)).child(describe(role))));
             if active == voice {
-                editor = editor.child(self.models_fish(cx));
+                editor = editor.child(div().px_5().child(self.creative_controls(true, cx)));
+                if narration == "fish" {
+                    editor = editor.child(self.models_fish(cx));
+                } else if narration == "kokoro" {
+                    editor = editor.child(div().px_5().text_size(px(13.)).text_color(muted(0.8))
+                        .child("Offline · Requires kokoro-onnx and local v1.0 weights. Spanish: ef_dora, em_alex, em_santa. Word timings are estimated. No Fish credits used."));
+                }
             } else {
                 let usage = s.usage.iter().filter(|u| u.role == role).fold((0,0), |(c,t),u| (c+u.calls,t+u.input+u.output+u.cache));
                 editor = editor.child(self.models_editor(active, role, cx))

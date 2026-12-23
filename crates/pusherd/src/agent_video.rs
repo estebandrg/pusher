@@ -205,7 +205,7 @@ fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64,
     let mut saved = String::new();
     if let Some(vo) = make {
         let text = flow::text(vo, "text")?.to_owned();
-        let voice = flow::text(vo, "voice").map_err(|_| "audio.voice.voice must name the Fish voice: its title or its 32-character id (voice.search finds them).".to_owned())?.to_owned();
+        let voice = flow::text(vo, "voice").map_err(|_| "audio.voice.voice must name a voice from voice.search, or default for Kokoro.".to_owned())?.to_owned();
         let speed = match vo.get("speed") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_f64().ok_or("speed must be a number")?),
@@ -216,23 +216,24 @@ fn audio_part(ctx: &Ctx, library: &Path, m: &Map<String, Value>, requested: f64,
             m => Some(m.to_owned()),
         };
         let data = flow::data_dir()?;
-        let model = Some(model.unwrap_or_else(|| fish::default_model(&data)));
+        let profile = pusher_core::creative::Profile::load(&data, ctx.ws)?;
+        let model = if profile.provider() == "fish" { Some(model.unwrap_or_else(|| fish::default_model(&data))) } else { model };
         let r = fish::CreateRequest { text: text.clone(), voice, model, format: "mp3".into(), speed, language: opt("language")?, folder: variant_audio::VOICE_FOLDER.into(), name: String::new() };
-        let key = voice_key(&r);
+        let key = json!([profile.provider(),profile.get("speaker"),voice_key(&r)]).to_string();
         let cached = turn.voices.get(&key).filter(|v| variant_audio::parse_voice(library,
             &json!({"file":v["audio"], "words_file":v["words_file"]})).is_ok());
         let (made, reused) = if let Some(made) = cached {
             (made.clone(), true)
         } else {
             crate::stop::check()?;
-            let made = fish::create(&data, library, &r)
+            let made = fish::produce(&data, library, &r, &profile)
                 .map_err(|e| format!("The voice could not be made, so no video was created: {}", fish::redact(&data, &e)))?;
             turn.voices.insert(key, made.clone());
             (made, false)
         };
         let (file, words) = (made["audio"].as_str().unwrap_or("").to_owned(), made["words_file"].as_str().unwrap_or("").to_owned());
         req.insert("voice".into(), json!({"file": file, "words_file": words}));
-        voice_report = json!({"made": !reused, "reused": reused, "title": made["voice"]["title"], "id": made["voice"]["id"], "file": file, "words_file": words, "model": made["model"], "spoken": text});
+        voice_report = json!({"made": !reused, "reused": reused, "title": made["voice"]["title"], "id": made["voice"]["id"], "file": file, "words_file": words, "model": made["model"], "spoken": text, "provider": profile.provider(), "timing": made["timing"].as_str().unwrap_or("provider")});
         saved = format!(" The voice was saved as {file} in the library.");
     } else if let Some(v) = req.get("voice") {
         voice_report = json!({"made": false, "title": null, "id": null, "file": v["file"], "words_file": v["words_file"]});

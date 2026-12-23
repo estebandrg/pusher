@@ -15,6 +15,8 @@
 //! pages concatenate); wav chunks that each carry a RIFF header are merged into
 //! one file (later headers dropped, the first one's sizes patched).
 
+mod kokoro;
+use pusher_core::creative::Profile;
 use crate::flow::{self, Shared};
 use crate::http::{self, Body, Request};
 use serde_json::{json, Value};
@@ -346,6 +348,7 @@ fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<String, 
     for n in 1.. {
         let used = if n == 1 { stem.to_owned() } else { format!("{stem}-{n}") };
         let name = format!("{used}.{ext}");
+        if dir.join(format!("{used}.words.json")).symlink_metadata().is_ok() { continue; }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
             Ok(mut f) => {
                 f.write_all(bytes).map_err(|e| format!("Could not save {name}: {e}"))?;
@@ -471,7 +474,12 @@ pub struct CreateRequest {
 }
 
 /// Speak `text` with a voice and save `<folder>/<slug>.<ext>` plus its `<stem>.words.json` in `library`.
+#[cfg(test)]
 pub fn create(data_dir: &Path, library: &Path, r: &CreateRequest) -> Result<Value, String> {
+    produce(data_dir, library, r, &Profile::load(data_dir, 1)?)
+}
+
+pub fn produce(data_dir: &Path, library: &Path, r: &CreateRequest, profile: &Profile) -> Result<Value, String> {
     let text = r.text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err(format!("The text to speak must be 1-{MAX_TEXT_CHARS} characters."));
@@ -493,12 +501,15 @@ pub fn create(data_dir: &Path, library: &Path, r: &CreateRequest) -> Result<Valu
     if !language.is_empty() {
         valid_language(language)?;
     }
+    folder_parts(&r.folder)?;
+    if profile.provider() == "kokoro" {
+        return kokoro::create(profile, library, r);
+    }
     let model = match &r.model {
         Some(m) => m.trim().to_owned(),
         None => default_model(data_dir),
     };
     valid_model(&model)?;
-    folder_parts(&r.folder)?;
     read_key(data_dir)?;
 
     let (id, title) = resolve_voice(data_dir, voice)?;
@@ -531,19 +542,27 @@ pub fn create(data_dir: &Path, library: &Path, r: &CreateRequest) -> Result<Valu
     if words.is_empty() {
         return Err("Fish Audio returned no word timings for this audio, so nothing was saved.".into());
     }
+    save(library, r, &audio, json!({"duration":duration, "words":words}), json!({"id":id,"title":title}), &model)
+}
+
+fn save(library:&Path, r:&CreateRequest, audio:&[u8], side:Value, voice:Value, model:&str) -> Result<Value,String> {
+    use std::io::Write;
     let dir = ensure_folder(library, &r.folder)?;
-    let stem = write_new(&dir, &slug(if r.name.trim().is_empty() { text } else { &r.name }), ext, &audio)?;
+    let ext = &r.format;
+    let stem = write_new(&dir, &slug(if r.name.trim().is_empty() { r.text.trim() } else { &r.name }), ext, audio)?;
+    let output = dir.join(format!("{stem}.{ext}"));
     let sidecar = dir.join(format!("{stem}.words.json"));
-    let side = json!({"duration": duration, "words": words}).to_string();
-    std::fs::write(&sidecar, side).map_err(|e| format!("Could not save the word timings: {e}"))?;
+    let result = std::fs::File::create_new(&sidecar).and_then(|mut file| {
+        file.write_all(side.to_string().as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(&sidecar); })
+    });
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&output);
+        return Err(format!("Could not save the word timings: {e}"));
+    }
     let rel = |p: &Path| p.strip_prefix(library).unwrap_or(p).to_string_lossy().into_owned();
-    Ok(json!({
-        "audio": rel(&dir.join(format!("{stem}.{ext}"))),
-        "words_file": rel(&sidecar),
-        "duration": duration,
-        "voice": {"id": id, "title": title},
-        "model": model,
-    }))
+    let mut report = json!({"audio":rel(&output),"words_file":rel(&sidecar),"duration":side["duration"],"voice":voice,"model":model});
+    if let Some(timing) = side.get("timing") { report["timing"] = timing.clone(); }
+    Ok(report)
 }
 
 // ---------------------------------------------------------------- commands --
@@ -601,10 +620,16 @@ fn command_in(store: &Shared, data: &Path, name: &str, body: &str) -> Result<Val
                     None | Some(Value::Null) => 1,
                     Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("page must be a whole number")?,
                 };
+                if Profile::load(&data, ws)?.provider() == "kokoro" {
+                    return kokoro::search(flow::opt_text(o,"query")?, flow::opt_text(o,"language")?, flow::opt_flag(o,"mine",false)?, page);
+                }
                 search(&data, flow::opt_text(o, "query")?, flow::opt_text(o, "language")?, flow::opt_flag(o, "mine", false)?, page).map_err(|e| redact(&data, &e))
             }
             "voice.get" => {
                 flow::only(o, &["id"])?;
+                if Profile::load(&data, ws)?.provider() == "kokoro" {
+                    return kokoro::get(flow::text(o,"id")?);
+                }
                 get(&data, flow::text(o, "id")?).map_err(|e| redact(&data, &e))
             }
             "voice.create" => {
@@ -628,7 +653,7 @@ fn command_in(store: &Shared, data: &Path, name: &str, body: &str) -> Result<Val
                     name: flow::opt_text(o, "name")?.to_owned(),
                 };
                 let (library, _) = crate::still::workspace_dirs(store, ws)?;
-                create(&data, &library, &req).map_err(|e| redact(&data, &e))
+                produce(&data, &library, &req, &Profile::load(&data, ws)?).map_err(|e| redact(&data, &e))
             }
             _ => unreachable!("listed in OURS"),
         }

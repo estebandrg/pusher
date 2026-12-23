@@ -835,6 +835,10 @@ fn verified_video(data: &Value) -> bool {
 
 fn prompt(ctx: &Ctx, round: usize, transcript: &[String]) -> Result<String, String> {
     let history: Vec<String> = ctx.history.iter().map(|(role, text)| format!("{}: {text}", if role == "user" { "Owner" } else { "Pusher" })).collect();
+    let profile = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?;
+    let narration = if profile.provider() == "kokoro" {
+        format!("Kokoro offline, voice=default uses {}. Omit model. Timings are estimates. Never ask for a Fish key.",profile.get("speaker"))
+    } else { "Fish Audio (spends credit): name a title or 32-hex voice id.".to_owned() };
     let attached = if ctx.media.is_empty() {
         String::new()
     } else {
@@ -876,7 +880,7 @@ give elements ids and position them absolutely inside the 1080x1920 canvas; anim
 those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). \
 Use inline SVG and CSS for drawings (no external scripts or fonts). `assets` lists files of the media library (images, clips, sounds: the photos you made, voiceovers, anything library.list shows); each is copied into the video and \
 you use it in the markup as assets/<name>: the answer gives the mapping (library path → assets/<name>, the name is the file's name in lower case with dashes, a repeated name gets -2); the page may read only those files, data: and https addresses. \
-`audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon speaks `text` with the Fish Audio voice named by `voice`, a title or a 32-hex id, saves it in the library folder voiceovers/, and spends the owner's credit) \
+`audio.voice` is a voice-over: either {{text, voice, speed?, language?, model?}} (the daemon saves narration to voiceovers/. Workspace provider: {narration}) \
 or {{file, words_file?}} (a voice already in the library). `audio.music` {{file, volume?}} is a library sound that gives way to the voice; `audio.sfx` [{{file, at (second), volume?}}]; `audio.captions` true shows word-synced captions (needs a voice). \
 The video lasts max(duration, voice length + 0.6 s), at most 60 s: write the animation for the final length that the answer reports (the timeline already ends there; if the voice is longer than `duration`, your tweens must still fill it, so ask for the final length you want). \
 If the error includes repair_step=N, prefer create_video {{repair_step:N, append_css?: string, edits?: [{{field: html|css|script, find: exact unique text, replace: text}}]}}. It reuses the latest failed source, assets and audio; do not rewrite the whole video. \

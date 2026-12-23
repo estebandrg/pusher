@@ -211,6 +211,8 @@ pub struct PusherApp {
     search_focus: FocusHandle,
 
     settings: settings::Settings,
+    creative: Result<pusher_core::creative::Profile, String>,
+    creative_error: Option<String>,
     applied_background: Option<WindowBackgroundAppearance>,
     settings_open: bool,
     settings_gear_focus: FocusHandle,

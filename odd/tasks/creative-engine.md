@@ -1,0 +1,18 @@
+# Creative Engine and user-selected narration
+feat/consolidate · ask-on-risk · ~3000 authored lines · cargo test --offline --locked --workspace -- --test-threads=2
+Direct inline per owner after unavailable delegated model. RDD disabled locally. Preserve existing diff. No real provider charges, downloads, publishing or remote execution.
+## Specs
+S1 "aun asi, que fish audio no sea descartado, generar con kokoro o fish audio son opciones de configuracion del usuario." Preserve Fish as default; local Kokoro and Fish in Models, direct voice, variants and chat. No implicit fallback. Test isolation and failure.
+S2 "Dale implementa todo eso." Intelligence: creative direction, contextual skills, reusable components, brand memory, roles, cost and production settings.
+S3 "Dale implementa todo eso." Production: storyboard, modular scenes, formats, FPS, audio cues, music, timing and editing.
+S4 "Dale implementa todo eso." Quality: snapshots, visual and audio inspection, repairs, previews and version history.
+S5 "ok, preparame los mega cambios para aplicar a pusher sobre todo lo que viste que nos puede mejorar las cosas." Evolution: local media tools, reusable assets and feedback from workspace metrics. Keep third-party services opt-in.
+## Tasks
+T1 S1 inline active · voice providers
+T2 S2 inline pending · controls, routing and direction
+T3 S3 inline pending · scene composition and audio
+T4 S4 inline pending · review and revisions
+T5 S5 inline pending · library and learning
+## Log
+L1 ok, preparame los mega cambios para aplicar a pusher sobre todo lo que viste que nos puede mejorar las cosas. aun asi, que fish audio no sea descartado, generar con kokoro o fish audio son opciones de configuracion del usuario. bajo esto. hace todo vos.
+L2 Earlier accepted proposal: "Dale implementa todo eso." Existing 17-file patch and media_preview.rs excluded. Kokoro dependencies and weights absent; implement without implicit downloads and verify via fixtures.

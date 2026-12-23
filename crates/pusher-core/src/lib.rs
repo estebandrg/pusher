@@ -1,6 +1,7 @@
 //! Shared types for the Pusher daemon and its clients (the GPUI app later).
 
 pub mod audio;
+pub mod creative;
 pub mod instagram;
 pub mod library_trash;
 pub mod media_folders;

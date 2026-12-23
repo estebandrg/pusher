@@ -49,6 +49,8 @@ impl PusherApp {
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),
 
+            creative: pusher_core::creative::Profile::read(&client.local_dir().join("creative.json")),
+            creative_error: None,
             settings: settings::Settings::load(&client.data_dir()),
             applied_background: None,
             settings_open: std::env::var("PUSHER_START_PAGE").as_deref() == Ok("settings"),

@@ -804,3 +804,50 @@ fn glass_slider(level: u8, cx: &mut Context<PusherApp>) -> Stateful<Div> {
             app.customize(|_, a| *a = a.adjust(delta), cx)
         }))
 }
+
+impl PusherApp {
+    /// Provider selection is workspace state, not an app-wide appearance preference.
+    pub(crate) fn creative_controls(&self, voice: bool, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap_3().min_w_0();
+        let profile = match &self.creative {
+            Ok(p) => p,
+            Err(e) => return body.child(hint(e.clone())),
+        };
+        for &(key, label, values) in pusher_core::creative::OPTIONS {
+            if voice != matches!(key, "voice" | "speaker") || (key == "speaker" && profile.provider() != "kokoro") {
+                continue;
+            }
+            let mut choices = div().flex().flex_wrap().gap_2();
+            for &value in values {
+                let caption = match value {
+                    "fish" => "Fish Audio · Cloud",
+                    "kokoro" => "Kokoro · Local",
+                    other => other,
+                };
+                choices = choices.child(
+                    ui::choice(format!("creative-{key}-{value}").into(), caption, profile.get(key) == value, tokens::LILAC)
+                        .child(caption)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let path = app.client.local_dir().join("creative.json");
+                            let saved = pusher_core::creative::Profile::read(&path).and_then(|mut updated| {
+                                updated.set(key, value)?;
+                                super::appearance::save_record(&path, &updated.encode()).map_err(|e| e.to_string())?;
+                                Ok(updated)
+                            });
+                            match saved {
+                                Ok(profile) => {
+                                    if key == "voice" { app.studio.clear_narration_draft(); }
+                                    app.creative = Ok(profile);
+                                    app.creative_error = None;
+                                }
+                                Err(e) => app.creative_error = Some(format!("Not saved: {e}")),
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(title(label)).child(choices);
+        }
+        body.children(self.creative_error.clone().map(hint))
+    }
+}
