@@ -1616,7 +1616,10 @@ pub(super) mod tests {
                 "input":10,"output":5,"cache_read":0,"cache_write":0,"usd":null}]}}]));
         assert_eq!(lock(&s).get_ai_job(c.job).unwrap().unwrap().state, "done");
         let p = r.prompts.lock().unwrap()[0].clone();
-        assert!(p.contains("NEVER refuse") && p.contains("hazme un video") && p.contains("¿qué video?") && p.contains("Linked accounts:\n(none)"), "{p}");
+        assert!(p.contains("Never fabricate missing inputs or substitute another deliverable")
+            && p.contains("ask for the specific missing material or approval")
+            && !p.contains("NEVER refuse"));
+        assert!(p.contains("hazme un video") && p.contains("¿qué video?") && p.contains("Linked accounts:\n(none)"), "{p}");
         assert_eq!(lock(&s).usage_summary(0).unwrap()[0].calls, 1, "usage is recorded");
         let _ = std::fs::remove_dir_all(&base);
     }

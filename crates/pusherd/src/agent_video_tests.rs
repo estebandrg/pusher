@@ -598,3 +598,58 @@ fn footage_analysis_finds_the_action_and_hybrid_adds_it_behind_graphics() {
     assert!(page.find("<video ").unwrap()<page.find("id=\"dot\"").unwrap());
     assert!(page.contains("data-media-start=\"2\""));
 }
+
+#[test]
+fn auto_continuation_keeps_the_approved_source_requirement() {
+    let w = world("continue-footage");
+    let runner = Script::new(vec![act("Making it", vec![("create_video", circle())]), act("Done", vec![])]);
+    let mut c = ctx(&w.s, runner, &w.base, ok_check());
+    c.message = "Continue".into();
+    c.history = vec![
+        ("user".into(), "A seven-second posing edit for TikTok".into()),
+        ("assistant".into(), "Imported `youtube-abc_123-AZ9-12-1234.mp4` into Media. Send “Continue” to edit this clip with your original brief.".into()),
+    ];
+    run(&c);
+    nothing_rendered(&w, &c);
+    let cards = steps(&c);
+    assert!(cards.iter().any(|s| s["tool"] == "create_video" && s["status"] == "failed"));
+}
+
+#[test]
+#[ignore = "requires the pinned HyperFrames CLI, Chrome and FFmpeg"]
+fn real_footage_round_trip_preserves_source_offsets_and_cut_order() {
+    use pusher_core::render::Renderer;
+    use std::process::Command;
+    let w = world("real-footage");
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/hyperframes/node_modules");
+    let src = w.lib.join("two colors.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=180x320:r=24:d=2",
+               "-f", "lavfi", "-i", "color=c=blue:s=180x320:r=24:d=2",
+               "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "libx264"])
+        .arg(&src).status().unwrap();
+    assert!(status.success());
+    let spec = json!({"title":"Reverse the cuts","duration":2,
+        "footage":[{"file":"two colors.mp4","in":2.5},{"file":"two colors.mp4","in":0.5}]});
+    let runner = Script::new(vec![act("Edit", vec![("create_video", spec)]), act("Done", vec![])]);
+    let mut c = ctx(&w.s, runner, &w.base, ok_check());
+    c.visual_mode = VisualMode::Footage;
+    run(&c);
+    let (_, mut job) = lock(&w.s).claim_next().unwrap().expect("real edit queued");
+    let page = job.project_dir.join("index.html");
+    let html = std::fs::read_to_string(&page).unwrap();
+    std::fs::copy(tools.join("hyperframes/dist/vendor/npm/gsap@3.15.0/dist/gsap.min.js"),
+                  job.project_dir.join("gsap.min.js")).unwrap();
+    std::fs::write(&page, html.replace(GSAP_CDN, "./gsap.min.js")).unwrap();
+    job.quality = Quality::Draft;
+    let renderer = crate::hyperframes::HyperFramesRenderer::new(tools.join(".bin/hyperframes"));
+    let result = renderer.render(&job).unwrap();
+    assert!((result.duration_secs - 2.).abs() < 0.1);
+    for (time, dominant) in [("0.5", 2), ("1.5", 0)] {
+        let sample = Command::new("ffmpeg").args(["-v","error","-ss",time,"-i"]).arg(&job.output)
+            .args(["-frames:v","1","-vf","scale=1:1","-pix_fmt","rgb24","-f","rawvideo","-"]).output().unwrap();
+        assert!(sample.status.success());
+        assert_eq!(sample.stdout.len(), 3);
+        assert!(sample.stdout[dominant] > 180 && sample.stdout[2-dominant] < 60, "{time}: {:?}", sample.stdout);
+    }
+}

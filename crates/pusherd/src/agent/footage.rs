@@ -5,11 +5,31 @@ use std::{fmt::Write, process::Command};
 
 pub(super) const MISSING: &str = "This edit needs real footage. Choose a matching library clip or ask the owner to supply or authorize one. Do not substitute drawings or claim a finished video.";
 
+/// A short follow-up has no subject keywords of its own. The import receipt can
+/// constrain the next edit, but cannot grant access or authorize a download.
+fn continued_clip(ctx: &Ctx) -> Option<&str> {
+    if !matches!(
+        ctx.message
+            .trim_end_matches(['.', '!'])
+            .to_lowercase()
+            .as_str(),
+        "continue" | "go ahead" | "seguí" | "segui" | "continúa" | "continuá" | "continua" | "dale"
+    ) {
+        return None;
+    }
+    let (role, receipt) = ctx.history.last()?;
+    let name = receipt.strip_prefix("Imported `")?.split_once('`')?.0;
+    (role == "assistant" && name.starts_with("youtube-") && name.ends_with(".mp4")).then_some(name)
+}
+
 fn requires_video(ctx: &Ctx) -> bool {
     match ctx.visual_mode {
         VisualMode::Footage | VisualMode::Hybrid => true,
         VisualMode::Motion => false,
         VisualMode::Auto => {
+            if continued_clip(ctx).is_some() {
+                return true;
+            }
             let t = ctx.message.to_lowercase();
             let has = |terms: &[&str]| terms.iter().any(|term| t.contains(term));
             if has(&[
@@ -220,6 +240,13 @@ pub(super) fn plan(ctx: &Ctx, compiled: &mut Value, library: &Path) -> Result<Ve
         .as_array()
         .filter(|v| (1..=16).contains(&v.len()))
         .ok_or("Provide 1–16 footage cuts.")?;
+    if let Some(name) = continued_clip(ctx)
+        && !list.iter().any(|shot| shot["file"] == name)
+    {
+        return Err(format!(
+            "Continue the edit with the imported footage: {name}."
+        ));
+    }
     let mut assets = match compiled.get("assets") {
         Some(v) => v.as_array().ok_or("assets must be a list.")?.clone(),
         None => vec![],
