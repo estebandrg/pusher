@@ -4,6 +4,7 @@ use pusher_core::render::{RenderError, RenderJob, RenderOutput, Renderer};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 fn cmd_err(what: &str, detail: impl ToString) -> RenderError {
     RenderError::Command {
@@ -107,11 +108,14 @@ impl HyperFramesRenderer {
 
 impl Renderer for HyperFramesRenderer {
     fn render(&self, job: &RenderJob) -> Result<RenderOutput, RenderError> {
-        let check = crate::stop::output(Command::new(&self.cli)
+        let check = crate::stop::output_within(Command::new(&self.cli)
             .args(["check", "--json"])
-            .current_dir(&job.project_dir))
+            .current_dir(&job.project_dir), Duration::from_secs(120))
             .map_err(|e| cmd_err("check", e))?;
         parse_check(&String::from_utf8_lossy(&check.stdout))?;
+        if !check.status.success() {
+            return Err(cmd_err("check", format!("HyperFrames exited with {}", check.status)));
+        }
 
         let mut render_cmd = Command::new(&self.cli);
         render_cmd.args(["render", "--quality", job.quality.as_cli_arg()]);
@@ -121,9 +125,9 @@ impl Renderer for HyperFramesRenderer {
             }
             render_cmd.args(["--fps", &fps]);
         }
-        let render = crate::stop::output(render_cmd.arg("-o")
+        let render = crate::stop::output_within(render_cmd.arg("-o")
             .arg(&job.output)
-            .current_dir(&job.project_dir))
+            .current_dir(&job.project_dir), Duration::from_secs(1800))
             .map_err(|e| cmd_err("render", e))?;
         if !render.status.success() {
             let err = String::from_utf8_lossy(&render.stderr);
@@ -131,12 +135,11 @@ impl Renderer for HyperFramesRenderer {
             return Err(cmd_err("render", tail));
         }
 
-        let probe = Command::new(&self.ffprobe)
+        let probe = crate::stop::output_within(Command::new(&self.ffprobe)
             .args(["-v", "error", "-select_streams", "v:0"])
             .args(["-show_entries", "stream=width,height:format=duration"])
             .args(["-of", "json"])
-            .arg(&job.output)
-            .output()
+            .arg(&job.output), Duration::from_secs(30))
             .map_err(|e| cmd_err("ffprobe", e))?;
         if !probe.status.success() {
             return Err(RenderError::Verification("ffprobe could not read the output".into()));
@@ -149,10 +152,9 @@ impl Renderer for HyperFramesRenderer {
             )));
         }
         if expects_audio(&job.project_dir) {
-            let audio = Command::new(&self.ffprobe)
+            let audio = crate::stop::output_within(Command::new(&self.ffprobe)
                 .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "json"])
-                .arg(&job.output)
-                .output()
+                .arg(&job.output), Duration::from_secs(30))
                 .map_err(|e| cmd_err("ffprobe", e))?;
             if !audio.status.success() {
                 return Err(RenderError::Verification("ffprobe could not read the output's audio".into()));

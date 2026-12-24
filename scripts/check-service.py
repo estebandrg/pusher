@@ -38,8 +38,55 @@ def check_protocol(root):
     print("PASS long chat, exact frame limits and calendar filters")
 
 
+def check_slow_render(root, db):
+    cli = root / "fixture"
+    cli.write_text("""#!/bin/sh
+if [ "$1" = check ]; then
+    touch checking
+    for i in $(seq 1 100); do
+        [ -e release ] && break
+        sleep .1
+    done
+    echo '{"ok":true}'
+    exit 23
+fi
+touch should-not-render
+exit 1
+""")
+    cli.chmod(0o700)
+    reply = request(root, f"enqueue {root} {root}/clip.mp4")
+    assert reply.startswith("ok "), reply
+    job = int(reply[3:])
+    try:
+        for _ in range(80):
+            if (root / "checking").exists():
+                break
+            time.sleep(.05)
+        assert (root / "checking").exists()
+        db.execute("INSERT INTO slots (account,at,local_hour,title,project_dir,output,state) "
+                   "VALUES ('@fixture',1,1,'overdue','/unused','/unused','planned')")
+        db.commit()
+        for _ in range(60):
+            if db.execute("SELECT state FROM slots").fetchone() == ("missed",):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("scheduler froze during a render")
+        assert request(root, f"status {job}") == "rendering"
+    finally:
+        (root / "release").touch()
+    for _ in range(60):
+        status = request(root, f"status {job}")
+        if status.startswith("failed:"):
+            break
+        time.sleep(.05)
+    assert "check" in status and not (root / "should-not-render").exists(), status
+    print("PASS scheduler advances while a render is busy; nonzero check blocks render")
+
+
 def start(root):
-    daemon = subprocess.Popen([BINARY], env=dict(os.environ, PUSHER_DATA_DIR=str(root)),
+    daemon = subprocess.Popen([BINARY], env=dict(os.environ, PUSHER_DATA_DIR=str(root),
+                                                    PUSHER_HF_CLI=str(root / "fixture")),
                               stdout=subprocess.DEVNULL)
     try:
         for _ in range(100):
@@ -74,6 +121,7 @@ with tempfile.TemporaryDirectory(prefix="pusher-check-") as scratch:
     try:
         check_protocol(root)
         db = sqlite3.connect(root / "pusher.db")
+        check_slow_render(root, db)
         db.execute("INSERT INTO ai_jobs (kind,state,created_at,updated_at,workspace_id) "
                    "VALUES ('chat','running',1,1,1)")
         db.commit()

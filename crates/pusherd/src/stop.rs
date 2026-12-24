@@ -47,13 +47,33 @@ pub fn output(cmd: &mut Command) -> io::Result<Output> {
 
 // Keep curl config on stdin; never expose credentials as arguments.
 pub fn run(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
+    run_inner(cmd, input, None)
+}
+
+pub fn output_within(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    run_inner(cmd, None, Some(timeout))
+}
+
+fn run_inner(cmd: &mut Command, input: Option<&[u8]>, timeout: Option<Duration>) -> io::Result<Output> {
     check().map_err(io::Error::other)?;
+    let start = std::time::Instant::now();
     let mut child = cmd.process_group(0)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let read = |mut pipe: Box<dyn Read + Send>| std::thread::spawn(move || {
         let mut buf = Vec::new();
-        pipe.read_to_end(&mut buf).map(|_| buf)
+        if timeout.is_some() {
+            // Drain verbose tools without retaining unbounded output in memory.
+            const MAX: u64 = 16 * 1024 * 1024;
+            pipe.by_ref().take(MAX + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX {
+                io::copy(&mut pipe, &mut io::sink())?;
+                return Err(io::Error::other("tool output exceeded 16 MiB"));
+            }
+            Ok(buf)
+        } else {
+            pipe.read_to_end(&mut buf).map(|_| buf)
+        }
     });
     let stdout = read(Box::new(child.stdout.take().unwrap()));
     let stderr = read(Box::new(child.stderr.take().unwrap()));
@@ -63,18 +83,28 @@ pub fn run(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
         }
         loop {
             check().map_err(io::Error::other)?;
-            if let Some(status) = child.try_wait()? { return Ok::<_,io::Error>(status); }
+            // An exited CLI may leave a helper holding its pipes. Keep the
+            // deadline active until both readers are done, before reaping it.
+            if (timeout.is_none() || (stdout.is_finished() && stderr.is_finished()))
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok::<_,io::Error>(status);
+            }
+            if let Some(limit) = timeout && start.elapsed() >= limit {
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    format!("tool timed out after {} seconds", limit.as_secs_f32())));
+            }
             std::thread::sleep(Duration::from_millis(40));
         }
     })();
-    if status.is_err() {
+    let status = status.inspect_err(|_| {
         crate::runner::kill_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
-    }
+    })?;
     let stdout = stdout.join().map_err(|_| io::Error::other("stdout unavailable"))??;
     let stderr = stderr.join().map_err(|_| io::Error::other("stderr unavailable"))??;
-    Ok(Output { status: status?, stdout, stderr })
+    Ok(Output { status, stdout, stderr })
 }
 
 #[test]
@@ -90,4 +120,14 @@ fn stopped_process_group_does_not_leave_a_helper_or_poison_the_next_job() {
     handle.join().unwrap();
     assert!(result.is_err() && started.elapsed() < Duration::from_secs(3));
     assert!(!stopped());
+}
+
+#[test]
+fn a_stalled_renderer_releases_the_worker_without_a_chat_token() {
+    let start = std::time::Instant::now();
+    let result = output_within(Command::new("sh").args(["-c", "sleep 5 & wait"]), Duration::from_millis(120));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let next = output_within(Command::new("sh").args(["-c", "echo ready"]), Duration::from_secs(2)).unwrap();
+    assert_eq!(next.stdout, b"ready\n");
 }

@@ -19,3 +19,7 @@ Run `target/debug/pusherd --doctor` (or the installed `pusherd --doctor`). This 
 - Exit 2: invalid arguments. Use `--help` or `--version`. Start the service with no arguments.
 
 Both processes use the same path. A nonempty `PUSHER_DATA_DIR` wins. Otherwise an absolute `XDG_DATA_HOME` selects its `pusher/` subdirectory; the fallback is `~/.local/share/pusher`. If only the fallback has an existing database or chat history, Pusher continues using it. If both have databases, XDG wins. No files are moved or merged. Set an explicit data directory to select the other workspace.
+
+## Render failures
+
+The scheduler continues checking calendar entries while a single worker renders queued jobs. For each queued video the worker allows 120 seconds for validation, 30 minutes for rendering and 30 seconds per FFprobe check. Each tool has a 16 MiB limit per output stream. A timeout fails the job and releases the worker. A nonzero validation exit blocks rendering even if the tool printed an OK report.

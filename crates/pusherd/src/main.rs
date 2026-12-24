@@ -134,8 +134,26 @@ fn main() -> ExitCode {
     }
 
     println!("pusherd {} ready, data in {}", env!("CARGO_PKG_VERSION"), dir.display());
-    let renderer = HyperFramesRenderer::new(cli);
+    // Keep one serial render worker, but never put the clock behind Chrome.
+    let queue = store.clone();
+    let worker = std::thread::spawn(move || {
+        let renderer = HyperFramesRenderer::new(cli);
+        loop {
+            match worker::run_next(&queue, &renderer) {
+                Ok(Some(id)) => println!("pusherd: job {id} finished"),
+                Ok(None) => std::thread::sleep(Duration::from_secs(1)),
+                Err(e) => {
+                    eprintln!("pusherd: store error: {e}");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        }
+    });
     loop {
+        if worker.is_finished() {
+            eprintln!("pusherd: render worker stopped unexpectedly; restart to recover the queue");
+            return ExitCode::FAILURE;
+        }
         match scheduler::tick(&store, scheduler::unix_now(), pusher_core::slots::DEFAULT_LEAD_SECS) {
             Ok(p) if p.started + p.missed + p.synced + p.published > 0 => println!(
                 "pusherd: slots: {} started, {} missed, {} updated, {} publishing",
@@ -144,13 +162,6 @@ fn main() -> ExitCode {
             Ok(_) => {}
             Err(e) => eprintln!("pusherd: scheduler error: {e}"),
         }
-        match worker::run_next(&store, &renderer) {
-            Ok(Some(id)) => println!("pusherd: job {id} finished"),
-            Ok(None) => std::thread::sleep(Duration::from_secs(1)),
-            Err(e) => {
-                eprintln!("pusherd: store error: {e}");
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
