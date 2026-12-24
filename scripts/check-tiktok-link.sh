@@ -43,7 +43,11 @@ class H(BaseHTTPRequestHandler):
 fake = ThreadingHTTPServer(('127.0.0.1', 0), H); threading.Thread(target=fake.serve_forever, daemon=True).start()
 base = f'http://127.0.0.1:{fake.server_port}'
 
-scratch = Path(tempfile.mkdtemp(prefix='pusher-tt-', dir='/tmp'))
+if keep:
+    scratch = Path(tempfile.mkdtemp(prefix='pusher-tt-', dir='/tmp'))
+else:
+    temporary = tempfile.TemporaryDirectory(prefix='pusher-tt-', dir='/tmp')
+    scratch = Path(temporary.name)
 data = scratch / 'data'
 env = dict(os.environ, PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=base)
 daemon = subprocess.Popen([str(binary)], env=env, stdout=(scratch / 'daemon.log').open('w'), stderr=subprocess.STDOUT, start_new_session=keep)
@@ -130,5 +134,5 @@ finally:
     if not keep:
         daemon.terminate()
         try: daemon.wait(timeout=3)
-        except subprocess.TimeoutExpired: daemon.kill()
+        except subprocess.TimeoutExpired: daemon.kill(); daemon.wait()
 PY

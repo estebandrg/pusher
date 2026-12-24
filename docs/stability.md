@@ -23,3 +23,17 @@ Both processes use the same path. A nonempty `PUSHER_DATA_DIR` wins. Otherwise a
 ## Render failures
 
 The scheduler continues checking calendar entries while a single worker renders queued jobs. For each queued video the worker allows 120 seconds for validation, 30 minutes for rendering and 30 seconds per FFprobe check. Each tool has a 16 MiB limit per output stream. A timeout fails the job and releases the worker. A nonzero validation exit blocks rendering even if the tool printed an OK report.
+
+## Run the local gate
+
+From the repository root, run `bash scripts/check-stable.sh`. Use a checkout with the pinned renderer and Rust dependencies already installed. The script builds the desktop and daemon offline, runs diagnostics and workspace tests, then checks media import, intentional render failure, MP4 reimport, scheduling, account linking and manual and timed publishing. The timed test waits at least 90 seconds. The gate fails on the first broken step.
+
+The integration checks use disposable data, local sockets, a fixture renderer and a loopback stand-in for TikTok. They do not start the desktop, invoke a live model, or publish a post. To test actual HyperFrames rendering separately, with Chrome available:
+
+```sh
+cargo test --offline --locked -p pusherd real_footage_round_trip -- --ignored --test-threads=1
+cargo build --offline --locked --release -p pusherd -p pusher-gpui
+target/release/pusherd --doctor
+```
+
+Before distributing a build, check the desktop on the target display and verify the enabled provider and platform integrations separately with authorized test accounts. Passing the offline gate is not a live-service certification.

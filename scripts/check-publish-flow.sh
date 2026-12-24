@@ -56,12 +56,14 @@ class H(BaseHTTPRequestHandler):
         self.send(200, {'data': {}, 'error': {'code': 'access_token_invalid', 'message': 'x'}})
 fake = ThreadingHTTPServer(('127.0.0.1', 0), H); threading.Thread(target=fake.serve_forever, daemon=True).start()
 
-scratch = Path(tempfile.mkdtemp(prefix='pusher-pub-', dir='/tmp')); data = scratch / 'data'
+temporary = tempfile.TemporaryDirectory(prefix='pusher-pub-', dir='/tmp')
+scratch = Path(temporary.name)
+data = scratch / 'data'
 media = scratch / 'media files'; media.mkdir()
 def ff(args, out): subprocess.run(['ffmpeg', '-v', 'error', '-y', *args, str(out)], check=True, timeout=60)
 ff(['-f', 'lavfi', '-i', 'testsrc=s=640x360:d=1', '-frames:v', '1'], media / 'neon street.png')
 ff(['-f', 'lavfi', '-i', 'color=c=0xf65e9f:s=360x640:d=2:r=15', '-pix_fmt', 'yuv420p'], media / 'night walk.mp4')
-ff(['-f', 'lavfi', '-i', 'sine=f=440:d=6'], media / 'lofi beat.mp3')
+ff(['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono:d=6'], media / 'lofi beat.mp3')
 fixture = scratch / 'fixture.mp4'
 ff(['-f', 'lavfi', '-i', 'color=c=0xf65e9f:s=1080x1920:d=4:r=30', '-pix_fmt', 'yuv420p'], fixture)
 cli = os.environ.get('PUSHER_HF_CLI') or str(repo / 'tools/hyperframes/node_modules/.bin/hyperframes')
@@ -113,7 +115,9 @@ try:
     at = int(time.time()) + 120
     sch = cmd('variant.schedule', {'id': vid, 'account_id': acc, 'at': at, 'local_hour': 15})
     print(f"2 variant scheduled: slot {sch['slot_id']}, video {sch['seconds']} s composed from 3 media files")
-    assert 'same hour' in err('variant.schedule', {'id': vid, 'account_id': acc, 'at': at + 90000, 'local_hour': 15}) or True
+    duplicate = err('variant.schedule', {'id': vid, 'account_id': acc, 'at': at + 90000, 'local_hour': 15})
+    assert 'only an approved one' in duplicate, duplicate
+    assert len(cmd('slot.list')['slots']) == 1
 
     slot = sch['slot_id']
     got = until(lambda: (lambda s: s if s['state'] in ('ready', 'failed') else None)(cmd('slot.get', {'id': slot})), 600 if real else 60, 'render')
@@ -163,5 +167,5 @@ try:
 finally:
     daemon.terminate()
     try: daemon.wait(timeout=5)
-    except subprocess.TimeoutExpired: daemon.kill()
+    except subprocess.TimeoutExpired: daemon.kill(); daemon.wait()
 PY
