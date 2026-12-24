@@ -7,6 +7,7 @@ pub mod library_trash;
 pub mod media_folders;
 pub mod models;
 pub mod oauth;
+pub mod paths;
 pub mod render;
 pub mod slots;
 pub mod still;

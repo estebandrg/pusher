@@ -9,3 +9,13 @@ Run only one `pusherd` per data directory. The service takes an exclusive direct
 - **Cannot lock:** check directory access and use a local filesystem supporting advisory locks. There is no lock file to remove. An exited process releases the lock automatically.
 
 After a crash, the next owner replaces a refused socket, requeues interrupted renders and marks interrupted AI work failed. Review interrupted uploads before retrying; never assume an interrupted upload did not reach the platform.
+
+## Check this installation
+
+Run `target/debug/pusherd --doctor` (or the installed `pusherd --doctor`). This read-only check reports the selected data directory, Unix socket path problems and executable availability. It does not start a service, access provider credentials or run the tools. A successful check does not certify the browser, network, accounts or GPU.
+
+- Exit 0: HyperFrames, Node, FFmpeg and FFprobe are present with execute bits. Missing `yt-dlp` disables YouTube footage only.
+- Exit 1: fix the reported socket or required tool. Cargo builds look for the pinned HyperFrames CLI in the repository even when launched elsewhere. Set `PUSHER_HF_CLI` to override it.
+- Exit 2: invalid arguments. Use `--help` or `--version`. Start the service with no arguments.
+
+Both processes use the same path. A nonempty `PUSHER_DATA_DIR` wins. Otherwise an absolute `XDG_DATA_HOME` selects its `pusher/` subdirectory; the fallback is `~/.local/share/pusher`. If only the fallback has an existing database or chat history, Pusher continues using it. If both have databases, XDG wins. No files are moved or merged. Set an explicit data directory to select the other workspace.

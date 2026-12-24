@@ -11,6 +11,7 @@ mod catalog;
 mod fish;
 mod compose;
 mod control;
+mod diagnostics;
 mod flow;
 mod http;
 mod hyperframes;
@@ -37,24 +38,15 @@ mod youtube;
 mod youtube_media;
 
 use hyperframes::HyperFramesRenderer;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("PUSHER_DATA_DIR") {
-        return d.into();
-    }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("pusher")
-}
-
 fn main() -> ExitCode {
-    let dir = data_dir();
+    if let Some(status) = diagnostics::flags() {
+        return status;
+    }
+    let dir = pusher_core::paths::data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("pusherd: cannot create {}: {e}", dir.display());
         return ExitCode::FAILURE;
@@ -87,9 +79,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cli = std::env::var_os("PUSHER_HF_CLI")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "tools/hyperframes/node_modules/.bin/hyperframes".into());
+    let cli = diagnostics::renderer();
 
     flow::set_data_dir(dir.clone());
     flow::set_hyperframes_cli(cli.clone());

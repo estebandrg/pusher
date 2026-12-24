@@ -35,15 +35,7 @@ pub struct DaemonClient {
 
 impl DaemonClient {
     pub fn from_env() -> Self {
-        let data_dir = std::env::var_os("PUSHER_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                home.join(".local/share/pusher")
-            });
-        Self::for_data_dir(data_dir)
+        Self::for_data_dir(pusher_core::paths::data_dir())
     }
 
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
