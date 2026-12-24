@@ -1,6 +1,6 @@
 # pusherd control protocol
 
-A Unix socket (`$PUSHER_DATA_DIR/pusherd.sock`, mode 600). One request per line, one reply per line. Requests over 16 KiB are refused.
+A Unix socket (`$PUSHER_DATA_DIR/pusherd.sock`, mode 600). One request per line, one reply per line. The UTF-8 request limit is 16 KiB excluding LF or CRLF. Only `chat.agent` accepts up to 384 KiB to fit the full conversation window, escaped text and attachment paths. Oversized requests close the connection.
 
 ## Quick path
 
@@ -56,7 +56,7 @@ The argument is one JSON object on the same line, so paths may contain spaces. U
 |---------|--------|-------|
 | `slot.add` | `account`, `at` (unix s, UTC), `local_hour` (0-23, the wall-clock hour the owner meant), `title`, `project_dir`, `output` (absolute) | `{"id"}` |
 | `rules.check` | same as `slot.add` | `{"accepted":true}`, nothing stored |
-| `slot.list` | optional `from`, `to` (unix s, `to` exclusive) | `{"slots":[...]}` |
+| `slot.list` | optional integer `from`, `to` (unix s, `to` exclusive; invalid types are rejected here and by `slots.overview`) | `{"slots":[...]}` |
 | `slot.get` | `id` | the slot |
 | `slot.cancel` / `slot.discard` | `id` | `{}` |
 | `slot.reschedule` / `slot.run_now` | `id`, `at`, `local_hour` | `{}`; a missed or failed slot returns to `planned` |

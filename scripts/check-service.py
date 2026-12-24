@@ -1,4 +1,5 @@
 """Exercise startup and crash recovery with disposable local state only."""
+import json
 import os
 from pathlib import Path
 import socket
@@ -16,6 +17,25 @@ def request(root, line):
         conn.connect(str(root / "pusherd.sock"))
         conn.sendall(line.encode() + b"\n")
         return conn.makefile().readline().rstrip("\n")
+
+
+def check_protocol(root):
+    # Deliberately invalid renders_dir: reach the final input check without
+    # creating a model job, even on a machine with providers configured.
+    history = [{"role": "user", "text": "🎬" * 2000}] * 20
+    body = dict(message="Continue", history=history, time_zone="UTC", renders_dir="relative")
+    reply = request(root, "chat.agent " + json.dumps(body, ensure_ascii=False))
+    assert reply == "error: renders_dir must be an absolute path.", reply
+    for command in ("slot.list", "slots.overview"):
+        for key in ("from", "to"):
+            reply = request(root, command + " " + json.dumps({key: "yesterday"}))
+            assert reply == f"error: {key} must be an integer", reply
+        assert request(root, command + ' {"from":0,"to":1}').startswith("ok ")
+    for command, limit in [("workspace.list", 16384), ("chat.agent", 384 * 1024)]:
+        line = (command + " {}").ljust(limit)
+        assert "too large" not in request(root, line)
+        assert request(root, line + " ") == "error: request too large"
+    print("PASS long chat, exact frame limits and calendar filters")
 
 
 def start(root):
@@ -52,6 +72,7 @@ with tempfile.TemporaryDirectory(prefix="pusher-check-") as scratch:
     root = Path(scratch)
     daemon = start(root)
     try:
+        check_protocol(root)
         db = sqlite3.connect(root / "pusher.db")
         db.execute("INSERT INTO ai_jobs (kind,state,created_at,updated_at,workspace_id) "
                    "VALUES ('chat','running',1,1,1)")

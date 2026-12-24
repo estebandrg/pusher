@@ -23,6 +23,8 @@ fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
 
 /// A request line is a command and at most this much JSON.
 const MAX_LINE: usize = 16 * 1024;
+// 20 history entries, a new message, JSON escaping and media paths.
+const MAX_CHAT_LINE: usize = 384 * 1024;
 /// The rules the owner has stated. Always on; the vocabulary grows in `slots::Rule`.
 const RULES: [Rule; 1] = [Rule::NeverSameHourTwiceInRow];
 
@@ -93,8 +95,7 @@ fn slot_command(store: &Mutex<Store>, name: &str, body: &str) -> Result<Value, S
             Ok(json!({"id": id}))
         }
         "slot.list" => {
-            fields(obj, &["from", "to"])?;
-            let (from, to) = (obj.get("from").and_then(Value::as_i64), obj.get("to").and_then(Value::as_i64));
+            let (from, to) = crate::flow::slot_bounds(obj)?;
             let list = store.list_slots_in(ws).map_err(|e| e.to_string())?;
             let shown: Vec<Value> = list.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(slot_json).collect();
             Ok(json!({"slots": shown}))
@@ -217,12 +218,23 @@ fn serve_connection(stream: UnixStream, store: &Arc<Mutex<Store>>, runner: &Arc<
         if n == 0 {
             return Ok(());
         }
-        if !raw.ends_with(b"\n") && raw.len() > MAX_LINE {
-            writeln!(out, "error: request too large")?;
-            return Ok(()); // the stream is no longer in step; drop it
+        // Only extend an identified chat frame. A multibyte character may
+        // straddle the first read, so decode only after receiving the rest.
+        let chat = raw.trim_ascii_start().strip_prefix(b"chat.agent")
+            .is_some_and(|tail| tail.first().is_some_and(u8::is_ascii_whitespace));
+        let limit = if chat { MAX_CHAT_LINE } else { MAX_LINE };
+        if chat && raw.len() == MAX_LINE + 2 && !raw.ends_with(b"\n") {
+            (&mut reader).take((limit - MAX_LINE) as u64).read_until(b'\n', &mut raw)?;
         }
-        let line = String::from_utf8_lossy(&raw);
-        let line = line.trim_end_matches(['\n', '\r']);
+        let frame = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(&raw);
+        if frame.len() > limit {
+            writeln!(out, "error: request too large")?;
+            return Ok(());
+        }
+        let Ok(line) = std::str::from_utf8(frame) else {
+            writeln!(out, "error: request must be UTF-8")?;
+            continue;
+        };
         // Model/content-flow commands may start work on a thread.
         let (name, body) = line.trim_start().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
         let reply = match crate::flow::command(store, runner, name, body) {
@@ -230,7 +242,12 @@ fn serve_connection(stream: UnixStream, store: &Arc<Mutex<Store>>, runner: &Arc<
             Some(Err(e)) => format!("error: {e}"),
             None => handle(store, line),
         };
-        writeln!(out, "{reply}")?;
+        // A multiline tool error must not become the next command's reply.
+        if reply.contains(['\r', '\n']) {
+            writeln!(out, "{}", reply.replace(['\r', '\n'], " "))?;
+        } else {
+            writeln!(out, "{reply}")?;
+        }
     }
 }
 
@@ -337,6 +354,17 @@ mod tests {
 
     fn add(at: i64, hour: u8) -> Value {
         json!({"account": "@a", "at": at, "local_hour": hour, "title": "Night cut", "project_dir": "/my projects/a b", "output": "/my out/a b.mp4"})
+    }
+
+    #[test]
+    fn invalid_calendar_bounds_are_not_an_unfiltered_query() {
+        let s = store();
+        assert!(cmd(&s, "slot.add", add(1000, 18)).starts_with("ok "));
+        for key in ["from", "to"] {
+            assert_eq!(cmd(&s, "slot.list", json!({(key):"yesterday"})), format!("error: {key} must be an integer"));
+        }
+        assert_eq!(cmd(&s, "slot.list", json!({"to":1000})), r#"ok {"slots":[]}"#);
+        assert_eq!(cmd(&s, "slot.list", json!({"from":1000})), cmd(&s, "slot.list", json!({})));
     }
 
     #[test]

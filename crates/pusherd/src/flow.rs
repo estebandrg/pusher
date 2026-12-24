@@ -439,6 +439,12 @@ fn media_paths(o: &serde_json::Map<String, Value>) -> Result<Vec<String>, String
 pub(crate) fn int(o: &serde_json::Map<String, Value>, k: &str) -> Result<i64, String> {
     o.get(k).and_then(Value::as_i64).ok_or_else(|| format!("{k} must be an integer"))
 }
+pub(crate) fn slot_bounds(o: &serde_json::Map<String, Value>) -> Result<(Option<i64>, Option<i64>), String> {
+    only(o, &["from", "to"])?;
+    let bound = |key| o.get(key).map(|_| int(o, key)).transpose();
+    Ok((bound("from")?, bound("to")?))
+}
+
 pub(crate) fn only<'a>(o: &'a serde_json::Map<String, Value>, allowed: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
     match o.keys().find(|k| !allowed.contains(&k.as_str())) {
         Some(k) => Err(format!("unknown field {k:?}")),
@@ -1133,8 +1139,7 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 lock(store).set_slot_auto_publish(int(o, "id")?, auto.as_ref()).map(|()| json!({}))
             }
             "slots.overview" => {
-                only(o, &["from", "to"])?;
-                let (from, to) = (o.get("from").and_then(Value::as_i64), o.get("to").and_then(Value::as_i64));
+                let (from, to) = slot_bounds(o)?;
                 let st = lock(store);
                 let rows = st.list_slots_in(ws).map_err(|e| e.to_string())?.iter().filter(|s| from.is_none_or(|f| s.at >= f) && to.is_none_or(|t| s.at < t)).map(|s| {
                     let variant = st.variant_for_slot(s.id).ok().flatten();
