@@ -59,6 +59,34 @@ fn main() -> ExitCode {
         eprintln!("pusherd: cannot create {}: {e}", dir.display());
         return ExitCode::FAILURE;
     }
+    // Only the owner may migrate or recover this store. Keep the lock for
+    // the process lifetime, including if the socket is accidentally removed.
+    let _owner = match std::fs::File::open(&dir).and_then(|directory| {
+        directory.try_lock()?;
+        Ok(directory)
+    }) {
+        Ok(owner) => owner,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("pusherd: already running ({})", dir.display());
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("pusherd: cannot lock {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let socket = dir.join("pusherd.sock");
+    let listener = match control::bind(&socket) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("pusherd: already running ({})", socket.display());
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("pusherd: cannot bind {}: {e}", socket.display());
+            return ExitCode::FAILURE;
+        }
+    };
     let cli = std::env::var_os("PUSHER_HF_CLI")
         .map(PathBuf::from)
         .unwrap_or_else(|| "tools/hyperframes/node_modules/.bin/hyperframes".into());
@@ -83,12 +111,18 @@ fn main() -> ExitCode {
     match store.fail_interrupted_publishes(scheduler::unix_now()) {
         Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted publish attempt(s) as failed"),
         Ok(_) => {}
-        Err(e) => eprintln!("pusherd: publish recovery failed: {e}"),
+        Err(e) => {
+            eprintln!("pusherd: publish recovery failed: {e}");
+            return ExitCode::FAILURE;
+        }
     }
     match store.recover_ai(scheduler::unix_now()) {
         Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted AI job(s) as failed"),
         Ok(_) => {}
-        Err(e) => eprintln!("pusherd: AI recovery failed: {e}"),
+        Err(e) => {
+            eprintln!("pusherd: AI recovery failed: {e}");
+            return ExitCode::FAILURE;
+        }
     }
     let store = Arc::new(Mutex::new(store));
     {
@@ -104,18 +138,6 @@ fn main() -> ExitCode {
         });
     }
 
-    let socket = dir.join("pusherd.sock");
-    let listener = match control::bind(&socket) {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            eprintln!("pusherd: already running ({})", socket.display());
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("pusherd: cannot bind {}: {e}", socket.display());
-            return ExitCode::FAILURE;
-        }
-    };
     {
         let store = store.clone();
         std::thread::spawn(move || control::serve(listener, store));

@@ -12,7 +12,7 @@ use pusher_core::render::{Quality, RenderJob};
 use pusher_core::slots::{self, NewSlot, Rule, Slot, SlotState};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -185,13 +185,23 @@ pub fn handle(store: &Mutex<Store>, line: &str) -> String {
 /// Binds the socket. Fails with `AddrInUse` if another daemon answers on it;
 /// a stale socket file left by a dead process is replaced.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, "another pusherd is running"));
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            if !std::fs::symlink_metadata(path)?.file_type().is_socket() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "not a socket; move the file aside"));
+            }
+            match UnixStream::connect(path) {
+                Ok(_) => return Err(e),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                    UnixListener::bind(path)?
+                }
+                Err(err) => return Err(err),
+            }
         }
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
+        Err(e) => return Err(e),
+    };
     // Single user: only the owner may talk to the daemon.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
