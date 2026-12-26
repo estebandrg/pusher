@@ -18,7 +18,15 @@ fn collect_errors(v: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             if map.get("severity").and_then(Value::as_str) == Some("error") {
                 if let Some(m) = map.get("message").and_then(Value::as_str) {
-                    out.push(m.to_string());
+                    if v["code"] == "text_occluded"
+                        && let (Some(text), Some(cover), Some(time)) = (
+                            v["selector"].as_str(), v["containerSelector"].as_str(), v["time"].as_f64(),
+                        )
+                    {
+                        out.push(format!("{m} At {time}s, {cover} covers {text}. Move the cover below the text or raise the text layer’s z-index."));
+                    } else {
+                        out.push(m.to_string());
+                    }
                 }
             }
             map.values().for_each(|c| collect_errors(c, out));
@@ -184,6 +192,19 @@ mod tests {
             parse_check(json),
             Err(RenderError::CheckFailed(vec!["text overflows".into()]))
         );
+    }
+
+    #[test]
+    fn occlusion_names_the_text_layer_cover_and_sample_without_silencing_the_check() {
+        let report = r##"{"ok":false,"layout":{"findings":[
+            {"severity":"error","code":"text_occluded","time":2.103,
+             "selector":"#title","containerSelector":"#bg","message":"Text is hidden beneath an opaque element."}
+        ]}}"##;
+        let Err(RenderError::CheckFailed(msgs)) = parse_check(report) else { panic!("must still fail") };
+        assert_eq!(msgs.len(), 1);
+        for part in ["#title", "#bg", "2.103s", "z-index"] {
+            assert!(msgs[0].contains(part), "missing {part}: {msgs:?}");
+        }
     }
 
     #[test]

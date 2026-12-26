@@ -2,9 +2,17 @@
 
 use crate::decisions::icon_action;
 use crate::media::folders;
+use pusher_core::library_trash;
 use crate::{PusherApp, media, tokens, ui};
 use gpui::{AnyElement, uniform_list, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 use std::path::{Path, PathBuf};
+
+#[path = "media_preview.rs"]
+mod media_preview;
+#[path = "detail.rs"]
+mod detail;
+#[cfg(test)]
+use media_preview::preview_command;
 
 const ROW_GAP: f32 = 8.0;
 
@@ -39,6 +47,8 @@ enum FsOutcome {
     Done { status: String, moved: Vec<(PathBuf, PathBuf)> },
     /// A non-empty folder needs the owner's yes before it is deleted.
     Confirm(PathBuf, usize),
+    /// A file went to the trash and can be brought back by id.
+    Trashed { status: String, id: String },
 }
 
 /// A row of the library list.
@@ -92,6 +102,21 @@ fn browse(current: &Path, folders: &[PathBuf], entries: &[PathBuf], selected: &[
     rows
 }
 
+fn toggle_folder(folders: &mut Vec<PathBuf>, path: &Path) {
+    if let Some(i) = folders.iter().position(|p| p == path) {
+        folders.remove(i);
+    } else {
+        folders.push(path.to_owned());
+    }
+}
+
+// Folders are never attachments. Only add their files on an explicit action.
+fn select_contents(selected: &mut Vec<PathBuf>, folders: &[PathBuf], entries: &[PathBuf]) {
+    for path in entries.iter().filter(|p| folders.iter().any(|dir| p.starts_with(dir))) {
+        arrange(selected, path, None);
+    }
+}
+
 /// A drop onto a selected item inserts before it. Attaching again is idempotent.
 fn arrange(selected: &mut Vec<PathBuf>, path: &Path, before: Option<&Path>) {
     if before == Some(path) { return; }
@@ -119,10 +144,11 @@ fn import_files(library: &Path, paths: Vec<PathBuf>) -> String {
     status
 }
 
-type Listing = std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)>;
+type Listing = std::io::Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<library_trash::Entry>)>;
 
 fn scan(library: &Path) -> Listing {
-    Ok((media::list(library)?, folders::all(library)?))
+    // An unreadable trash must not hide the library itself.
+    Ok((media::list(library)?, folders::all(library)?, library_trash::list(library).unwrap_or_default()))
 }
 
 pub(crate) struct MediaDrawer {
@@ -135,6 +161,10 @@ pub(crate) struct MediaDrawer {
     folders: Vec<PathBuf>,
     /// The folder the drawer shows.
     current: PathBuf,
+    folder_menu: Option<(PathBuf, gpui::Point<gpui::Pixels>)>,
+    selected_folders: Vec<PathBuf>,
+    preview: Option<media_preview::Preview>,
+    preview_error: Option<String>,
     name_dialog: Option<NameDialog>,
     confirm_delete: Option<(PathBuf, usize)>,
     move_menu: Option<PathBuf>,
@@ -143,6 +173,13 @@ pub(crate) struct MediaDrawer {
     filter: Filter,
     focus: FocusHandle,
     busy: bool,
+    /// The file shown up close instead of the list.
+    detail: Option<PathBuf>,
+    trash: Vec<library_trash::Entry>,
+    show_trash: bool,
+    confirm_empty: bool,
+    /// Trash id of the last delete, offered as Undo.
+    undo: Option<String>,
     refresh_pending: bool,
     status: String,
 }
@@ -156,6 +193,10 @@ impl MediaDrawer {
             library,
             entries: Vec::new(),
             folders: Vec::new(),
+            folder_menu: None,
+            selected_folders: Vec::new(),
+            preview: None,
+            preview_error: None,
             name_dialog: None,
             confirm_delete: None,
             move_menu: None,
@@ -164,6 +205,11 @@ impl MediaDrawer {
             filter: Filter::All,
             focus: cx.focus_handle().tab_stop(true),
             busy: false,
+            detail: crate::studio::flow_model::dev_var("PUSHER_MEDIA_PICK").map(PathBuf::from),
+            trash: Vec::new(),
+            show_trash: false,
+            confirm_empty: false,
+            undo: None,
             refresh_pending: false,
             status: String::new(),
         }
@@ -177,10 +223,29 @@ impl MediaDrawer {
         self.library.clone()
     }
 
+    pub(crate) fn sync_visibility(&mut self, visible: bool) {
+        if !self.open {
+            self.folder_menu = None;
+            self.selected_folders.clear();
+        }
+        if !visible {
+            self.preview = None;
+            self.preview_error = None;
+        }
+    }
+
     fn apply_listing(&mut self, result: Listing) {
         match result {
-            Ok((entries, folders)) => {
+            Ok((entries, folders, trash)) => {
+                self.trash = trash;
+                if self.detail.as_ref().is_some_and(|p| !entries.contains(p)) {
+                    self.detail = None;
+                }
                 self.selected.retain(|path| entries.contains(path));
+                self.selected_folders.retain(|p| folders.contains(p));
+                if self.folder_menu.as_ref().is_some_and(|(p, _)| !folders.contains(p)) {
+                    self.folder_menu = None;
+                }
                 self.entries = entries;
                 self.folders = folders;
                 // A vanished current folder falls back to its nearest existing parent.
@@ -209,7 +274,11 @@ impl MediaDrawer {
             }
         };
         self.selected.iter_mut().for_each(remap);
+        self.selected_folders.iter_mut().for_each(remap);
         remap(&mut self.current);
+        if let Some(path) = self.detail.as_mut() {
+            remap(path);
+        }
     }
 
     /// "Library / Trips / 2026" for the current folder.
@@ -349,6 +418,10 @@ impl PusherApp {
                         app.media.follow(&moved);
                     }
                     Ok(FsOutcome::Confirm(folder, count)) => app.media.confirm_delete = Some((folder, count)),
+                    Ok(FsOutcome::Trashed { status, id }) => {
+                        app.media.status = status;
+                        app.media.undo = Some(id);
+                    }
                     Err(e) => app.media.status = format!("Folder operation failed: {e}"),
                 }
                 app.media.apply_listing(listing);
@@ -359,6 +432,8 @@ impl PusherApp {
     }
 
     fn open_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.media.folder_menu = None;
+        self.media.selected_folders.clear();
         self.media.current = folder;
         self.media.query.clear();
         self.media.move_menu = None;
@@ -431,7 +506,8 @@ impl PusherApp {
                 Ok(FsOutcome::Done { status: format!("Created folder {}.", label(&made)), moved: Vec::new() })
             }),
             NameDialog::Rename(folder, name) => self.run_fs(cx, move |root| {
-                let renamed = folders::rename(root, &folder, &name)?;
+                let name = if folder.is_dir() { name } else { detail::renamed(&folder, &name) };
+                let renamed = folders::rename_item(root, &folder, &name)?;
                 Ok(FsOutcome::Done { status: format!("Renamed to {}.", label(&renamed)), moved: vec![(folder, renamed)] })
             }),
         }
@@ -525,9 +601,9 @@ impl PusherApp {
             Row::Media(p) => (p, false),
         };
         let position = self.media.selected.iter().position(|p| p == path);
-        let selected = position.is_some();
+        let selected = if folder { self.media.selected_folders.contains(path) } else { position.is_some() };
         let (icon, hue) = if folder { ("folder", tokens::LILAC) } else { kind_of(path) };
-        let name = label(path);
+        let name = if !folder && kind_of(path).0 == "music" { detail::short_name(path) } else { label(path) };
         let preview_height = self.settings.density(crate::Area::Library).pick(72.,92.,130.);
         let key = path.to_string_lossy().to_string();
         let mut cover = div().relative().flex_none().rounded(px(10.)).overflow_hidden()
@@ -554,9 +630,15 @@ impl PusherApp {
                 Some(p) => format!("{ext} · {}", label(p)),
                 None => ext,
             };
-            cover = if icon == "music" {
-                cover.child(ui::icon("music", if compact {22.} else {34.}, rgb(hue)))
-            } else { cover.child(self.media_picture(path, gpui::ObjectFit::Cover, false)) };
+            cover = if icon != "music" {
+                cover.child(self.media_picture(path, gpui::ObjectFit::Cover, false))
+            } else if compact {
+                cover.child(ui::icon("music", 22., rgb(hue)))
+            } else {
+                // Sounds look alike, so the cover carries the whole name.
+                cover.flex_col().gap_2().px_2().child(ui::icon("music", 22., rgb(hue)))
+                    .child(div().w_full().text_center().text_size(px(11.5)).line_clamp(3).child(name.clone()))
+            };
         }
         if let Some(n) = position {
             cover = cover.child(div().absolute().left_1().top_1().child(ui::reveal_choice("order-in",
@@ -571,33 +653,38 @@ impl PusherApp {
             .when(compact, |d| d.flex_1()).when(!compact, |d| d.w_full()).child(title);
         let target = path.clone();
         if folder {
-            let rename = path.clone();
-            bar = bar.child(icon_action(SharedString::from(format!("rename:{key}")), "pencil", "Rename folder").size(px(25.))
-                .on_click(cx.listener(move |app, _, window, cx| {
+            if !self.media.selected_folders.is_empty() {
+                cover = cover.child(div().absolute().top_1().left_1().rounded_full().bg(rgb(tokens::PANEL))
+                    .child(ui::selection_mark(selected)));
+            }
+            let more = path.clone();
+            let open = self.media.folder_menu.as_ref().is_some_and(|(p, _)| p == path);
+            let dots = div().id(SharedString::from(format!("more:{key}"))).tab_index(0)
+                .aria_label(format!("Options for {name}")).aria_expanded(open)
+                .flex_none().size(px(27.)).rounded_full().flex().items_center().justify_center().gap(px(3.))
+                .bg(rgb(tokens::PANEL)).border_1().border_color(tokens::hex_a(hue, 0x60))
+                .when(!open, |d| d.opacity(0.).group_hover("media-tile", |d| d.opacity(1.)))
+                .hover(|d| d.bg(rgb(tokens::ROW_ACTIVE))).focus(|d| d.opacity(1.).border_color(rgb(tokens::ACCENT)))
+                .children((0..3).map(|_| div().rounded_full().size(px(3.)).bg(rgb(tokens::TEXT))))
+                .on_click(cx.listener(move |app, event: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    app.media.name_dialog = Some(NameDialog::Rename(rename.clone(), label(&rename)));
-                    window.focus(&app.media.name_focus, cx);
+                    app.media.move_menu = None;
+                    app.media.folder_menu = (!open).then(|| (more.clone(), event.position()));
                     cx.notify();
-                })));
-            let delete = path.clone();
-            cover = cover.child(div().absolute().top_1().right_1()
-                .child(icon_action(SharedString::from(format!("delete:{key}")), "trash", "Delete folder").size(px(22.)).bg(rgb(tokens::PANEL))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        cx.stop_propagation();
-                        app.request_delete(delete.clone(), cx);
-                    }))));
+                }));
+            if compact { bar = bar.child(dots); }
+            else { cover = cover.child(div().absolute().top_1().right_1().child(dots)); }
         } else {
+            cover = cover.children(self.preview_control(path, "drawer", compact, cx));
             let item = path.clone();
-            bar = bar.child(icon_action(SharedString::from(format!("move:{key}")), "folder-open", "Move to folder").size(px(26.))
-                .aria_expanded(self.media.move_menu.as_ref() == Some(path))
+            bar = bar.child(icon_action(SharedString::from(format!("open:{key}")), "eye", "Open: preview, rename, move, delete").size(px(26.))
                 .on_click(cx.listener(move |app, _, _, cx| {
                     cx.stop_propagation();
-                    app.media.move_menu = (app.media.move_menu.as_ref() != Some(&item)).then(|| item.clone());
-                    cx.notify();
+                    app.show_media_detail(item.clone(), cx);
                 })));
         }
         let dest = path.clone();
-        let mut tile = div().id(SharedString::from(key.clone())).tab_index(0).aria_label(name.clone()).aria_selected(selected)
+        let mut tile = div().group("media-tile").id(SharedString::from(key.clone())).tab_index(0).aria_label(name.clone()).aria_selected(selected)
             .flex().flex_1().min_w_0().gap_2().p(px(7.)).rounded(px(15.)).border_1().cursor_pointer()
             .when(compact, |d| d.items_center().h(px(66.)))
             .when(!compact, |d| d.flex_col().h(px(preview_height + 62.)))
@@ -607,7 +694,9 @@ impl PusherApp {
             .focus(|d| d.border_color(rgb(tokens::TEXT)))
             .child(cover).child(bar)
             .on_click(cx.listener(move |app, _, _, cx| {
-                if folder { app.open_folder(target.clone(), cx); }
+                if folder && !app.media.selected_folders.is_empty() {
+                    toggle_folder(&mut app.media.selected_folders, &target);
+                } else if folder { app.open_folder(target.clone(), cx); }
                 else if app.media.selected.contains(&target) { app.detach_chat_media(&target); }
                 else { arrange(&mut app.media.selected, &target, None); }
                 cx.notify();
@@ -623,6 +712,63 @@ impl PusherApp {
             tile = tile.on_drag(DraggedMedia { path: path.clone() }, move |_, _, _, cx| cx.new(|_| DragPreview(name.clone())));
         }
         ui::reveal_choice(format!("tile-in-{key}"), tile)
+    }
+
+    fn folder_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, point) = self.media.folder_menu.as_ref()?;
+        let selected = self.media.selected_folders.contains(path);
+        let (select, rename, delete) = (path.clone(), path.clone(), path.clone());
+        let menu = div().id("folder-actions").occlude().w(px(174.)).flex().flex_col().gap_1().p_1()
+            .rounded(px(13.)).bg(rgb(tokens::PANEL)).border_1().border_color(rgb(tokens::PANEL_BORDER))
+            .shadow(vec![ui::glow_shadow(tokens::BG, 0.6, 20.)])
+            .on_mouse_down_out(cx.listener(|app, _, _, cx| {
+                app.media.folder_menu = None;
+                cx.notify();
+            }))
+            .child(div().px_2().py_1().truncate().text_size(px(11.)).text_color(tokens::muted(0.65)).child(label(path)))
+            .child(ui::choice_row("select-folder".into(), if selected { "Deselect" } else { "Select" }.into(), "circle-check", selected)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.media.folder_menu = None;
+                    toggle_folder(&mut app.media.selected_folders, &select);
+                    cx.notify();
+                })))
+            .child(ui::choice_row("rename-folder".into(), "Rename".into(), "pencil", false)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.media.folder_menu = None;
+                    app.media.name_dialog = Some(NameDialog::Rename(rename.clone(), label(&rename)));
+                    window.focus(&app.media.name_focus, cx);
+                    cx.notify();
+                })))
+            .child(ui::choice_row("delete-folder".into(), "Delete".into(), "trash", false).text_color(rgb(tokens::PEACH))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.media.folder_menu = None;
+                    app.request_delete(delete.clone(), cx);
+                    cx.notify();
+                })));
+        Some(gpui::deferred(gpui::anchored().anchor(gpui::Anchor::TopRight)
+            .position(*point).snap_to_window().child(menu)).with_priority(2).into_any_element())
+    }
+
+    fn folder_selection(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let count = self.media.selected_folders.len();
+        if count == 0 { return None; }
+        let text = if count == 1 { "1 folder selected".into() } else { format!("{count} folders selected") };
+        Some(div().flex_none().flex().items_center().flex_wrap().gap_2().p_2().rounded(px(12.))
+            .bg(tokens::hex_a(tokens::LILAC, 0x1a))
+            .child(div().flex_1().min_w(px(86.)).text_size(px(12.)).child(text))
+            .child(button("folder-files", "Select files").on_click(cx.listener(|app, _, _, cx| {
+                let m = &mut app.media;
+                select_contents(&mut m.selected, &m.selected_folders, &m.entries);
+                m.selected_folders.clear();
+                cx.notify();
+            })))
+            .child(icon_action("exit-folders", "x", "Clear folder selection").on_click(cx.listener(|app, _, _, cx| {
+                app.media.selected_folders.clear();
+                cx.notify();
+            }))))
     }
 
     /// Destination list for the Move menu of one media file.
@@ -656,8 +802,8 @@ impl PusherApp {
         if let Some(dialog) = &self.media.name_dialog {
             let (title, text) = match dialog {
                 NameDialog::Sound(text) => ("Earshot · Describe a sound in English".to_owned(), text),
-                NameDialog::New(text) => ("New folder name — Enter to create, Esc to cancel".to_owned(), text),
-                NameDialog::Rename(folder, text) => (format!("Rename {} — Enter to save, Esc to cancel", label(folder)), text),
+                NameDialog::New(text) => ("New folder name. Enter creates, Esc cancels".to_owned(), text),
+                NameDialog::Rename(folder, text) => (format!("Rename {}. Enter saves, Esc cancels", label(folder)), text),
             };
             out.push(div().flex_none().flex().flex_col().gap_1()
                 .child(div().text_color(tokens::muted(0.7)).text_size(px(11.5)).child(title))
@@ -724,11 +870,11 @@ impl PusherApp {
         })).flex_1().min_h(px(if compact { 78. } else { density.pick(136.,164.,202.) }));
         let empty = if self.media.busy { "Loading local media…" }
             else if m.filter == Filter::Selected && m.selected.is_empty() { "Select files to build a sequence." }
-            else if !filter.is_empty() || m.filter != Filter::All { "No matching media." }
+            else if !filter.is_empty() || m.filter != Filter::All { "Nothing matches. Clear the search or pick All." }
             else if self.media.current != self.media.library { "This folder is empty. Drag media here or import files." }
             else { "Import videos, photos or audio to start your library." };
         let query = if self.media.query.is_empty() { "Search by name or type…".into() } else { self.media.query.clone() };
-        ui::sidebar(self.settings.look.transparency()).id("library-panel").overflow_y_scroll()
+        let mut panel = ui::sidebar(self.settings.look.transparency()).id("library-panel").overflow_y_scroll()
             .flex().flex_col().min_w_0().min_h_0().gap(px(density.pick(4.,8.,10.))).p(px(density.pick(7.,12.,14.))).text_size(px(13.0))
             .drag_over::<gpui::ExternalPaths>(|d,_,_,_| d.border_color(rgb(tokens::MINT)).bg(tokens::hex_a(tokens::MINT,0x22)))
             .on_drop(cx.listener(|app, drag: &gpui::ExternalPaths, _, cx| {
@@ -745,24 +891,37 @@ impl PusherApp {
                         let mode = if density == crate::Density::Compact {crate::Density::Standard} else {crate::Density::Compact};
                         app.customize(|p,_| p.set(crate::Area::Library,Some(mode)),cx);
                     })))
-                .child(icon_action("close-media", "x", "Close media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
-            .child(div().flex_none().flex().flex_wrap().gap_2()
-                .child(crate::decisions::button("import-media", "Import", true).flex_1().px_2()
-                    .child(ui::icon("plus", 14., rgb(tokens::BG))).opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(icon_action("close-media", "x", "Close media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))));
+        let dim = if m.busy { 0.5 } else { 1.0 };
+        if let Some(path) = m.detail.clone() {
+            panel = panel.child(self.media_detail(&path, cx))
+                .children(self.folder_prompts(cx))
+                .children(m.move_menu.as_ref().map(|item| self.move_menu(item, cx)))
+                .child(div().flex_1());
+        } else if m.show_trash {
+            panel = panel.child(self.media_trash(cx)).child(div().flex_1());
+        } else {
+            panel = panel
+            .child(div().flex_none().flex().items_center().gap_2()
+                .child(crate::decisions::button("import-media", "Import", true).flex_1()
+                    .child(ui::icon("plus", 14., rgb(tokens::BG))).opacity(dim)
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_media(cx))))
-                .child(button("new-folder", "New folder").px_2().opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(icon_action("new-folder", "folder", "New folder").opacity(dim)
                     .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
                         app.media.name_dialog = Some(NameDialog::New(String::new()));
                         window.focus(&app.media.name_focus, cx);
                         cx.notify();
                     })))
-                .child(icon_action("refresh-media", "refresh-cw", "Refresh media library").opacity(if self.media.busy { 0.5 } else { 1.0 })
+                .child(icon_action("make-sound", "music", "Create a sound")
+                    .on_click(cx.listener(|app,_,window,cx| app.open_sound_designer(window,cx))))
+                .child(icon_action("open-trash", "trash", "Trash")
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.media.show_trash = true;
+                        app.media.name_dialog = None;
+                        cx.notify();
+                    })))
+                .child(icon_action("refresh-media", "refresh-cw", "Refresh media library").opacity(dim)
                     .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.refresh_media(cx); cx.notify(); }))))
-            .child(button("make-sound","Create sound").flex_none().gap_2()
-                .child(ui::icon("music", 15., rgb(tokens::MINT)))
-                .child(div().flex_1())
-                .child(div().text_size(px(11.)).text_color(tokens::muted(0.72)).child("Earshot"))
-                .on_click(cx.listener(|app,_,window,cx| app.open_sound_designer(window,cx))))
             .child(div().id("media-search").flex_none().flex().items_center().gap_2().px_2().py_2()
                 .rounded_md().bg(rgb(tokens::FIELD)).border_1().border_color(rgb(tokens::PANEL_BORDER))
                 .focus(|s| s.border_color(rgb(tokens::ACCENT)))
@@ -780,6 +939,7 @@ impl PusherApp {
                     .child(label)
                     .on_click(cx.listener(move |app,_,_,cx| {
                         app.media.filter = kind;
+                        if kind != Filter::All { app.media.selected_folders.clear(); }
                         app.media.move_menu = None;
                         cx.notify();
                     }))
@@ -798,30 +958,50 @@ impl PusherApp {
                 .child(div().text_size(px(11.)).text_color(tokens::muted(0.64)).child(if m.filter != Filter::All || !filter.is_empty() {
                     format!("{shown} · All folders")
                 } else { format!("{shown} items") })))
+            .children(self.folder_actions(cx))
+            .children(self.folder_selection(cx))
             .children(self.folder_prompts(cx))
             .children(self.media.move_menu.as_ref().map(|item| self.move_menu(item, cx)))
             .children((shown == 0).then(|| ui::glass_card().p_3().flex().flex_col()
                 .items_center().gap_2().child(crate::postcards::film())
-                .child(div().text_color(tokens::muted(0.78)).child(empty))))
-            .children((shown > 0).then_some(rows))
-            .children((!self.media.status.is_empty()).then(|| div().id("media-status").max_h(px(72.0))
-                .overflow_y_scroll().text_color(tokens::muted(0.7)).child(self.media.status.clone())))
-            .child(div().flex_none().flex().items_center().flex_wrap().gap_2().p_2().rounded(px(13.))
+                .child(div().text_color(tokens::muted(0.78)).text_center().child(empty))))
+            .children((shown > 0).then_some(rows));
+        }
+        let status = (!self.media.status.is_empty()).then(|| div().flex_none().flex().items_center().gap_2()
+            .child(div().id("media-status").flex_1().min_w_0().max_h(px(72.0)).overflow_y_scroll()
+                .text_color(tokens::muted(0.7)).child(self.media.status.clone()))
+            .children(self.media.undo.clone().map(|id| button("undo-delete", "Undo")
+                .on_click(cx.listener(move |app, _, _, cx| app.restore_media(id.clone(), cx))))));
+        let count = m.selected.len();
+        panel.children(self.preview_status(cx))
+            .children(status)
+            .child(div().flex_none().flex().flex_col().gap_2().p_2().rounded(px(13.))
                 .bg(tokens::hex_a(tokens::ACCENT,0x12)).border_1().border_color(tokens::hex_a(tokens::ACCENT,0x30))
                 .drag_over::<DraggedMedia>(|d,_,_,_| d.border_color(rgb(tokens::MINT)))
                 .on_drop(cx.listener(|app,drag: &DraggedMedia,_,cx| app.attach_drop(drag,None,cx)))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_color(rgb(tokens::TEXT)).child(format!("{} selected", m.selected.len())))
-                    .child(div().text_size(px(11.)).text_color(tokens::muted(0.7)).child(if m.selected.is_empty() { "Drop here to select" } else { "Drop on a selected tile to reorder" })))
-                .children((!m.selected.is_empty()).then(|| icon_action("clear-selection","x","Clear selection")
-                    .on_click(cx.listener(|app,_,_,cx| {
-                        app.media.selected.clear();
-                        app.input.retain_media(&app.media.selected);
-                        app.reveal_caret();
-                        cx.notify();
-                    }))))
-                .child(self.render_selected_button("drawer-render-selected", cx)))
+                .child(div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(match count {
+                        0 => "Click files to use them in chat, a render or a template.".to_owned(),
+                        1 => "1 file selected".to_owned(),
+                        n => format!("{n} files selected, in this order"),
+                    }))
+                    .children((count > 0).then(|| icon_action("clear-selection","x","Clear selection")
+                        .on_click(cx.listener(|app,_,_,cx| {
+                            app.media.selected.clear();
+                            app.input.retain_media(&app.media.selected);
+                            app.reveal_caret();
+                            cx.notify();
+                        })))))
+                .children((count > 0).then(|| div().flex().items_center().gap_2()
+                    .child(crate::decisions::button("selection-template", "New template", true).flex_1()
+                        .on_click(cx.listener(|app, _, window, cx| app.template_from_selection(window, cx))))
+                    .child(self.render_selected_button("drawer-render-selected", cx)))))
             .children(self.job.as_ref().map(|j| div().flex_none().text_color(tokens::muted(0.7)).truncate().child(j.detail.clone())))
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && (app.media.detail.is_some() || app.media.show_trash) {
+                    app.close_media_view(cx);
+                }
+            }))
     }
 
     pub(crate) fn render_selected_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -848,6 +1028,37 @@ impl PusherApp {
 #[cfg(test)]
 mod drawer_tests {
     use super::*;
+
+    #[test]
+    fn selecting_folders_toggles_multiple_without_attaching_directories() {
+        let [a, b] = ["music", "clips"].map(PathBuf::from);
+        let mut folders = Vec::new();
+        toggle_folder(&mut folders, &a);
+        toggle_folder(&mut folders, &b);
+        assert_eq!(folders, [a.clone(), b.clone()]);
+        let files = ["clips/a.mp4", "music/sub/b.wav", "musical/c.mp3"].map(PathBuf::from);
+        let mut selected = vec![files[1].clone()];
+        select_contents(&mut selected, &folders, &files);
+        assert_eq!(selected, [files[1].clone(), files[0].clone()]);
+        toggle_folder(&mut folders, &a);
+        assert_eq!(folders, [b.clone()]);
+        toggle_folder(&mut folders, &b);
+        assert!(folders.is_empty());
+    }
+
+    #[test]
+    fn play_targets_audio_and_video_only_and_keeps_the_path_intact() {
+        for (path, audio) in [("clips/a b.MOV", false), ("music/beat & drums.MP3", true)] {
+            let cmd = preview_command(Path::new(path)).unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(args.last().unwrap(), &std::ffi::OsStr::new(path));
+            assert_eq!(args.iter().any(|arg| *arg == "-nodisp"), audio);
+            assert!(args.iter().any(|arg| *arg == "-autoexit"));
+            assert!(args.iter().any(|arg| *arg == "-nostats"));
+        }
+        assert!(preview_command(Path::new("still.png")).is_none());
+        assert!(preview_command(Path::new("notes.txt")).is_none());
+    }
 
     #[test]
     fn filters_combine_kind_selection_and_text_across_folders() {

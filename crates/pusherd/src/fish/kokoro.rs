@@ -97,7 +97,10 @@ pub(super) fn create(
             bank.display()
         ));
     }
-    let python = std::env::var("PUSHER_KOKORO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = interpreter(
+        std::env::var("PUSHER_KOKORO_PYTHON").ok(),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
     let alignment = if profile.get("alignment") == "whisper" {
         let model = std::env::var_os("PUSHER_WHISPER_MODEL").map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|p|PathBuf::from(p).join(".local/share/pusher-whisper/model")))
@@ -130,6 +133,35 @@ pub(super) fn create(
             lang.into(),
         ],
     )
+}
+
+fn interpreter(configured: Option<String>, home: Option<PathBuf>) -> String {
+    if let Some(python) = configured {
+        return python;
+    }
+    home.filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(".local/share/pusher-kokoro/venv/bin/python"))
+        .filter(|python| python.is_file())
+        .and_then(|python| python.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "python3".into())
+}
+
+#[test]
+fn kokoro_uses_the_private_interpreter_unless_overridden() {
+    let (home, _) = super::tests::dirs();
+    let local = home.join(".local/share/pusher-kokoro/venv/bin/python");
+    assert_eq!(interpreter(None, Some(home.clone())), "python3");
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    fs::write(&local, []).unwrap();
+    assert_eq!(
+        interpreter(None, Some(home.clone())),
+        local.to_str().unwrap()
+    );
+    assert_eq!(
+        interpreter(Some("/custom/python".into()), Some(home.clone())),
+        "/custom/python"
+    );
+    super::tests::cleanup(&home);
 }
 
 fn synthesize(

@@ -2,6 +2,7 @@ use crate::*;
 
 impl Render for PusherApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.media.sync_visibility(self.media_visible());
         let now = Instant::now();
         let _timer = frame_log::RenderTimer::start(self.page.label());
         // Loading fonts and opening the native window must not consume the reveal.

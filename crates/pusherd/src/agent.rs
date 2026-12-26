@@ -954,7 +954,9 @@ Use Markdown only inside the reply string: simple prose for short answers, lists
 and renders it; the answer carries the facts measured on the rendered file (duration, size, has_audio, the voice used). You write the body markup (it goes inside the root \
 element), CSS, and a GSAP 3 script. The variable `tl` (a paused gsap.timeline) already exists: your script only adds tweens to `tl` (do not declare tl, do not set window.__timelines). \
 RULES: every element you add must have class=\"clip\" plus data-start, data-duration (seconds, within the video's duration) and a unique data-track-index (0,1,2…; with audio use 30-99, the daemon uses 5-29 and 100+ for sound and captions); \
-give elements ids and position them absolutely inside the {width}x{height} canvas; animate with tl.fromTo/tl.to on \
+data-track-index is not paint order. Use explicit z-index on sibling layers: background first, artwork and decorative overlays (including vignettes and flashes) below all text, titles above them. \
+Keep your layers below z-index 10000. The daemon owns .pusher-caption and ids starting pusher-caption-; never target those or animate all .clip elements. \
+Give elements unique ids and position them absolutely inside the {width}x{height} canvas; animate with tl.fromTo/tl.to on \
 those ids and make the animation fill the duration; the first frame (0 s) is the thumbnail, so the key shape or title must already be visible at 0 s (start from a small visible size, never from nothing). \
 Use inline SVG and CSS for drawings (no external scripts or fonts). `assets` lists files of the media library (images, clips, sounds: the photos you made, voiceovers, anything library.list shows); each is copied into the video and \
 you use it in the markup as assets/<name>: the answer gives the mapping (library path → assets/<name>, the name is the file's name in lower case with dashes, a repeated name gets -2); the page may read only those files, data: and https addresses. \

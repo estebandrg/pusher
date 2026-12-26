@@ -822,7 +822,12 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
             "models.suggest" => {
                 only(o, &["provider"])?;
                 match Provider::parse(text(o, "provider")?).ok_or("unknown provider")? {
-                    Provider::Claude => Ok(json!({"models": ["haiku", "sonnet", "opus"]})),
+                    // Family aliases follow the CLI default; pinned IDs are passed through unchanged.
+                    Provider::Claude => Ok(json!({"models": [
+                        "haiku", "sonnet", "opus",
+                        "claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-6",
+                        "claude-opus-5-5", "claude-opus-5-6"
+                    ]})),
                     Provider::Codex => Ok(json!({"models": crate::codex_images::suggest_models(&crate::codex_images::codex_home())})),
                     Provider::Opencode => {
                         let raw = crate::runner::run_argv(&["opencode".into(), "models".into()], std::time::Duration::from_secs(20)).map_err(|e| e.to_string())?;
@@ -1544,11 +1549,19 @@ mod tests {
         assert_eq!(got["roles"].as_array().unwrap().len(), 4);
         assert!(got["providers"][0]["installed"].is_boolean());
         assert!(got["fish"]["has_key"].is_boolean() && got["fish"]["model"].is_string(), "models.get reports only has_key and the default Fish model: {got}");
-        assert_eq!(call(&s, &fake, "models.suggest", json!({"provider": "claude"})).unwrap()["models"], json!(["haiku", "sonnet", "opus"]));
+        let catalog = call(&s, &fake, "models.suggest", json!({"provider": "claude"})).unwrap();
+        for model in ["haiku", "sonnet", "opus", "claude-sonnet-5-5", "claude-opus-5-6", "claude-haiku-5-5"] {
+            assert!(catalog["models"].as_array().unwrap().contains(&json!(model)), "{model}");
+            call(&s, &fake, "models.set", json!({"role":"planner","provider":"claude","model":model})).unwrap();
+            let choice = assignment_for(&s, Role::Planner).unwrap();
+            assert_eq!(choice.model, model);
+            let args = Request::new(choice.provider, &choice.model, "Reply", None).unwrap().argv();
+            assert!(args.windows(2).any(|pair| pair == ["--model", model]));
+        }
     }
 
     #[test]
-    fn the_photos_creator_takes_only_codex_and_the_other_roles_never_codex() {
+    fn only_photos_require_codex_but_every_role_can_use_it() {
         let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("pusher-photos-role-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -1559,10 +1572,18 @@ mod tests {
         let set = |role: &str, provider: &str, model: &str| call(&s, &fake, "models.set", json!({"role": role, "provider": provider, "model": model}));
         assert!(set("photos-creator", "claude", "sonnet").unwrap_err().contains("codex provider"));
         assert!(set("photos-creator", "openai", "gpt-image-2.6-flare").unwrap_err().contains("unknown provider"), "the API provider is gone");
-        for role in ["planner", "variant_writer", "template_analyst"] {
-            assert!(set(role, "codex", "gpt-6.1-sol").unwrap_err().contains("only for the Photos creator"), "{role}");
-        }
         assert!(call(&s, &fake, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().is_empty(), "refused choices store nothing");
+        for role in [Role::Planner, Role::VariantWriter, Role::TemplateAnalyst] {
+            set(role.as_str(), "codex", "gpt-6.1-sol").unwrap();
+            let saved = assignment_for(&s, role).unwrap();
+            assert_eq!((saved.provider, saved.model.as_str()), (Provider::Codex, "gpt-6.1-sol"));
+        }
+        let id = template(&s);
+        let job = lock(&s).create_ai_job(DEFAULT_WORKSPACE, "analyze_template", Some(id), 1).unwrap();
+        let runner = Fake::new(vec![Ok(analysis())]);
+        run_analysis(&s, runner.as_ref(), id, job, || 50);
+        assert_eq!(runner.seen.lock().unwrap()[0].0, Provider::Codex);
+        assert_eq!(lock(&s).get_template(id).unwrap().unwrap().analysis, Some(analysis()));
         set("photos-creator", "codex", "gpt-6.1-sol").unwrap();
         set("planner", "claude", "haiku").unwrap();
         let got = call(&s, &fake, "models.get", json!({})).unwrap();
@@ -1583,7 +1604,10 @@ mod tests {
         // A row from the API-key era reads as unassigned, never as an error.
         lock(&s).put_raw_assignment("photos-creator", "openai", "gpt-image-2.6-flare");
         let got = call(&s, &fake, "models.get", json!({})).unwrap();
-        assert_eq!(got["assignments"], json!([{"role": "planner", "provider": "claude", "model": "haiku"}]));
+        let assignments = got["assignments"].as_array().unwrap();
+        assert_eq!(assignments.len(), 3);
+        assert!(assignments.iter().all(|a| a["role"] != "photos-creator"));
+        assert!(assignments.contains(&json!({"role": "planner", "provider": "claude", "model": "haiku"})));
         assert!(call(&s, &fake, "photos.create", json!({"description": "x"})).unwrap_err().contains("Choose a Codex model in Models"));
         crate::codex_images::set_home_override(None);
         let _ = std::fs::remove_dir_all(&home);

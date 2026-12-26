@@ -17,7 +17,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 pub enum Provider {
     Claude,
     Opencode,
-    /// The owner's Codex CLI (ChatGPT plan): only the photos-creator role uses it.
+    /// The owner's Codex CLI (ChatGPT plan), for structured text and photo generation.
     Codex,
 }
 
@@ -95,16 +95,11 @@ pub struct Assignment {
     pub model: String,
 }
 
-/// Check a role/provider/model choice: the photos-creator takes only the
-/// Codex CLI; every other role takes only claude or opencode.
+/// All CLI providers can produce text; the photo pipeline requires Codex.
 pub fn valid_assignment(role: Role, provider: Provider, model: &str) -> Result<(), String> {
     valid_model(model)?;
-    if role == Role::PhotosCreator {
-        if provider != Provider::Codex {
-            return Err("The Photos creator makes images with the Codex CLI: choose the codex provider.".into());
-        }
-    } else if provider == Provider::Codex {
-        return Err("Codex is only for the Photos creator; choose claude or opencode for this role.".into());
+    if role == Role::PhotosCreator && provider != Provider::Codex {
+        return Err("The Photos creator makes images with the Codex CLI: choose the codex provider.".into());
     }
     Ok(())
 }
@@ -575,8 +570,7 @@ mod tests {
         assert!(openai_gone.contains("codex provider"), "{openai_gone}");
         assert!(valid_assignment(Role::PhotosCreator, Provider::Opencode, "opencode/x").unwrap_err().contains("codex provider"));
         for role in [Role::TemplateAnalyst, Role::VariantWriter, Role::Planner] {
-            let e = valid_assignment(role, Provider::Codex, "gpt-6.1-sol").unwrap_err();
-            assert!(e.contains("only for the Photos creator") && e.contains("claude or opencode"), "{e}");
+            assert!(valid_assignment(role, Provider::Codex, "gpt-6.1-sol").is_ok());
         }
         assert!(valid_assignment(Role::Planner, Provider::Claude, "sonnet").is_ok());
         assert!(valid_assignment(Role::VariantWriter, Provider::Opencode, "opencode/x").is_ok());

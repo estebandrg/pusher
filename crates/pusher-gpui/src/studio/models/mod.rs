@@ -52,6 +52,36 @@ fn picker_options(models: &[String]) -> Vec<&str> {
     options
 }
 
+fn role_icon(role: &str) -> &'static str {
+    match role {
+        "template_analyst" => "eye",
+        "variant_writer" => "pen-line",
+        "planner" => "bot",
+        "photos-creator" => "image",
+        "voice" => "music",
+        _ => "cpu",
+    }
+}
+
+fn show_key_field(configured: bool, changing: bool) -> bool {
+    !configured || changing
+}
+
+// Keep display names separate from the IDs used for selection, testing and saving.
+fn model_label(provider: &str, id: &str) -> String {
+    if provider == "claude" {
+        for (alias, family) in [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")] {
+            if id == alias { return format!("{family} · Auto"); }
+            if let Some(version) = id.strip_prefix(&format!("claude-{alias}-"))
+                && let Some((major, minor)) = version.split_once('-')
+                && major.parse::<u16>().is_ok() && minor.parse::<u16>().is_ok() {
+                return format!("{family} {major}.{minor}");
+            }
+        }
+    }
+    id.to_owned()
+}
+
 fn brand(provider: &str) -> &str {
     match provider {
         "claude" => "Claude",
@@ -87,6 +117,7 @@ impl PusherApp {
             option(label.into(), label.into(), usage == s.show_usage, tokens::ACCENT)
                 .text_size(px(13.)).child(label)
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    if usage { app.studio.close_fish_editor(); }
                     app.studio.show_usage = usage;
                     cx.notify();
                 }))
@@ -114,13 +145,16 @@ impl PusherApp {
                 let hue = if active == i { tokens::ACCENT } else { tokens::LABEL };
                 let item = option(format!("role-{i}").into(), label.into(), active == i, hue)
                     .min_w_0().when(narrow, |d| d.min_w(px(150.)).flex_1())
-                    .child(logo(provider, 22.))
+                    .child(ui::icon_tile(role_icon(role), 32., hue))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                         .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-                        .child(div().truncate().text_size(px(12.)).text_color(muted(0.7))
-                            .child(if model.is_empty() { "Choose a model" } else { model }.to_owned())))
+                        .child(div().flex().items_center().gap_1().min_w_0()
+                            .children((!provider.is_empty()).then(|| logo(provider, 14.)))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(muted(0.78))
+                                .child(if model.is_empty() { "Choose a model".into() } else { model_label(provider, model) }))))
                     .children((active == i).then(|| ui::icon("chevron-right", 14., rgb(tokens::ACCENT))))
                     .on_click(cx.listener(move |app, _, _, cx| {
+                        if i != voice { app.studio.close_fish_editor(); }
                         app.studio.open_role = Some(i);
                         app.studio.model_menu = None;
                         cx.notify();
@@ -134,7 +168,7 @@ impl PusherApp {
                 .border_color(hex_a(hue, 0x42)).bg(ui::wash(0x281d29, 0x110f16))
                 .overflow_hidden().pb_4()
                 .child(div().relative().overflow_hidden().flex().flex_col().gap_2().p_5().bg(hex_a(hue, 0x0c))
-                    .child(div().absolute().right(px(-20.)).top(px(-24.)).opacity(0.11).child(logo(provider, 164.)))
+                    .child(div().absolute().right(px(-20.)).top(px(-24.)).opacity(0.11).child(ui::icon(role_icon(role), 164., rgb(hue))))
                     .child(div().flex().items_center().gap_2().text_color(rgb(hue)).text_size(px(13.))
                         .child(logo(provider, 20.)).child(brand(provider).to_owned()))
                     .child(div().text_size(px(25.)).font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
@@ -174,7 +208,7 @@ impl PusherApp {
         let provider = if photos { "codex".to_owned() } else { s.model_provider[i].clone() };
         let saved = s.assignments.iter().find(|a| a.role == role);
         let installed = |p: &str| s.providers.iter().find(|x| x.name == p).is_none_or(|x| x.installed);
-        let chips: Vec<_> = s.providers.iter().filter(|p| !photos && p.name != "codex").map(|p| {
+        let chips = s.providers.iter().map(|p| {
             let (name, pick) = (p.name.clone(), p.name.clone());
             option(format!("prov-{i}-{name}").into(), brand(&name).to_owned(), provider == name, provider_hue(&name))
                 .flex_1().min_w(px(150.)).gap_3().py_3()
@@ -194,7 +228,7 @@ impl PusherApp {
                     app.studio_suggest(pick.clone(), cx);
                     cx.notify();
                 }))
-        }).collect();
+        });
         let text = s.model_text[i].clone();
         let open = s.model_menu == Some(i);
         let picker = div().flex().flex_col().gap_2()
@@ -213,7 +247,7 @@ impl PusherApp {
                 .child(logo(&provider, 21.))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM)
                     .text_color(muted(if text.is_empty() { 0.72 } else { 1. }))
-                    .child(if text.is_empty() { "Choose a model".to_owned() } else { text.clone() }))
+                    .child(if text.is_empty() { "Choose a model".to_owned() } else { model_label(&provider, &text) }))
                 .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 16., rgb(tokens::ACCENT)))
                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.studio.model_menu = (!open).then_some(i);
@@ -243,9 +277,10 @@ impl PusherApp {
                         menu = menu.children(picker_options(models).into_iter().map(|model| {
                             let pick = model.to_owned();
                             let selected = text == model;
-                            option(format!("option-{i}-{model}").into(), pick.clone(), selected, provider_hue(&provider))
+                            let label = model_label(&provider, model);
+                            option(format!("option-{i}-{model}").into(), label.clone(), selected, provider_hue(&provider))
                                 .flex_none().child(logo(&provider, 16.))
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(pick.clone()))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(label))
                                 .child(ui::selection_mark(selected))
                                 .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                                     app.studio.model_text[i] = pick.clone();
@@ -269,6 +304,8 @@ impl PusherApp {
             .children((!photos).then(|| div().flex().flex_col().gap_2().child(caption("Provider"))
                 .child(div().flex().flex_wrap().gap_2().children(chips))))
             .child(picker)
+            .children((provider == "claude").then(|| div().text_size(px(12.)).text_color(muted(0.72))
+                .child("Auto follows Claude Code’s default for that family. Choose a version to keep it fixed.")))
             .child(div().flex().flex_wrap().items_center().gap(px(8.0))
                 .child(button(SharedString::from(format!("model-save-{i}")), "Save assignment", true).opacity(if empty || unchanged { 0.5 } else { 1.0 }).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     let model = app.studio.model_text[i].trim().to_owned();
@@ -327,7 +364,6 @@ impl PusherApp {
     /// Voice (Fish Audio): the API key (typed, sent once, never shown again) and the default model.
     fn models_fish(&self, cx: &mut Context<Self>) -> Div {
         let s = &self.studio;
-        let typed = !s.fish_key.trim().is_empty();
         let chips: Vec<_> = FISH_MODELS.iter().map(|m| {
             let pick = (*m).to_owned();
             option(format!("fish-model-{m}").into(), (*m).to_owned(), s.fish_model == *m, tokens::LILAC)
@@ -340,22 +376,50 @@ impl PusherApp {
         div().flex().flex_col().gap_3().px_4()
             .child(caption("Default model · saved on selection"))
             .child(div().flex().flex_wrap().gap_2().children(chips))
-            .child(div().flex().items_center().gap(px(8.0))
-                .child(caption("Voice (Fish Audio)"))
-                .child(if s.fish_has_key { ui::badge("Key saved", tokens::SKY_BLUE) } else { ui::badge("No key", tokens::PEACH) }))
-            .child(div().text_size(px(12.0)).text_color(muted(0.5)).child("Voiceovers use the Fish Audio API with your own key (pay-as-you-go, separate from the app plans). The key is stored privately and never displayed."))
-            .child(self.studio_field(Field::FishKey, "fish-key".into(), if s.fish_has_key { "API key (saved: type to replace)" } else { "API key" }, &masked(&s.fish_key), "Paste the Fish Audio API key", false, cx))
-            .child(div().flex().flex_wrap().items_center().gap(px(8.0))
-                .child(button("fish-key-save", "Save key", true).opacity(if typed { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    let key = std::mem::take(&mut app.studio.fish_key);
-                    if key.trim().is_empty() { return; }
-                    app.studio_command("fish.set_key", json!({ "key": key.trim() }), "Save the Fish key", None, cx);
-                })))
-                .child(button("fish-key-clear", "Clear key", false).opacity(if s.fish_has_key { 1.0 } else { 0.5 }).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    app.studio.fish_key.clear();
-                    app.studio_command("fish.clear_key", json!({}), "Clear the Fish key", None, cx);
-                }))))
+            .child(self.fish_credentials(cx))
+    }
 
+    fn fish_credentials(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let card = div().flex().flex_col().gap_3().p_3().rounded(px(14.)).border_1()
+            .border_color(hex_a(if s.fish_has_key { tokens::MINT } else { tokens::LILAC }, 0x40))
+            .bg(hex_a(tokens::TEXT, 0x06));
+        if !show_key_field(s.fish_has_key, s.changing_fish_key) {
+            return card.child(div().flex().flex_wrap().items_center().gap_3()
+                .child(ui::icon_tile("circle-check", 34., tokens::MINT))
+                .child(div().flex_1().min_w(px(145.)).flex().flex_col().gap_1()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("Fish Audio configured"))
+                    .child(div().text_size(px(12.)).text_color(muted(0.72)).child("API key saved privately")))
+                .child(button("fish-key-change", "Change key", false)
+                    .child(ui::icon("pencil", 14., rgb(tokens::ACCENT)))
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.studio.changing_fish_key = true;
+                        window.focus(&app.studio.fish_focus, cx);
+                        cx.notify();
+                    }))));
+        }
+        let typed = !s.fish_key.trim().is_empty();
+        let label = if s.fish_has_key { "New API key" } else { "API key" };
+        card.child(self.studio_field(Field::FishKey, "fish-key".into(), label, &masked(&s.fish_key), "Paste the Fish Audio API key", false, cx))
+            .child(div().text_size(px(12.)).text_color(muted(0.7))
+                .child("Fish Audio bills voiceovers separately. Your saved key is never displayed."))
+            .child(div().flex().items_center().flex_wrap().gap_2()
+                .child(button("fish-key-save", if s.fish_has_key { "Replace key" } else { "Save key" }, true)
+                    .opacity(if typed { 1. } else { 0.5 }).on_click(cx.listener(|app, _, _, cx| {
+                        let key = std::mem::take(&mut app.studio.fish_key);
+                        if key.trim().is_empty() { return; }
+                        app.studio_command("fish.set_key", json!({ "key": key.trim() }), "Save the Fish key", None, cx);
+                    })))
+                .children(s.fish_has_key.then(|| button("fish-key-cancel", "Cancel", false)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.studio.close_fish_editor();
+                        cx.notify();
+                    }))))
+                .children(s.fish_has_key.then(|| button("fish-key-clear", "Clear key", false)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.studio.fish_key.clear();
+                        app.studio_command("fish.clear_key", json!({}), "Clear the Fish key", None, cx);
+                    })))))
     }
 
     fn models_charts(&self, cx: &mut Context<Self>) -> Div {
@@ -423,6 +487,29 @@ impl PusherApp {
 #[cfg(test)]
 mod picker_tests {
     use super::*;
+
+    #[test]
+    fn saved_audio_key_stays_hidden_until_change_is_requested() {
+        assert!(!show_key_field(true, false));
+        assert!(show_key_field(true, true));
+        assert!(show_key_field(false, false));
+    }
+
+    #[test]
+    fn roles_have_distinct_task_icons_and_models_have_readable_versions() {
+        use gpui::AssetSource;
+        let icons = ["template_analyst", "variant_writer", "planner", "photos-creator", "voice"].map(role_icon);
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(!icons[..i].contains(icon));
+            assert!(crate::assets::Assets.load(&format!("icons/{icon}.svg")).unwrap().is_some());
+        }
+        assert_eq!(model_label("claude", "claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(model_label("claude", "claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(model_label("claude", "haiku"), "Haiku · Auto");
+        assert_eq!(model_label("opencode", "vendor/model-5-5"), "vendor/model-5-5");
+        assert_eq!(model_label("codex", "gpt-6.1-sol"), "gpt-6.1-sol");
+        assert_eq!(provider_missing("codex", false), Some("The codex CLI was not found on PATH."));
+    }
 
     #[test]
     fn switching_provider_never_reuses_another_providers_model() {

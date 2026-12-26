@@ -10,19 +10,41 @@ there is no index or daemon state to keep in sync.
   name, Enter to create, Esc to cancel.
 - Click a folder to open it. The line under the buttons is the breadcrumb
   (`Library / Trips / 2026`); **Up** goes to the parent folder.
-- **Rename** / **Delete** are on each folder row.
+- Hover over a folder and open **⋯** to **Select**, **Rename** or **Delete**.
+  After **Select**, click other folders to add or remove them from the selection.
+  **Select files** adds the files inside those folders and their subfolders to
+  the sequence without duplicates. **×** leaves folder selection without changing
+  the sequence.
 - **Delete** of an empty folder removes it. A folder with items asks first;
   accepting moves everything inside (media and subfolders) to the parent folder
   and then removes the empty folder. Media is never deleted by a folder
   operation.
-- **Move** on a media row opens a menu of destinations (the top level and every
-  folder). You can also **drag a media row onto a folder row**, or onto **Up** to
-  move it to the parent folder.
+- To move a file, open it (the eye button) and choose **Move**, or **drag it onto
+  a folder** or onto **Up** to move it to the parent folder.
 - **Import files** copies into the folder you are viewing.
 - **Search** looks through every folder (media by name or type, folders by name).
   With an empty search the drawer shows only the current folder.
 - Selection numbers (render order) follow media when it is moved or its folder is
   renamed. Deleting a folder drops its media from the selection.
+
+## One file, the trash and the selection
+
+- The **eye** button on a file opens it: large preview, type, size and folder,
+  with **Select**, **Rename** (the extension is kept), **Move** and **Delete**.
+  A card under **Recent videos** opens the same view. Esc goes back.
+- **Delete** moves the file to the trash and offers **Undo**. The **Trash** button
+  lists what is there; **Restore** puts it back, **Empty trash** asks first and is
+  the only action that removes data.
+- With files selected, **New template** starts a Flow template with them as
+  references.
+- Generated sounds are listed without the content id at the end of their name.
+
+## Preview audio and video
+
+Hover over an audio or video thumbnail and click the center **Play** button.
+Click elsewhere on the card to select it instead. Audio plays in the background;
+video opens in a player window. Click **Stop** or play another file to stop the
+current preview. The library and Flow's draft cards use the local `ffplay` executable.
 
 ## Rules
 

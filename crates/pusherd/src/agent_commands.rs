@@ -162,7 +162,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("workspace.unlink_account", OwnWorkspace, ASK, false, "{account}: from this workspace", "{}"),
     // --- models ---
     c("models.get", Global, NOW, false, "{}", "{assignments:[{role,provider,model}], providers:[{provider,installed}]}"),
-    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode for the other roles, codex for photos-creator, model}", "{}"),
+    c("models.set", Global, ASK, false, "{role: template_analyst|variant_writer|planner|photos-creator, provider: claude|opencode|codex for text roles, codex only for photos-creator, model: exact ID or alias from models.suggest}", "{}"),
     c("models.suggest", Global, NOW, false, "{provider}", "{models}"),
     c("models.test", Ws, ASK, false, "{provider, model}", "{job}"),
 ];

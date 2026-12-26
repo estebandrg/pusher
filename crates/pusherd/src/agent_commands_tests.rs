@@ -751,11 +751,13 @@ fn models_and_marking_published_wait_for_the_owner_and_bad_arguments_are_refused
     assert_eq!(st[3]["status"], "failed", "no such slot: refused before asking");
     assert!(st[4]["detail"].as_str().unwrap().contains("Unknown command"));
     assert!(st[5]["detail"].as_str().unwrap().contains("codex provider"), "refused before asking: {}", st[5]["detail"]);
-    assert!(st[6]["detail"].as_str().unwrap().contains("only for the Photos creator"), "{}", st[6]["detail"]);
+    assert_eq!(st[6]["data"]["pending"]["state"], "waiting");
     let model = |e: &Env| call(e, "models.get", json!({})).unwrap()["assignments"].as_array().unwrap().iter().find(|a| a["role"] == "planner").map(|a| a["model"].clone());
     assert_eq!(model(&e), Some(json!("sonnet")), "unchanged until confirmed");
     confirm(&e, &pending_id(&st[0])).unwrap();
     assert_eq!(model(&e), Some(json!("opus")));
+    confirm(&e, &pending_id(&st[6])).unwrap();
+    assert_eq!(model(&e), Some(json!("gpt-6.1-sol")));
 }
 
 #[test]
