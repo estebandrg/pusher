@@ -1,4 +1,5 @@
 mod agent;
+mod backup;
 mod stop;
 mod agent_commands;
 mod agent_video;
@@ -42,6 +43,14 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+fn copy_database(dir: &std::path::Path) {
+    match backup::copy_if_due(dir, scheduler::unix_now(), backup::build_time()) {
+        Ok(Some(path)) => println!("pusherd: database copied to {}", path.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("pusherd: {e}"),
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(status) = diagnostics::flags() {
         return status;
@@ -83,6 +92,8 @@ fn main() -> ExitCode {
 
     flow::set_data_dir(dir.clone());
     flow::set_hyperframes_cli(cli.clone());
+    // Before the store opens: opening may migrate it. A failed copy is no reason to stop.
+    copy_database(&dir);
     let store = match store::Store::open(&dir.join("pusher.db")) {
         Ok(s) => s,
         Err(e) => {
@@ -131,6 +142,14 @@ fn main() -> ExitCode {
     {
         let store = store.clone();
         std::thread::spawn(move || control::serve(listener, store));
+    }
+
+    {
+        let dir = dir.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(3600));
+            copy_database(&dir);
+        });
     }
 
     println!("pusherd {} ready, data in {}", env!("CARGO_PKG_VERSION"), dir.display());

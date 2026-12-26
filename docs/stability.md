@@ -10,6 +10,12 @@ Run only one `pusherd` per data directory. The service takes an exclusive direct
 
 After a crash, the next owner replaces a refused socket, requeues interrupted renders and marks interrupted AI work failed. An upload cut on its way to TikTok is settled by asking TikTok whether it has the whole file. An upload to YouTube cut by a restart cannot be asked about: check the account before publishing it again.
 
+## Database copies
+
+The service copies `pusher.db` into `backups/` inside the data directory once a day, and before a newer build opens it. The newest seven are kept. A failed copy is logged and does not stop the service. Copies hold the calendar, templates, variants and history, not account tokens, keys or media.
+
+To go back to a copy: close Pusher, stop `pusherd`, move `pusher.db`, `pusher.db-wal` and `pusher.db-shm` aside, then copy the chosen `backups/pusher-<UTC time>.db` to `pusher.db` and start again. Posts published after the copy are not in it: check the accounts before running missed posts.
+
 ## Check this installation
 
 Run `target/debug/pusherd --doctor` (or the installed `pusherd --doctor`). This read-only check reports the selected data directory, Unix socket path problems and executable availability. It does not start a service, access provider credentials or run the tools. A successful check does not certify the browser, network, accounts or GPU.
