@@ -17,6 +17,7 @@ type Shared = Arc<Mutex<Store>>;
 
 /// How often the status is asked for. Tests shorten it.
 pub(crate) const PARTIAL_ERROR: &str = "TikTok did not receive the whole video, so nothing was posted. Publish it again.";
+const UNSURE_ERROR: &str = "TikTok did not say whether the video arrived. Check the account before publishing it again.";
 pub static POLL_MS: AtomicU64 = AtomicU64::new(5000);
 const MAX_POLLS: u32 = 120;
 /// Status answers in a row that show the same part of the file before giving the upload up.
@@ -356,8 +357,13 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
                 let partial = matches!((bytes, size), (Some(b), Some(s)) if b < s);
                 stalled = if partial && bytes == received { stalled + 1 } else { 0 };
                 received = bytes;
-                if stalled >= STALLED_POLLS || (bytes.is_none() || partial) && now.saturating_sub(started) > UPLOAD_DEADLINE_SECS {
+                let overdue = now.saturating_sub(started) > UPLOAD_DEADLINE_SECS;
+                if stalled >= STALLED_POLLS || partial && overdue {
                     fail(store, id, PARTIAL_ERROR, true);
+                    return done();
+                }
+                if bytes.is_none() && overdue {
+                    fail(store, id, UNSURE_ERROR, false);
                     return done();
                 }
             }
@@ -420,6 +426,8 @@ mod tests {
         lose_last_answer: bool,
         /// Take nothing of the last chunk and hang up.
         lose_last_chunk: bool,
+        /// Leave `uploaded_bytes` out of the status.
+        hide_bytes: bool,
         /// Error codes the next status questions answer with.
         status_errors: Vec<String>,
         /// `publicaly_available_post_id` in every PUBLISH_COMPLETE answer.
@@ -549,7 +557,7 @@ mod tests {
             } else if g.bad_tokens.contains(&bearer) {
                 json_reply(json!({"data": {}, "error": {"code": "access_token_invalid", "message": "The access token is invalid or not found in the request."}}))
             } else {
-                json_reply(json!({"data": {"uploaded_bytes": received, "status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
+                json_reply(json!({"data": {"uploaded_bytes": (!g.hide_bytes).then_some(received), "status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
             }
         } else if first.starts_with("POST /v2/video/query/") {
             let bearer = header("authorization").unwrap_or_default().trim_start_matches("Bearer ").to_owned();
@@ -989,6 +997,15 @@ mod tests {
         cut(partial);
         let p = wait_publish(&e, partial, "failed");
         assert_eq!((p.error.as_deref(), p.retry), (Some(PARTIAL_ERROR), true));
+        // TikTok never says how much it has: after the deadline the owner is told to look, not to retry.
+        let (unknown, _) = ready_slot(&e, 3 << 20);
+        e.tt.state.lock().unwrap().hide_bytes = true;
+        let old = crate::scheduler::unix_now() - UPLOAD_DEADLINE_SECS - 1;
+        let id = lock(&e.store).begin_publish(unknown, e.account, "SELF_ONLY", "c", old).unwrap();
+        lock(&e.store).set_publish(id, "processing", Some("v_pub_file~v2-1.42"), None, false, old).unwrap();
+        resume_processing(&e.store);
+        let p = wait_publish(&e, unknown, "failed");
+        assert_eq!((p.error.as_deref(), p.retry), (Some(UNSURE_ERROR), false));
     }
     // ------------------------------------------------------------- metrics --
 
