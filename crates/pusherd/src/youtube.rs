@@ -224,6 +224,26 @@ fn upload_failure(r: &http::Response, what: &str) -> (String, bool) {
     }
 }
 
+enum Landed {
+    Yes(String),
+    No,
+    Unknown,
+}
+
+/// Ask an upload session whether it has the whole file (an empty PUT with
+/// `Content-Range: bytes */SIZE`): it repeats its final answer, or says 308.
+fn landed(session: &str, size: u64, allow_http: bool) -> Landed {
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(crate::publish::POLL_MS.load(Ordering::Relaxed)));
+        match send(&Request::new("PUT", session, allow_http).header("Content-Length", "0").header("Content-Range", format!("bytes */{size}"))) {
+            Ok(r) if r.status == 200 || r.status == 201 => return yt::parse_uploaded(&r.body).map_or(Landed::Unknown, Landed::Yes),
+            Ok(_) => return Landed::No,
+            Err(_) => {}
+        }
+    }
+    Landed::Unknown
+}
+
 fn run(job: PublishJob) {
     let PublishJob { store, id, account_id, file, title, opts, .. } = job;
     let fail = |m: &str, retry: bool| crate::publish::fail(&store, id, m, retry);
@@ -273,7 +293,12 @@ fn run(job: PublishJob) {
             let (m, retry) = upload_failure(&r, "upload server");
             return fail(&m, retry);
         }
-        Err(e) => return fail(&format!("The upload did not finish. {}", text(&e)), true),
+        // The answer was lost, not necessarily the video: the session knows.
+        Err(e) => match landed(&session, size, ep.allow_http) {
+            Landed::Yes(v) => v,
+            Landed::No => return fail(&format!("The upload did not finish. {}", text(&e)), true),
+            Landed::Unknown => return fail(&format!("The connection to YouTube was lost at the end of the upload, so the video may have arrived. Check YouTube Studio before publishing it again. {}", text(&e)), false),
+        },
     };
     set("processing", Some(&video));
     // 3. Follow YouTube's processing until it is decided.

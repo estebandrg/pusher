@@ -114,12 +114,24 @@ impl Store {
         stmt.query_map([], from_row)?.collect()
     }
 
-    /// Attempts cut off before TikTok had the whole file cannot be resumed: they fail, loudly.
+    /// Attempts cut off by a restart. One the network can be asked about is followed up
+    /// like any other; one cut before sending fails with a retry; one cut while sending
+    /// with nothing to ask about fails without one, because the video may have arrived.
+    /// Returns how many failed.
     pub fn fail_interrupted_publishes(&self, now: i64) -> rusqlite::Result<usize> {
         self.conn.execute(
-            "UPDATE publishes SET status = 'failed', error = 'Interrupted: pusherd stopped before the video finished uploading. Nothing was posted.', retry = 1, updated_at = ?1 WHERE status IN ('preparing','uploading')",
+            "UPDATE publishes SET status = 'processing', error = 'Pusher restarted during the upload and is checking whether the video arrived.', updated_at = ?1 WHERE status = 'uploading' AND publish_id IS NOT NULL",
             [now],
-        )
+        )?;
+        let unsure = self.conn.execute(
+            "UPDATE publishes SET status = 'failed', error = 'Interrupted: pusherd stopped while the video was being sent, so it may have arrived. Check the account before publishing it again.', retry = 0, updated_at = ?1 WHERE status = 'uploading'",
+            [now],
+        )?;
+        let unsent = self.conn.execute(
+            "UPDATE publishes SET status = 'failed', error = 'Interrupted: pusherd stopped before the video was sent. Nothing was posted.', retry = 1, updated_at = ?1 WHERE status = 'preparing'",
+            [now],
+        )?;
+        Ok(unsure + unsent)
     }
 
     pub fn account_by_handle(&self, handle: &str) -> rusqlite::Result<Option<super::Account>> {
@@ -175,10 +187,22 @@ mod tests {
         assert_eq!(s.get_publish(id).unwrap().unwrap().publish_id.as_deref(), Some("v_pub~9"), "a later update without an id keeps it");
         assert_eq!(s.processing_publishes().unwrap().len(), 1);
         assert_eq!(s.fail_interrupted_publishes(9).unwrap(), 0, "TikTok already has this file");
+        // Cut while sending, with an id to ask about: the network decides, not a guess.
         s.set_publish(id, "uploading", None, None, false, 4).unwrap();
-        assert_eq!(s.fail_interrupted_publishes(9).unwrap(), 1);
+        assert_eq!(s.fail_interrupted_publishes(9).unwrap(), 0);
+        assert_eq!(s.get_publish(id).unwrap().unwrap().status, "processing");
+        s.set_publish(id, "failed", None, None, true, 10).unwrap();
+        // Cut before anything was sent.
+        let id = s.begin_publish(slot, acc, "SELF_ONLY", "", 11).unwrap();
+        assert_eq!(s.fail_interrupted_publishes(12).unwrap(), 1);
         let p = s.get_publish(id).unwrap().unwrap();
         assert!(p.error.unwrap().contains("Nothing was posted") && p.retry && p.status == "failed");
+        // Cut while sending, with nothing to ask about: said plainly, no retry offered.
+        let id = s.begin_publish(slot, acc, "SELF_ONLY", "", 13).unwrap();
+        s.set_publish(id, "uploading", None, None, false, 14).unwrap();
+        assert_eq!(s.fail_interrupted_publishes(15).unwrap(), 1);
+        let p = s.get_publish(id).unwrap().unwrap();
+        assert!(p.error.unwrap().contains("Check the account before publishing it again") && !p.retry && p.status == "failed");
         assert_eq!(s.account_by_handle("@A").unwrap().unwrap().id, acc, "handles match ignoring case");
         assert!(s.account_by_handle("@zz").unwrap().is_none());
     }

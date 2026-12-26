@@ -514,6 +514,11 @@ pub fn parse_post_status(body: &str) -> Result<PostState, ApiError> {
     })
 }
 
+/// Bytes of an uploaded file TikTok says it has, from the same answer.
+pub fn parse_uploaded_bytes(body: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(body).ok()?.pointer("/data/uploaded_bytes")?.as_u64()
+}
+
 // ------------------------------------------------------------ photo posts --
 
 /// `content/init` for photo posts (carousels).

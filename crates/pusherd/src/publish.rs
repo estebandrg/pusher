@@ -16,8 +16,14 @@ use std::time::Duration;
 type Shared = Arc<Mutex<Store>>;
 
 /// How often the status is asked for. Tests shorten it.
+pub(crate) const PARTIAL_ERROR: &str = "TikTok did not receive the whole video, so nothing was posted. Publish it again.";
 pub static POLL_MS: AtomicU64 = AtomicU64::new(5000);
 const MAX_POLLS: u32 = 120;
+/// Status answers in a row that show the same part of the file before giving the upload up.
+const STALLED_POLLS: u32 = 12;
+/// An upload address lasts an hour, so a file still incomplete after two never arrives.
+const UPLOAD_DEADLINE_SECS: i64 = 2 * 3600;
+const CHECKING: &str = "The connection ended before TikTok confirmed the upload. Pusher is asking TikTok whether it arrived.";
 
 static POLLING: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
 
@@ -200,10 +206,14 @@ pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: s
     }
     set("uploading", Some(&init.publish_id));
     // 3. Send the file.
-    if let Err((e, retry)) = upload(&store, &file, &init.upload_url, size, &ranges, id, ep.allow_http) {
-        return fail(&store, id, &e, retry);
+    match upload(&store, &file, &init.upload_url, size, &ranges, id, ep.allow_http) {
+        Ok(()) => set("processing", None),
+        // The end of the file may have arrived although no answer came back. TikTok says which below.
+        Err(e) if e.maybe_sent => {
+            let _ = lock(&store).set_publish(id, "processing", None, Some(CHECKING), false, crate::scheduler::unix_now());
+        }
+        Err(e) => return fail(&store, id, &e.text, e.retry),
     }
-    set("processing", None);
     // 4. Follow it until TikTok says what happened.
     follow(&store, id, slot_id, account_id, &init.publish_id);
 }
@@ -213,7 +223,20 @@ fn draft_init_body(size: u64, chunk_size: u64, chunk_count: u64) -> String {
     serde_json::json!({"source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk_size, "total_chunk_count": chunk_count}}).to_string()
 }
 
-fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64)], id: i64, allow_http: bool) -> Result<(), (String, bool)> {
+struct UploadError {
+    text: String,
+    retry: bool,
+    /// The last chunk was sent and its answer lost: TikTok may have the whole video.
+    maybe_sent: bool,
+}
+
+impl From<(String, bool)> for UploadError {
+    fn from((text, retry): (String, bool)) -> Self {
+        Self { text, retry, maybe_sent: false }
+    }
+}
+
+fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64)], id: i64, allow_http: bool) -> Result<(), UploadError> {
     let mut input = std::fs::File::open(file).map_err(|e| (format!("Cannot read the video: {e}"), false))?;
     let dir = crate::flow::data_dir().map_err(|e| (e, false))?.join("uploads");
     let part = dir.join(format!("{id}.chunk"));
@@ -227,6 +250,7 @@ fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64
         let config = tt::curl_request(url, "PUT", None, Body::File { path: &part.to_string_lossy(), content_type: content_type(file), content_range: &range }, allow_http).map_err(|e| (e, false))?;
         let last = n + 1 == ranges.len();
         let mut outcome = Err(("The upload did not finish.".to_string(), true));
+        let mut unanswered = false;
         for attempt in 0..3 {
             outcome = match curl(&config) {
                 Ok((201, _)) if last => Ok(()),
@@ -238,13 +262,14 @@ fn upload(store: &Shared, file: &Path, url: &str, size: u64, ranges: &[(u64, u64
                 Err(e) => Err((format!("Could not reach TikTok's upload server: {e}"), true)),
             };
             let transient = matches!(&outcome, Err((m, _)) if m.contains("HTTP 5") || m.contains("Could not reach"));
+            unanswered |= transient;
             if outcome.is_ok() || !transient || attempt == 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1500));
         }
         let _ = std::fs::remove_file(&part);
-        outcome?;
+        outcome.map_err(|(text, retry)| UploadError { text, retry, maybe_sent: last && unanswered })?;
         let _ = lock(store).set_publish(id, "uploading", None, None, false, crate::scheduler::unix_now());
     }
     Ok(())
@@ -257,7 +282,11 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
             return; // another thread already follows this attempt
         }
     }
-    let draft = lock(store).get_publish(id).ok().flatten().is_some_and(|p| p.mode == "draft");
+    let attempt = lock(store).get_publish(id).ok().flatten();
+    let draft = attempt.as_ref().is_some_and(|p| p.mode == "draft");
+    let started = attempt.map_or(i64::MAX, |p| p.created_at);
+    let size = lock(store).get_slot(slot_id).ok().flatten().and_then(|s| std::fs::metadata(&s.output).ok()).map(|m| m.len());
+    let (mut received, mut stalled) = (None, 0);
     let done = || {
         POLLING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).remove(&id);
     };
@@ -270,13 +299,17 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
         };
         let ep = endpoints();
         let body = serde_json::json!({"publish_id": publish_id}).to_string();
-        let state = api_json(&ep.publish_status, &stored.access_token, &body, ep.allow_http).map_err(|e| e.to_string()).and_then(|b| {
-            let state = tt::parse_post_status(&b).map_err(|e| describe(&e))?;
+        // The second part of an error: whether asking again can help.
+        let state = api_json(&ep.publish_status, &stored.access_token, &body, ep.allow_http).map_err(|e| (e.to_string(), true)).and_then(|b| {
+            let state = tt::parse_post_status(&b).map_err(|e| {
+                let later = matches!(&e, ApiError::Api { code, .. } if code == "rate_limit_exceeded" || code == "internal_error");
+                (describe(&e), later)
+            })?;
             // The post ids may come with the completion, or later (see `metrics::follow_posts`).
-            Ok((state, tt::parse_post_ids(&b).unwrap_or_default()))
+            Ok((state, tt::parse_post_ids(&b).unwrap_or_default(), tt::parse_uploaded_bytes(&b)))
         });
         match state {
-            Ok((PostState::Complete, ids)) => {
+            Ok((PostState::Complete, ids, _)) => {
                 let s = lock(store);
                 let _ = s.set_publish(id, "complete", None, None, false, now);
                 let _ = s.begin_post_tracking(id, now, now + crate::metrics::post_check_delay(0), &ids);
@@ -288,24 +321,34 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
                 let _ = s.sync_variants_from_slots();
                 return done();
             }
-            Ok((PostState::Failed(reason), _)) => {
+            Ok((PostState::Failed(reason), ..)) => {
                 let (text, retry) = tt::explain_failure(&reason);
                 fail(store, id, &text, retry);
                 return done();
             }
             // A draft is done once it is in the owner's inbox. Nothing is posted yet, so nothing is measured:
             // the owner posts it in TikTok, which Pusher is not told about (unless TikTok completes it while we still ask).
-            Ok((PostState::Draft, _)) if draft => {
+            Ok((PostState::Draft, ..)) if draft => {
                 let s = lock(store);
                 let _ = s.set_publish(id, "complete", None, None, false, now);
                 let _ = s.transition_slot(slot_id, SlotState::SentToInbox, Some(draft_message()));
                 let _ = s.sync_variants_from_slots();
                 return done();
             }
-            Ok((PostState::Draft, _)) | Ok((PostState::Processing(_), _)) => {}
-            // A refusal from TikTok ends it; a network hiccup is retried.
-            Err(e) if e.contains("Could not reach") || e.contains("HTTP 5") => {}
-            Err(e) => {
+            // Only part of the file is there, and no more is coming.
+            Ok((PostState::Processing(stage), _, bytes)) if stage == "PROCESSING_UPLOAD" => {
+                let partial = matches!((bytes, size), (Some(b), Some(s)) if b < s);
+                stalled = if partial && bytes == received { stalled + 1 } else { 0 };
+                received = bytes;
+                if stalled >= STALLED_POLLS || (bytes.is_none() || partial) && now.saturating_sub(started) > UPLOAD_DEADLINE_SECS {
+                    fail(store, id, PARTIAL_ERROR, true);
+                    return done();
+                }
+            }
+            Ok((PostState::Draft | PostState::Processing(_), ..)) => {}
+            // A refusal from TikTok ends it; a network hiccup or a busy service is asked again.
+            Err((_, true)) => {}
+            Err((e, false)) => {
                 fail(store, id, &e, false);
                 return done();
             }
@@ -357,6 +400,12 @@ mod tests {
         upload_sum: u64,
         statuses_asked: u32,
         base: String,
+        /// Take the last chunk, then hang up without answering (the answer is lost).
+        lose_last_answer: bool,
+        /// Take nothing of the last chunk and hang up.
+        lose_last_chunk: bool,
+        /// Error codes the next status questions answer with.
+        status_errors: Vec<String>,
         /// `publicaly_available_post_id` in every PUBLISH_COMPLETE answer.
         post_ids: Vec<i64>,
         /// Bearer tokens `/v2/video/query/` refuses.
@@ -461,9 +510,14 @@ mod tests {
             let ok = nums.len() == 3 && nums[1] - nums[0] + 1 == len as u64;
             if !ok {
                 (400, String::new())
+            } else if g.lose_last_chunk && nums[1] + 1 == nums[2] {
+                return;
             } else {
                 g.uploads.push((nums[0], nums[1], nums[2], len as u64, ct));
                 g.upload_sum = g.upload_sum.wrapping_add(sum);
+                if g.lose_last_answer && nums[1] + 1 == nums[2] {
+                    return;
+                }
                 (if nums[1] + 1 == nums[2] { 201 } else { 206 }, String::new())
             }
         } else if first.starts_with("POST /v2/post/publish/status/fetch/") {
@@ -472,10 +526,14 @@ mod tests {
             let next = if g.script.is_empty() { "PROCESSING_UPLOAD".to_owned() } else if g.script.len() > 1 { g.script.remove(0) } else { g.script[0].clone() };
             let (state, reason) = next.split_once(':').map_or((next.as_str(), None), |(a, b)| (a, Some(b)));
             let ids = if state == "PUBLISH_COMPLETE" { g.post_ids.clone() } else { vec![] };
-            if g.bad_tokens.contains(&bearer) {
+            let received: u64 = g.uploads.iter().map(|u| u.1 + 1).max().unwrap_or(0);
+            if !g.status_errors.is_empty() {
+                let code = g.status_errors.remove(0);
+                (429, json!({"data": {}, "error": {"code": code, "message": "later"}}).to_string())
+            } else if g.bad_tokens.contains(&bearer) {
                 json_reply(json!({"data": {}, "error": {"code": "access_token_invalid", "message": "The access token is invalid or not found in the request."}}))
             } else {
-                json_reply(json!({"data": {"status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
+                json_reply(json!({"data": {"uploaded_bytes": received, "status": state, "fail_reason": reason, "publicaly_available_post_id": ids}, "error": {"code": "ok", "message": ""}}))
             }
         } else if first.starts_with("POST /v2/video/query/") {
             let bearer = header("authorization").unwrap_or_default().trim_start_matches("Bearer ").to_owned();
@@ -859,6 +917,58 @@ mod tests {
         resume_processing(&e.store); // a second call does not start a second follower
         wait_publish(&e, slot, "complete");
         assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
+    }
+
+    #[test]
+    fn a_lost_answer_to_the_last_chunk_is_settled_by_asking_tiktok_and_is_not_offered_again() {
+        let e = env("user.info.basic,video.publish");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        {
+            let mut g = e.tt.state.lock().unwrap();
+            g.lose_last_answer = true;
+            g.status_errors = vec!["rate_limit_exceeded".into(), "internal_error".into()];
+            g.script = vec!["PROCESSING_UPLOAD".into(), "PUBLISH_COMPLETE".into()];
+        }
+        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "complete");
+        assert_eq!((p.error, p.retry), (None, false));
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
+        assert_eq!(e.tt.state.lock().unwrap().init_bodies.len(), 1, "one post was opened");
+    }
+
+    #[test]
+    fn a_last_chunk_that_never_arrived_fails_and_can_be_published_again() {
+        let e = env("user.info.basic,video.publish");
+        let (slot, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().lose_last_chunk = true;
+        start(&e.store, slot, opts("SELF_ONLY"), crate::scheduler::unix_now()).unwrap();
+        let p = wait_publish(&e, slot, "failed");
+        assert_eq!((p.error.as_deref(), p.retry), (Some(PARTIAL_ERROR), true));
+        assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Ready);
+    }
+
+    #[test]
+    fn an_upload_cut_by_a_restart_is_settled_by_asking_tiktok() {
+        let e = env("user.info.basic,video.publish");
+        let cut = |slot: i64| {
+            let now = crate::scheduler::unix_now();
+            let id = lock(&e.store).begin_publish(slot, e.account, "SELF_ONLY", "c", now).unwrap();
+            lock(&e.store).set_publish(id, "uploading", Some("v_pub_file~v2-1.42"), None, false, now).unwrap();
+            assert_eq!(lock(&e.store).fail_interrupted_publishes(now).unwrap(), 0, "TikTok is asked first");
+            assert!(lock(&e.store).begin_publish(slot, e.account, "SELF_ONLY", "c", now).unwrap_err().contains("already being published"));
+            resume_processing(&e.store);
+        };
+        // TikTok had the whole file: it is posted, and never offered again.
+        let (arrived, _) = ready_slot(&e, 1 << 20);
+        e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
+        cut(arrived);
+        wait_publish(&e, arrived, "complete");
+        // TikTok had only part of it: nothing was posted and it can be sent again.
+        let (partial, _) = ready_slot(&e, 2 << 20);
+        e.tt.state.lock().unwrap().script = vec!["PROCESSING_UPLOAD".into()];
+        cut(partial);
+        let p = wait_publish(&e, partial, "failed");
+        assert_eq!((p.error.as_deref(), p.retry), (Some(PARTIAL_ERROR), true));
     }
     // ------------------------------------------------------------- metrics --
 

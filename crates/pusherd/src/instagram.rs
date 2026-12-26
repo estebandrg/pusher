@@ -283,9 +283,13 @@ fn run(job: PublishJob) {
     drop(served);
 }
 
+const PUBLISH_TRIES: u32 = 3;
+
 pub(crate) fn follow(store: &Shared, p: &crate::store::Publish) {
     let Some(container) = p.publish_id.clone() else { return };
     let (id, slot_id, account_id) = (p.id, p.slot_id, p.account_id);
+    // A publish whose answer was lost may have worked: the container says so on the next round.
+    let mut unsure: Option<(String, u32)> = None;
     crate::net::follow_once(id, || {
         for _ in 0..MAX_POLLS {
             std::thread::sleep(Duration::from_millis(crate::publish::POLL_MS.load(Ordering::Relaxed)));
@@ -296,6 +300,9 @@ pub(crate) fn follow(store: &Shared, p: &crate::store::Publish) {
             let state = send(&Request::new("GET", &url, ep.allow_http).bearer(&stored.access_token)).and_then(|r| api(ig::parse_container_state(&r.body)));
             match state {
                 Ok(ig::ContainerState::Finished) => {
+                    if let Some((why, PUBLISH_TRIES)) = &unsure {
+                        return crate::publish::fail(store, id, &format!("The video was processed, but publishing it failed: {why}"), true);
+                    }
                     let form = [("creation_id", container.as_str())];
                     let publish_url = format!("{}/{}/media_publish", ep.graph, stored.open_id);
                     let published = send(&Request::new("POST", &publish_url, ep.allow_http).bearer(&stored.access_token).body(Body::Form(&form))).and_then(|r| api(ig::parse_published(&r.body)));
@@ -303,6 +310,11 @@ pub(crate) fn follow(store: &Shared, p: &crate::store::Publish) {
                         Ok(media) => {
                             let key = lock(store).post_key("instagram", &media);
                             crate::net::complete(store, id, slot_id, "Instagram", &media, key.as_ref().map(std::slice::from_ref).unwrap_or(&[]), now);
+                        }
+                        // Codes 1 and 2 are Meta's own temporary failures.
+                        Err(e) if e.transient() || matches!(&e, CallErr::Api(a) if a.code == "1" || a.code == "2") => {
+                            unsure = Some((text(&e), unsure.map_or(1, |(_, n)| n + 1)));
+                            continue;
                         }
                         Err(e) => crate::publish::fail(store, id, &format!("The video was processed, but publishing it failed: {}", text(&e)), e.transient()),
                     }

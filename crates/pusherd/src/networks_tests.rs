@@ -273,6 +273,11 @@ struct Yt {
     channel: Option<String>,
     quota: bool,
     put_status: u16,
+    /// Keep the video but answer the upload with this status (the real answer is lost).
+    lose_answer: u16,
+    /// The session cannot be asked about.
+    session_down: bool,
+    landed: bool,
     evil_location: bool,
     /// An exact upload address to answer with instead (to try look-alike hosts).
     location: Option<String>,
@@ -346,11 +351,18 @@ fn fake_youtube() -> (Server, Arc<Mutex<Yt>>) {
                 let location = if let Some(l) = &y.location { l.clone() } else if y.evil_location { "http://evil.example/upload".to_owned() } else { format!("{base}/upload/session/1") };
                 Reply { status: 200, headers: vec![("Location".into(), location)], body: String::new() }
             }
+            ("PUT", "/upload/session/1") if r.header("content-range").is_some_and(|v| v.starts_with("bytes */")) => {
+                if y.session_down { status(503, json!({})) } else if y.landed { ok(json!({"kind": "youtube#video", "id": "vid123"})) } else { status(308, json!({})) }
+            }
             ("PUT", "/upload/session/1") => {
                 if y.put_status != 0 {
                     return status(y.put_status, json!({}));
                 }
                 y.metadata.push(json!({"uploaded_bytes": r.body.len(), "sum": r.sum(), "content_type": r.header("content-type")}));
+                y.landed = true;
+                if y.lose_answer != 0 {
+                    return status(y.lose_answer, json!({}));
+                }
                 ok(json!({"kind": "youtube#video", "id": "vid123"}))
             }
             ("GET", "/youtube/v3/videos") if !bearer_ok => denied(),
@@ -600,6 +612,63 @@ fn youtube_publish_failures_are_explained_leave_the_video_ready_and_can_be_retri
     assert_eq!(slot_state(&e, slot), SlotState::Published);
 }
 
+#[test]
+fn a_lost_answer_at_the_end_of_a_youtube_upload_is_settled_by_asking_the_session() {
+    let e = env();
+    let (yt, st) = fake_youtube();
+    use_youtube(&yt);
+    let id = linked_youtube(&e, &yt, &st, "@canal");
+    let (slot, _) = ready_slot(&e, id, "@canal", 5000, "Uno", None);
+    st.lock().unwrap().lose_answer = 502;
+    rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
+    let p = wait_publish(&e, slot, "complete");
+    assert_eq!(p.publish_id.as_deref(), Some("vid123"));
+    assert_eq!(slot_state(&e, slot), SlotState::Published);
+    // Nobody can say whether it arrived: the owner is told to look, and no retry is offered.
+    let (slot, _) = ready_slot(&e, id, "@canal", 5000, "Dos", None);
+    st.lock().unwrap().session_down = true;
+    rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
+    let p = wait_publish(&e, slot, "failed");
+    assert!(!p.retry && p.error.as_deref().unwrap().contains("YouTube Studio"), "{p:?}");
+}
+
+#[test]
+fn a_lost_answer_to_an_instagram_publish_is_settled_by_asking_the_container() {
+    let e = env();
+    let (ig, st) = fake_instagram();
+    use_instagram(&ig);
+    let id = ig_account(&e, "@mia");
+    ig_link(&e, id).unwrap();
+    // Instagram published it, but the answer was lost.
+    let (slot, _) = ready_slot(&e, id, "@mia", 4000, "Uno", None);
+    {
+        let mut g = st.lock().unwrap();
+        g.publish_fails = 1;
+        g.states = vec!["FINISHED".into(), "PUBLISHED".into()];
+    }
+    rpc(&e, "slot.publish", publish_opts(slot, "PUBLIC_TO_EVERYONE")).unwrap();
+    wait_publish(&e, slot, "complete");
+    assert_eq!(slot_state(&e, slot), SlotState::Published);
+    assert_eq!(ig.requests("/v23.0/17841400/media_publish").len(), 1);
+    // It did not: the same container is published again, never a second one.
+    let (slot, _) = ready_slot(&e, id, "@mia", 4000, "Dos", None);
+    {
+        let mut g = st.lock().unwrap();
+        g.publish_fails = 1;
+        g.states = vec!["FINISHED".into()];
+        g.forms.clear();
+    }
+    rpc(&e, "slot.publish", publish_opts(slot, "PUBLIC_TO_EVERYONE")).unwrap();
+    wait_publish(&e, slot, "complete");
+    assert_eq!(st.lock().unwrap().forms.iter().filter(|f| f.contains_key("video_url")).count(), 1);
+    // It keeps failing while Instagram says it is not published: that ends, with a retry.
+    let (slot, _) = ready_slot(&e, id, "@mia", 4000, "Tres", None);
+    st.lock().unwrap().publish_fails = 99;
+    rpc(&e, "slot.publish", publish_opts(slot, "PUBLIC_TO_EVERYONE")).unwrap();
+    let p = wait_publish(&e, slot, "failed");
+    assert!(p.retry && p.error.as_deref().unwrap().contains("publishing it failed"), "{p:?}");
+}
+
 /// The `n`th attempt on a slot has failed (attempts are rows; the newest is last).
 fn wait_publish_failed_again(e: &Env, slot: i64, n: i64) -> crate::store::Publish {
     for _ in 0..600 {
@@ -661,6 +730,8 @@ struct Ig {
     states: Vec<String>,
     /// Instagram cannot download the video.
     fetch_fails: bool,
+    /// How many publish calls answer 502.
+    publish_fails: u32,
     /// Local port the fake reaches the owner's public address at (a tunnel's args file overrides it).
     port_file: Option<std::path::PathBuf>,
     video_url: Option<String>,
@@ -772,6 +843,10 @@ fn fake_instagram() -> (Server, Arc<Mutex<Ig>>) {
             ("POST", "/v23.0/17841400/media_publish") => {
                 g.forms.push(r.form());
                 if !bearer_ok { return denied(); }
+                if g.publish_fails > 0 {
+                    g.publish_fails -= 1;
+                    return status(502, json!({}));
+                }
                 ok(json!({"id": "media1"}))
             }
             ("GET", _) if graph == "/media1/insights" => {

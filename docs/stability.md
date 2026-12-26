@@ -8,7 +8,7 @@ Run only one `pusherd` per data directory. The service takes an exclusive direct
 - **Not a socket:** while the service is stopped, inspect the conflicting file at `pusherd.sock` and move it aside. Pusher never deletes a regular file or link at that path.
 - **Cannot lock:** check directory access and use a local filesystem supporting advisory locks. There is no lock file to remove. An exited process releases the lock automatically.
 
-After a crash, the next owner replaces a refused socket, requeues interrupted renders and marks interrupted AI work failed. Review interrupted uploads before retrying; never assume an interrupted upload did not reach the platform.
+After a crash, the next owner replaces a refused socket, requeues interrupted renders and marks interrupted AI work failed. An upload cut on its way to TikTok is settled by asking TikTok whether it has the whole file. An upload to YouTube cut by a restart cannot be asked about: check the account before publishing it again.
 
 ## Check this installation
 
