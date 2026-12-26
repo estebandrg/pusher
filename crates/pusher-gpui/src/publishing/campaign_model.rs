@@ -48,7 +48,10 @@ fn cadence(v: &Value) -> Option<String> {
         let names: Vec<String> = days
             .iter()
             .filter_map(Value::as_str)
-            .map(|d| d[..1].to_uppercase() + &d[1..])
+            .map(|d| {
+                let mut letters = d.chars();
+                letters.next().map_or(String::new(), |c| c.to_uppercase().collect::<String>() + letters.as_str())
+            })
             .collect();
         return Some(names.join(", "));
     }

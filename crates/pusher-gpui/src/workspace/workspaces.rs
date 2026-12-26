@@ -56,6 +56,8 @@ pub(crate) struct Switcher {
     busy: bool,
     error: Option<String>,
     name: chat_search::SearchQuery,
+    /// The name field renames the open workspace instead of creating one.
+    renaming: bool,
     focus: FocusHandle,
 }
 
@@ -72,6 +74,7 @@ impl Switcher {
             busy: false,
             error: None,
             name: Default::default(),
+            renaming: false,
             focus: cx.focus_handle().tab_stop(true),
         }
     }
@@ -114,8 +117,14 @@ impl PusherApp {
                         s.list = list;
                     }
                     Ok(list) => {
-                        if let Some(current) = list.iter().find(|w| w.id == s.active.id) {
+                        if let Some(current) = list.iter().find(|w| w.id == s.active.id)
+                            && current.name != s.active.name
+                        {
                             s.active.name.clone_from(&current.name);
+                            // The next start shows this name before the service answers.
+                            if let Err(e) = s.active.remember(&app.client) {
+                                eprintln!("pusher: workspace name not remembered: {e}");
+                            }
                         }
                         s.list = list;
                     }
@@ -174,10 +183,54 @@ impl PusherApp {
             }))
     }
 
+    fn rename_space(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.spaces.busy {
+            return;
+        }
+        self.spaces.busy = true;
+        self.spaces.error = None;
+        let client = self.client.clone();
+        let id = self.spaces.active.id;
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { client.call("workspace.rename", &json!({"id":id, "name":name}), Duration::from_secs(4)) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.spaces.busy = false;
+                match reply {
+                    Ok(_) => {
+                        app.spaces.renaming = false;
+                        app.spaces.name.clear();
+                        app.load_spaces(None, cx);
+                    }
+                    Err(e) => app.spaces.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put the open workspace's name in the field, or go back to creating.
+    fn toggle_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.spaces;
+        s.renaming = !s.renaming;
+        s.error = None;
+        s.name.clear();
+        if s.renaming {
+            s.name.paste(&s.active.name);
+        }
+        window.focus(&s.focus, cx);
+        cx.notify();
+    }
+
     fn create_space(&mut self, cx: &mut Context<Self>) {
         let name = self.spaces.name.text().trim();
         if name.is_empty() || name.chars().count() > 80 {
             self.spaces.error = Some("Use a name between 1 and 80 characters.".into());
+        } else if self.spaces.renaming {
+            self.rename_space(name.to_owned(), cx);
         } else {
             self.load_spaces(Some(name.to_owned()), cx);
         }
@@ -189,7 +242,7 @@ impl PusherApp {
         let rows = s.list.iter().map(|space| {
             let active = space.id == s.active.id;
             let next = space.clone();
-            ui::choice_row(format!("space-{}", space.id).into(), space.name.clone(), "layers", active)
+            let row = ui::choice_row(format!("space-{}", space.id).into(), space.name.clone(), "layers", active)
                 .on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     if app.spaces.busy {
                         return;
@@ -204,6 +257,15 @@ impl PusherApp {
                         window.replace_root(cx, |_, cx| Self::in_space(space, false, cx));
                     }
                     cx.notify();
+                }));
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(row.flex_1().min_w_0())
+                .children(active.then(|| {
+                    decisions::icon_action("workspace-rename", if s.renaming { "x" } else { "pencil" }, if s.renaming { "Stop renaming" } else { "Rename workspace" })
+                        .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.toggle_rename(window, cx)))
                 }))
         });
         let focus = s.focus.clone();
@@ -222,6 +284,7 @@ impl PusherApp {
             .child(
                 ui::reveal_choice("workspace-reveal", ui::glass_card()
                     .id("workspace-menu")
+                    .bg(rgb(tokens::PANEL))
                     .border_color(hex_a(tokens::ACCENT, 0x50))
                     .absolute()
                     .top(px(tokens::TOP_H))
@@ -259,7 +322,7 @@ impl PusherApp {
                                 div()
                                     .id("workspace-name")
                                     .track_focus(&s.focus)
-                                    .aria_label("New workspace name")
+                                    .aria_label(if s.renaming { "Workspace name" } else { "New workspace name" })
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
@@ -276,6 +339,10 @@ impl PusherApp {
                                     .on_key_down(cx.listener(|app, e: &KeyDownEvent, _, cx| {
                                         let key = &e.keystroke;
                                         match key.key.as_str() {
+                                            "escape" if app.spaces.renaming => {
+                                                app.spaces.renaming = false;
+                                                app.spaces.name.clear();
+                                            }
                                             "escape" => app.spaces.open = false,
                                             "enter" => app.create_space(cx),
                                             "backspace" => app.spaces.name.backspace(),
@@ -305,7 +372,7 @@ impl PusherApp {
                                     }),
                             )
                             .child(
-                                decisions::icon_action("workspace-create", "plus", "Create workspace").on_click(
+                                decisions::icon_action("workspace-create", if s.renaming { "circle-check" } else { "plus" }, if s.renaming { "Save name" } else { "Create workspace" }).on_click(
                                     cx.listener(|app, _: &ClickEvent, _, cx| app.create_space(cx)),
                                 ),
                             ),

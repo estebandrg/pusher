@@ -35,6 +35,8 @@ pub(super) struct AccountsUi {
     /// The daemon's refusal of the last action on a card, verbatim.
     card_error: HashMap<i64, String>,
     limits_open: HashSet<i64>,
+    /// The account whose deletion waits for a second press.
+    deleting: Option<i64>,
     focus: HashMap<AccField, FocusHandle>,
 }
 
@@ -91,6 +93,7 @@ impl PusherApp {
                 paste: String::new(),
                 card_error: HashMap::new(),
                 limits_open: HashSet::new(),
+                deleting: None,
                 focus,
             });
         }
@@ -602,7 +605,18 @@ impl PusherApp {
                             app.studio.acc_confirm = Some(id);
                             cx.notify();
                         }
-                    }))))
+                    })))
+                    .child(button(SharedString::from(format!("acc-forget-{id}")), if u.deleting == Some(id) { "Click again: deletes its keys and link" } else { "Delete account" }, false)
+                        .aria_label(format!("Delete {} from Pusher. Posts on {net} stay.", a.handle))
+                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                            let u = cx.global_mut::<AccountsUi>();
+                            if u.deleting.take() == Some(id) {
+                                app.acc_run("account.remove", json!({ "id": id }), "Delete account", Some(id), |a| a.studio.acc_selected = None, cx);
+                            } else {
+                                u.deleting = Some(id);
+                                cx.notify();
+                            }
+                        }))))
                 .children((!limits.is_empty()).then(|| {
                     div().flex().flex_col().gap(px(4.0))
                         .child(div().id(SharedString::from(format!("acc-limits-{id}"))).tab_index(0).cursor_pointer().flex().items_center().gap(px(6.0))

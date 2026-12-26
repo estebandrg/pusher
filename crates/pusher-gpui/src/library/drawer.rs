@@ -6,6 +6,9 @@ use crate::{PusherApp, media, tokens, ui};
 use gpui::{AnyElement, uniform_list, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, PathPromptOptions, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 use std::path::{Path, PathBuf};
 
+#[path = "trash.rs"]
+mod trash;
+
 const ROW_GAP: f32 = 8.0;
 
 /// A media row being dragged towards a folder row.
@@ -39,6 +42,8 @@ enum FsOutcome {
     Done { status: String, moved: Vec<(PathBuf, PathBuf)> },
     /// A non-empty folder needs the owner's yes before it is deleted.
     Confirm(PathBuf, usize),
+    /// The trash changed or was opened: what it holds now.
+    Trash { status: Option<String>, entries: Vec<pusher_core::library_trash::Entry> },
 }
 
 /// A row of the library list.
@@ -138,6 +143,8 @@ pub(crate) struct MediaDrawer {
     name_dialog: Option<NameDialog>,
     confirm_delete: Option<(PathBuf, usize)>,
     move_menu: Option<PathBuf>,
+    /// The trash, while it is open.
+    trash: Option<trash::TrashView>,
     name_focus: FocusHandle,
     query: String,
     filter: Filter,
@@ -159,6 +166,7 @@ impl MediaDrawer {
             name_dialog: None,
             confirm_delete: None,
             move_menu: None,
+            trash: None,
             name_focus: cx.focus_handle().tab_stop(true),
             query: String::new(),
             filter: Filter::All,
@@ -348,8 +356,12 @@ impl PusherApp {
                         app.media.status = status;
                         app.media.follow(&moved);
                     }
+                    Ok(FsOutcome::Trash { status, entries }) => {
+                        app.media.status = status.unwrap_or_default();
+                        app.media.show_trash(entries);
+                    }
                     Ok(FsOutcome::Confirm(folder, count)) => app.media.confirm_delete = Some((folder, count)),
-                    Err(e) => app.media.status = format!("Folder operation failed: {e}"),
+                    Err(e) => app.media.status = format!("Could not do that: {e}"),
                 }
                 app.media.apply_listing(listing);
                 app.finish_media_operation(cx);
@@ -587,7 +599,14 @@ impl PusherApp {
                         app.request_delete(delete.clone(), cx);
                     }))));
         } else {
-            let item = path.clone();
+            let (item, gone) = (path.clone(), path.clone());
+            let discard = icon_action(SharedString::from(format!("trash:{key}")), "trash", "Move to trash").size(px(22.)).bg(rgb(tokens::PANEL))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.trash_file(gone.clone(), cx);
+                }));
+            if compact { bar = bar.child(discard); }
+            else { cover = cover.child(div().absolute().top_1().right_1().child(discard)); }
             bar = bar.child(icon_action(SharedString::from(format!("move:{key}")), "folder-open", "Move to folder").size(px(26.))
                 .aria_expanded(self.media.move_menu.as_ref() == Some(path))
                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -745,6 +764,8 @@ impl PusherApp {
                         let mode = if density == crate::Density::Compact {crate::Density::Standard} else {crate::Density::Compact};
                         app.customize(|p,_| p.set(crate::Area::Library,Some(mode)),cx);
                     })))
+                .child(icon_action("open-trash", "trash", "Trash").aria_expanded(m.trash.is_some())
+                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_trash(cx))))
                 .child(icon_action("close-media", "x", "Close media library").on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.toggle_media(cx)))))
             .child(div().flex_none().flex().flex_wrap().gap_2()
                 .child(crate::decisions::button("import-media", "Import", true).flex_1().px_2()
@@ -797,8 +818,9 @@ impl PusherApp {
                 .child(div().min_w_0().flex_1().truncate().text_color(tokens::muted(0.8)).child(self.media.breadcrumb()))
                 .child(div().text_size(px(11.)).text_color(tokens::muted(0.64)).child(if m.filter != Filter::All || !filter.is_empty() {
                     format!("{shown} · All folders")
-                } else { format!("{shown} items") })))
+                } else { format!("{shown} item{}", if shown == 1 { "" } else { "s" }) })))
             .children(self.folder_prompts(cx))
+            .children(m.trash.as_ref().map(|view| self.trash_card(view, cx)))
             .children(self.media.move_menu.as_ref().map(|item| self.move_menu(item, cx)))
             .children((shown == 0).then(|| ui::glass_card().p_3().flex().flex_col()
                 .items_center().gap_2().child(crate::postcards::film())
