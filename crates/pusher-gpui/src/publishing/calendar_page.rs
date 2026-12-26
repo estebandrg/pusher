@@ -60,6 +60,7 @@ pub(crate) struct Overview {
     pub thumbs: HashMap<String, Thumb>,
     pub thumbing: bool,
     announced: HashSet<i64>,
+    failures_told: HashSet<i64>,
     campaigns: Vec<Campaign>,
     campaigns_open: bool,
 }
@@ -83,6 +84,7 @@ impl Overview {
             thumbs: HashMap::new(),
             thumbing: false,
             announced: HashSet::new(),
+            failures_told: HashSet::new(),
             campaigns: Vec::new(),
             campaigns_open: false,
         }
@@ -227,6 +229,7 @@ impl PusherApp {
                             o.selected = None;
                         }
                         app.announce_missed();
+                        app.announce_failures();
                         app.overview_make_thumbs(cx);
                     }
                     Err(e) if e.starts_with("connect") => {
@@ -260,6 +263,22 @@ impl PusherApp {
             if fresh.len() == 1 { "" } else { "s" }
         );
         self.push_notice("triangle-alert", tokens::WARN, "Missed posts", body);
+    }
+
+    /// Tell the owner once per failure, wherever they are in the app.
+    fn announce_failures(&mut self) {
+        let all = om::failures(&self.overview.slots);
+        let ids: Vec<i64> = all.iter().map(|(id, _)| *id).collect();
+        let fresh = om::untold(&ids, &mut self.overview.failures_told);
+        let (title, body) = match fresh.as_slice() {
+            [] => return,
+            [id] => {
+                let why = all.iter().find(|(i, _)| i == id).map_or("", |(_, why)| why.as_str());
+                ("Post not published", format!("“{}”: {why}", self.slot_title(*id)))
+            }
+            many => ("Posts not published", format!("{} posts failed. Open Calendar to see why and decide.", many.len())),
+        };
+        self.push_notice("circle-x", tokens::ACCENT_STRONG, title, body);
     }
 
     // ------------------------------------------------------------- actions --

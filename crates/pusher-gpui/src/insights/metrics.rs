@@ -416,6 +416,9 @@ impl PusherApp {
                 json!({"since":now_secs().saturating_sub(m.days*86400)}),
             ),
         };
+        if m.slot.is_none() && self.page == Page::Metrics {
+            self.load_experiments(cx);
+        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let reply = cx
@@ -490,6 +493,7 @@ impl PusherApp {
             (_, Some(error)) => caption(error.clone()).text_color(rgb(tokens::PEACH)),
             _ => caption("Loading workspace metrics…"),
         };
+        let experiments = if m.slot.is_none() { self.experiments_card(cx) } else { None };
         div()
             .flex()
             .flex_col()
@@ -513,7 +517,8 @@ impl PusherApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(content),
+                    .child(content)
+                    .children(experiments.map(|card| card.mt_3())),
             )
             .into_any_element()
     }

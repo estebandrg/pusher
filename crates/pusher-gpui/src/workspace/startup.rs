@@ -45,6 +45,7 @@ impl PusherApp {
             rename_focus: cx.focus_handle(),
             recent: Vec::new(),
             metrics: metrics::Dashboard::new(),
+            experiments: Default::default(),
             recent_generation: 0,
             search: chat_search::SearchQuery::default(),
             search_focus: cx.focus_handle().tab_stop(true),

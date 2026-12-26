@@ -17,7 +17,7 @@ use infrastructure::render_paths::RenderPaths;
 use chat::{agent_model, chat_agent, chat_planner, chat_cards, chat_search, composer, mentions, planner_model, store, sidebar};
 use design::{logic, postcards, social, tokens, ui};
 use infrastructure::{client, daemon_launch, data, frame_log, persist, render_paths};
-use insights::{metrics, overview_model};
+use insights::{experiments, metrics, overview_model};
 use knowledge::{decisions, engram};
 use library::{drawer, media, thumbs};
 use publishing::{calendar_page, channel_schedule, outbox, posts_page};
@@ -206,6 +206,7 @@ pub struct PusherApp {
     rename_focus: FocusHandle,
     recent: Vec<(PathBuf, String)>,
     metrics: metrics::Dashboard,
+    experiments: experiments::Board,
     recent_generation: u64,
     search: chat_search::SearchQuery,
     search_focus: FocusHandle,

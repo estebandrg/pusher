@@ -220,6 +220,28 @@ pub fn missed(slots: &[OvSlot]) -> Vec<&OvSlot> {
     m
 }
 
+/// Posts whose video could not be made or could not be published: (id, why).
+pub fn failures(slots: &[OvSlot]) -> Vec<(i64, String)> {
+    slots
+        .iter()
+        .filter_map(|s| {
+            let refused = s.publish.as_ref().filter(|p| p.status == "failed" && kind(&s.state) == Kind::Ready);
+            let why = match (refused, kind(&s.state)) {
+                (Some(p), _) => p.error.clone(),
+                (None, Kind::Failed) => s.reason.clone(),
+                _ => return None,
+            };
+            Some((s.id, why.unwrap_or_else(|| "No reason was given.".into())))
+        })
+        .collect()
+}
+
+/// The ids not told yet. One that recovered is forgotten, so failing again is news.
+pub fn untold(now: &[i64], told: &mut std::collections::HashSet<i64>) -> Vec<i64> {
+    told.retain(|id| now.contains(id));
+    now.iter().copied().filter(|id| told.insert(*id)).collect()
+}
+
 /// Rendered or published videos, plus any whose publishing failed; newest first.
 pub fn posts(slots: &[OvSlot]) -> Vec<&OvSlot> {
     let mut p: Vec<&OvSlot> = slots
@@ -660,6 +682,24 @@ mod tests {
             posts_empty(&[slot(1, "@a", 10, "planned"), slot(2, "@a", 20, "creating")]),
             ("No finished videos yet", "2 scheduled posts will appear here when their videos are ready.".into())
         );
+    }
+
+    #[test]
+    fn a_failure_is_told_once_until_it_recovers_and_fails_again() {
+        let refused = |id, state: &str| {
+            let mut s = slot(id, "@a", 10, state);
+            s.publish = Some(OvPublish { status: "failed".into(), error: Some("audit".into()), retry: false, privacy: None });
+            s
+        };
+        let mut broken = slot(2, "@a", 20, "failed");
+        broken.reason = Some("no ffmpeg".into());
+        let all = [refused(1, "ready"), broken, refused(3, "published"), slot(4, "@a", 40, "missed"), slot(5, "@a", 50, "ready"), slot(6, "@a", 60, "failed")];
+        assert_eq!(failures(&all), [(1, "audit".to_owned()), (2, "no ffmpeg".into()), (6, "No reason was given.".into())]);
+        let mut told = Default::default();
+        assert_eq!(untold(&[1, 2], &mut told), [1, 2]);
+        assert!(untold(&[1, 2], &mut told).is_empty());
+        assert_eq!(untold(&[2, 7], &mut told), [7]);
+        assert_eq!(untold(&[1, 2, 7], &mut told), [1], "1 recovered and failed again");
     }
 
     #[test]
