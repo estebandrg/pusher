@@ -233,6 +233,20 @@ pub fn posts(slots: &[OvSlot]) -> Vec<&OvSlot> {
     p
 }
 
+/// Title and hint of the Posts page while it has no post to show.
+pub fn posts_empty(slots: &[OvSlot]) -> (&'static str, String) {
+    let waiting = slots
+        .iter()
+        .filter(|s| matches!(kind(&s.state), Kind::Planned | Kind::Creating))
+        .count();
+    let hint = match waiting {
+        0 => return ("No posts yet", "Schedule a video to see its progress here.".into()),
+        1 => "1 scheduled post will appear here when its video is ready.".into(),
+        n => format!("{n} scheduled posts will appear here when their videos are ready."),
+    };
+    ("No finished videos yet", hint)
+}
+
 // -------------------------------------------------------------------- week --
 
 pub(crate) fn local_date(at: i64, tz: &TimeZone) -> Option<Date> {
@@ -629,6 +643,22 @@ mod tests {
             posts(&s).iter().map(|s| s.id).collect::<Vec<_>>(),
             [5, 4, 2, 1],
             "newest first; planned and missed are not posts"
+        );
+    }
+
+    #[test]
+    fn an_empty_posts_page_counts_what_is_already_scheduled() {
+        assert_eq!(
+            posts_empty(&[slot(1, "@a", 10, "cancelled"), slot(2, "@a", 20, "missed")]),
+            ("No posts yet", "Schedule a video to see its progress here.".into())
+        );
+        assert_eq!(
+            posts_empty(&[slot(1, "@a", 10, "planned")]),
+            ("No finished videos yet", "1 scheduled post will appear here when its video is ready.".into())
+        );
+        assert_eq!(
+            posts_empty(&[slot(1, "@a", 10, "planned"), slot(2, "@a", 20, "creating")]),
+            ("No finished videos yet", "2 scheduled posts will appear here when their videos are ready.".into())
         );
     }
 

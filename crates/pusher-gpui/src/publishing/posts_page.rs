@@ -241,7 +241,8 @@ impl PusherApp {
                 .overflow_y_scroll()
                 .children(self.render_queue_card(f))
                 .children(cards.is_empty().then(|| {
-                    ui::empty_state("clapperboard", "No posts yet", "Schedule a video to see its progress here.")
+                    let (title, hint) = om::posts_empty(&o.slots);
+                    ui::empty_state("clapperboard", title, &hint)
                         .child(div().flex().items_center().gap_2()
                             .child(button("posts-to-flow", "Open Flow", true)
                                 .child(ui::icon("flow", 15., rgb(tokens::BG)))

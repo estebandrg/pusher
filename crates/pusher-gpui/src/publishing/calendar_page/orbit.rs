@@ -164,10 +164,11 @@ impl PusherApp {
             .border_1()
             .border_color(hex_a(tokens::LILAC, 55))
             .bg(ui::card_wash(0x201b43, 0x391730))
-            .children((width > 630.).then(|| {
+            // Only where the artwork fits between the longest date and the button.
+            .children((width > 820.).then(|| {
                 div()
                     .absolute()
-                    .right(px(114.))
+                    .right(px(144.))
                     .top(px(4.))
                     .w(px(272.))
                     .h(px(112.))
@@ -181,9 +182,13 @@ impl PusherApp {
                     .child(ui::icon("plus", 15., rgb(tokens::BG)))
                     .on_click(cx.listener(move |app, _, _, cx| app.open_upload(focus, cx))),
             );
-        let toolbar = row_bar()
-            .children(modes)
-            .child(div().flex_1())
+        // The view switch and refresh wrap together, never the button alone.
+        let views = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .ml_auto()
             .children(
                 [
                     (
@@ -214,6 +219,7 @@ impl PusherApp {
                     },
                 )),
             );
+        let toolbar = row_bar().children(modes).child(views);
         page = page
             .child(hero)
             .child(toolbar)
@@ -550,11 +556,13 @@ impl PusherApp {
             return grid;
         };
         let mut start = planner::week_start(first, sunday);
+        let pad = px(if width < 540. { 4. } else { 8. });
         for _ in 0..6 {
             let mut line = div().flex().flex_none().gap_1();
             for date in om::week_days(start) {
                 let Some(slots) = days.get(&date) else {
-                    line = line.child(div().flex_1());
+                    // Same box as a day, or this week's columns drift.
+                    line = line.child(div().flex_1().min_w_0().p(pad).border_1());
                     continue;
                 };
                 let current = today == date;
@@ -567,7 +575,7 @@ impl PusherApp {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .p(px(if width < 540. { 4. } else { 8. }))
+                    .p(pad)
                     .rounded(px(11.))
                     .border_1()
                     .border_color(hex_a(tokens::LILAC, if current { 180 } else { 32 }))
