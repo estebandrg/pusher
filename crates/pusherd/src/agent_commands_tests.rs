@@ -982,6 +982,61 @@ fn the_dedicated_unschedule_waits_for_the_owners_confirmation() {
 }
 
 #[test]
+fn moving_a_post_that_goes_out_by_itself_waits_for_the_owner_and_any_other_move_does_not() {
+    let e = env();
+    let now = crate::scheduler::unix_now();
+    let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, a).unwrap();
+    let add = |days: i64, hour: u8| {
+        lock(&e.store).add_slot(DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@mia".into(), at: now + days * 86_400, local_hour: hour, title: "t".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap()
+    };
+    let (auto, manual) = (add(3, 9), add(6, 12));
+    lock(&e.store).set_slot_auto_publish(auto, Some(&json!({"privacy_level": "PUBLIC_TO_EVERYONE"}))).unwrap();
+    let at = |id: i64| lock(&e.store).get_slot(id).unwrap().unwrap().at;
+    let (before, soon, later) = (at(auto), now + 120, now + 8 * 86_400);
+    let (_, st) = chat(&e, "movelos", Plan::new(done_after(1, vec![
+        pusher("slot.reschedule", json!({"id": auto, "at": soon, "local_hour": 10})),
+        pusher("slot.reschedule", json!({"id": manual, "at": later, "local_hour": 15})),
+        pusher("slot.reschedule", json!({"id": 999, "at": soon, "local_hour": 10})),
+    ])));
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting", "{st:#?}");
+    let summary = st[0]["data"]["pending"]["summary"].as_str().unwrap();
+    assert!(summary.starts_with(&format!("Move slot #{auto} (@mia) to 20")) && summary.ends_with("it goes out by itself at that time"), "{summary}");
+    assert_eq!((at(auto), at(manual)), (before, later), "only the manual one moved");
+    assert!(st[1]["data"].get("pending").is_none() && st[1]["status"] == "done", "{}", st[1]);
+    assert!(st[2]["data"].get("pending").is_none() && st[2]["status"] == "failed", "{}", st[2]);
+    confirm(&e, &pending_id(&st[0])).unwrap();
+    assert_eq!(at(auto), soon);
+}
+
+#[test]
+fn changing_what_an_automatic_campaign_posts_waits_for_the_owner() {
+    let e = env();
+    let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, a).unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
+    let make = |auto: Value| {
+        call(&e, "campaign.create", json!({"name": "D", "template_id": t, "accounts": [a], "times": ["09:00", "18:00"], "time_zone": "UTC", "every_days": 1, "auto_publish": auto})).unwrap()["id"].as_i64().unwrap()
+    };
+    let (auto, manual) = (make(json!({"privacy_level": "SELF_ONLY"})), make(Value::Null));
+    let times = |id: i64| lock(&e.store).get_campaign(id).unwrap().unwrap().times;
+    let new = json!(["10:00", "20:00"]);
+    let (_, st) = chat(&e, "cambiala", Plan::new(done_after(1, vec![
+        pusher("campaign.update", json!({"id": auto, "times": new})),
+        pusher("campaign.update", json!({"id": manual, "times": new})),
+        pusher("campaign.update", json!({"id": auto, "name": "Renamed"})),
+        pusher("campaign.update", json!({"id": auto, "auto_publish": null})),
+    ])));
+    assert_eq!(st[0]["data"]["pending"]["summary"], format!("Change times of campaign #{auto}, which posts by itself"), "{st:#?}");
+    assert_eq!((times(auto), times(manual)), (vec!["09:00".to_owned(), "18:00".into()], vec!["10:00".to_owned(), "20:00".into()]));
+    for s in &st[1..] {
+        assert!(s["data"].get("pending").is_none() && s["status"] == "done", "{s}");
+    }
+    let c = lock(&e.store).get_campaign(auto).unwrap().unwrap();
+    assert_eq!((c.name.as_str(), c.auto_publish), ("Renamed", None));
+}
+
+#[test]
 fn padded_confirm_names_are_refused_and_an_empty_auto_publish_asks_nothing() {
     let e = env();
     let (_, st) = chat(&e, "confirma", Plan::new(done_after(1, vec![

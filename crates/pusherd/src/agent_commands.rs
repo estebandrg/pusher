@@ -207,7 +207,7 @@ make photos, put them in a folder, build a template from a folder, write variant
 Paths in the library are relative to it (\"fitness-img/photo.png\"); results list real files that the owner sees as media in the card. \
 A command that fails returns its reason: fix it and try again, never give up on a request that some combination of commands can do. \
 Rules: delete always goes to the trash (library.delete) and can be restored (library.restore). \
-Commands marked [needs the owner's confirmation] (publishing and auto_publish, emptying the trash, removing or cancelling, changing an account's keys or links, marking a post as published, changing models) do NOT run when you call them: \
+Commands marked [needs the owner's confirmation] (publishing and auto_publish, moving a slot or changing a campaign that already posts by itself, emptying the trash, removing or cancelling, changing an account's keys or links, marking a post as published, changing models) do NOT run when you call them: \
 the daemon checks the arguments, shows the owner a card with what will happen and a Confirmar/Cancelar pair, and answers waiting for the owner's confirmation. Only the owner's click runs it; you cannot confirm or cancel, and it expires in 30 minutes. \
 Do not call it again: say in your reply exactly what is waiting and that the owner confirms it on the card. TikTok posts need an explicit privacy_level, and only SELF_ONLY for an app that is not audited. \
 If a command is refused because an account has no verified photo address, say exactly what the refusal says is missing. \
@@ -273,6 +273,44 @@ fn new_id() -> Result<String, String> {
 /// Whether the arguments ask to post by themselves (`auto_publish` anything but absent, null or false).
 fn wants_auto_publish(args: &serde_json::Map<String, Value>) -> bool {
     args.get("auto_publish").is_some_and(|v| !v.is_null() && *v != json!(false))
+}
+
+/// Fields of `campaign.update` that do not change what goes out, where or when.
+const QUIET_CAMPAIGN_FIELDS: &[&str] = &["workspace", "id", "name"];
+
+/// A change to something that already posts by itself decides when or where it goes public, so the
+/// owner confirms it like the posting itself. The summary for the card, or nothing to confirm.
+fn moves_automatic_post(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Result<Option<String>, String> {
+    match name {
+        "slot.reschedule" => {
+            let id = as_i64(args, "id")?;
+            flow::mine(&ctx.store, ctx.ws, Owned::Slot, id, "There is no such slot.")?;
+            let store = lock_store(ctx);
+            if store.slot_auto_publish(id).map_err(|e| e.to_string())?.is_none() {
+                return Ok(None);
+            }
+            let slot = store.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
+            let when = jiff::Timestamp::from_second(as_i64(args, "at")?)
+                .map_err(|_| "at is not a valid time")?
+                .to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string();
+            Ok(Some(format!("Move slot #{id} ({}) to {when}; it goes out by itself at that time", slot.account)))
+        }
+        "campaign.update" => {
+            let id = as_i64(args, "id")?;
+            flow::mine(&ctx.store, ctx.ws, Owned::Campaign, id, "There is no such campaign.")?;
+            let turns_off = args.get("auto_publish").is_some_and(Value::is_null);
+            let automatic = lock_store(ctx).get_campaign(id).map_err(|e| e.to_string())?.is_some_and(|c| c.auto_publish.is_some());
+            let mut changed: Vec<&str> = args.keys().map(String::as_str).filter(|k| !QUIET_CAMPAIGN_FIELDS.contains(k)).collect();
+            changed.sort_unstable();
+            if !automatic || turns_off || changed.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(format!("Change {} of campaign #{id}, which posts by itself", changed.join(", "))))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Keep what the owner still has to decide, and the last few decided ones (so a double click is told why).
@@ -725,6 +763,9 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     }
     if cmd.confirm || wants_auto_publish(&args) {
         let summary = summarize(ctx, &name, &args)?;
+        return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
+    }
+    if let Some(summary) = moves_automatic_post(ctx, &name, &args)? {
         return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
     }
     let body = Value::Object(args).to_string();
