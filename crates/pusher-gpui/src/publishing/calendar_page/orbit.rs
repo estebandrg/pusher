@@ -10,6 +10,9 @@ fn row_bar() -> Div {
 fn column() -> Div {
     div().flex().flex_col().flex_none().min_w_0().gap_2()
 }
+fn quiet(text: String) -> Div {
+    div().text_size(px(12.)).text_color(muted(0.7)).child(text)
+}
 fn light(hue: u32, size: f32) -> Div {
     div()
         .size(px(size))
@@ -224,6 +227,7 @@ impl PusherApp {
             .child(hero)
             .child(toolbar)
             .child(self.calendar_filters(cx))
+            .children((!o.campaigns.is_empty()).then(|| self.campaigns_card(cx)))
             .children(o.message.as_ref().map(|(t, m)| note(*t, m)));
         // Missed uploads must remain discoverable outside the displayed period.
         let missed = om::missed(&o.slots);
@@ -257,6 +261,72 @@ impl PusherApp {
             }
         };
         page.child(body).into_any_element()
+    }
+
+    /// Standing campaigns: one line until opened, so the calendar stays in view.
+    fn campaigns_card(&self, cx: &mut Context<Self>) -> Div {
+        let o = &self.overview;
+        let open = o.campaigns_open;
+        let waiting = o.campaigns.iter().filter(|c| c.attention.is_some()).count();
+        let header = row_bar()
+            .id("campaigns-toggle")
+            .tab_index(0)
+            .aria_label(if open { "Hide campaigns" } else { "Show campaigns" })
+            .px(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(hex_a(tokens::LILAC, 0))
+            .cursor_pointer()
+            .focus(|d| d.border_color(rgb(tokens::ACCENT)))
+            .child(ui::icon("refresh-cw", 14., rgb(tokens::LILAC)))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Campaigns"))
+            .child(quiet(campaign_model::summary(&o.campaigns)))
+            .children((waiting > 0).then(|| ui::badge(&format!("{waiting} need{} you", if waiting == 1 { "s" } else { "" }), tokens::PEACH)))
+            .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14., muted(0.6)).ml_auto())
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.overview.campaigns_open = !app.overview.campaigns_open;
+                cx.notify()
+            }));
+        let rows = o.campaigns.iter().map(|c| {
+            let (id, active) = (c.id, c.active);
+            let (action, command, done) = if active {
+                ("Pause", "campaign.pause", format!("“{}” is paused. Uploads already in the calendar stay.", c.name))
+            } else {
+                ("Resume", "campaign.resume", format!("“{}” is active again.", c.name))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().truncate().text_size(px(13.)).child(c.name.clone()))
+                        .child(quiet(c.plan.clone()))
+                        .children(c.attention.as_ref().map(|why| div().text_size(px(12.)).text_color(rgb(tokens::PEACH)).child(why.clone()))),
+                )
+                .children((!active).then(|| ui::badge("Paused", tokens::LILAC)))
+                .child(
+                    button(SharedString::from(format!("campaign-{id}")), action, false)
+                        .aria_label(format!("{action} campaign {}", c.name))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.slot_call(command, json!({"id": id}), action, done.clone(), cx)
+                        })),
+                )
+        });
+        column()
+            .p_2()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(hex_a(tokens::LILAC, 40))
+            .bg(hex_a(tokens::LILAC, 10))
+            .child(header)
+            .children(open.then(|| column().children(rows)))
     }
 
     fn calendar_filters(&self, cx: &mut Context<Self>) -> Div {

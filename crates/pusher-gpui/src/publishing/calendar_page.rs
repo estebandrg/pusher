@@ -8,6 +8,7 @@ use crate::flow_model::{
     fmt_local, parse_assignments, parse_local_datetime,
 };
 use crate::overview_model::{self as om, Kind, OvPublish, OvSlot};
+use super::campaign_model::{self, Campaign};
 use crate::posts_page::Thumb;
 use crate::studio::{Tone, chip_button, note, now_secs, pill};
 use crate::tokens::{self, hex_a, muted};
@@ -59,6 +60,8 @@ pub(crate) struct Overview {
     pub thumbs: HashMap<String, Thumb>,
     pub thumbing: bool,
     announced: HashSet<i64>,
+    campaigns: Vec<Campaign>,
+    campaigns_open: bool,
 }
 
 impl Overview {
@@ -80,6 +83,8 @@ impl Overview {
             thumbs: HashMap::new(),
             thumbing: false,
             announced: HashSet::new(),
+            campaigns: Vec::new(),
+            campaigns_open: false,
         }
     }
 }
@@ -182,7 +187,8 @@ impl PusherApp {
         self.overview.tried_at = Some(Instant::now());
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let (slots, models) = cx
+            let workspace = client.workspace;
+            let (slots, models, campaigns) = cx
                 .background_executor()
                 .spawn(async move {
                     let slots = client.call("slots.overview", &json!({}), SHORT);
@@ -191,11 +197,22 @@ impl PusherApp {
                     } else {
                         None
                     };
-                    (slots, models)
+                    let campaigns = if slots.is_ok() {
+                        client.call("campaign.list", &json!({}), SHORT).ok()
+                    } else {
+                        None
+                    };
+                    (slots, models, campaigns)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace {
+                    return; // an answer about the workspace the owner just left
+                }
                 let o = &mut app.overview;
+                if let Some(v) = campaigns {
+                    o.campaigns = campaign_model::parse(&v);
+                }
                 match slots {
                     Ok(v) => {
                         o.slots = om::parse_overview(&v);
