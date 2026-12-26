@@ -36,7 +36,7 @@ case "$1" in
 esac
 ''')
     cli.chmod(0o700)
-    env = dict(os.environ, PUSHER_DATA_DIR=str(data), PUSHER_HF_CLI=str(cli))
+    env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(data), PUSHER_HF_CLI=str(cli))
     sock_path = data / 'pusherd.sock'
 
     def start():

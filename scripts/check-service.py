@@ -85,7 +85,7 @@ exit 1
 
 
 def start(root):
-    daemon = subprocess.Popen([BINARY], env=dict(os.environ, PUSHER_DATA_DIR=str(root),
+    daemon = subprocess.Popen([BINARY], env=dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(root),
                                                     PUSHER_HF_CLI=str(root / "fixture")),
                               stdout=subprocess.DEVNULL)
     try:
@@ -109,7 +109,7 @@ def stop(daemon):
 
 
 def refused(root):
-    result = subprocess.run([BINARY], env=dict(os.environ, PUSHER_DATA_DIR=str(root)),
+    result = subprocess.run([BINARY], env=dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(root)),
                             capture_output=True, timeout=5)
     assert result.returncode != 0, "second instance accepted"
     return result.stderr

@@ -314,6 +314,7 @@ pub(crate) fn complete(store: &Shared, publish: i64, slot_id: i64, label: &str, 
     }
     let _ = s.transition_slot(slot_id, pusher_core::slots::SlotState::Published, Some(&format!("Published on {label} ({reference}).")));
     let _ = s.sync_variants_from_slots();
+    crate::publish::notify_slot(&s, slot_id, crate::notify::published);
 }
 
 /// Space-separated or comma-separated scope text contains `want`.

@@ -28,7 +28,7 @@ fake = ThreadingHTTPServer(('127.0.0.1', 0), H); threading.Thread(target=fake.se
 scratch = Path(tempfile.mkdtemp(prefix='pusher-plan-', dir='/tmp')); data = scratch / 'data'
 media = scratch / 'media'; media.mkdir()
 subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=s=640x360:d=1', '-frames:v', '1', str(media / 'neon.png')], check=True)
-env = dict(os.environ, PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=f'http://127.0.0.1:{fake.server_port}')
+env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=f'http://127.0.0.1:{fake.server_port}')
 daemon = subprocess.Popen([str(binary)], env=env, stdout=(scratch / 'daemon.log').open('w'), stderr=subprocess.STDOUT)
 sock = data / 'pusherd.sock'
 def ask(line, t=30):

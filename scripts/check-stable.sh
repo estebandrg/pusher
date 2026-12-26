@@ -7,6 +7,7 @@ scratch=$(mktemp -d /tmp/pusher-stable-XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch" PUSHER_DATA_DIR="$scratch/data"
 export PUSHER_KEEP=0 PUSHER_REAL_RENDER=0 CARGO_NET_OFFLINE=true
+export PUSHER_NOTIFICATIONS=0
 export HYPERFRAMES_NO_UPDATE_CHECK=1 HYPERFRAMES_NO_TELEMETRY=1 DO_NOT_TRACK=1
 export NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
 unset PUSHER_HF_CLI PUSHER_TIKTOK_TEST_BASE

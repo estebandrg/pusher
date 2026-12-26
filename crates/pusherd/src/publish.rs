@@ -155,8 +155,22 @@ pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMod
     Ok(id)
 }
 
+/// Tell the owner about a slot's post, by its title and account.
+pub(crate) fn notify_slot(s: &Store, slot_id: i64, tell: fn(&str, &str)) {
+    if let Ok(Some(slot)) = s.get_slot(slot_id) {
+        tell(&slot.title, &slot.account);
+    }
+}
+
 pub(crate) fn fail(store: &Shared, id: i64, message: &str, retry: bool) {
-    let _ = lock(store).set_publish(id, "failed", None, Some(message), retry, crate::scheduler::unix_now());
+    let slot = {
+        let s = lock(store);
+        let _ = s.set_publish(id, "failed", None, Some(message), retry, crate::scheduler::unix_now());
+        s.get_publish(id).ok().flatten().and_then(|p| s.get_slot(p.slot_id).ok().flatten())
+    };
+    if let Some(slot) = slot {
+        crate::notify::failed(&slot.title, &slot.account, message);
+    }
 }
 
 pub(crate) fn run(store: Shared, id: i64, slot_id: i64, account_id: i64, file: std::path::PathBuf, opts: PostOptions, mode: PostMode) {
@@ -319,6 +333,7 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
                 }
                 let _ = s.transition_slot(slot_id, SlotState::Published, Some(&format!("Published on TikTok ({publish_id}).")));
                 let _ = s.sync_variants_from_slots();
+                notify_slot(&s, slot_id, crate::notify::published);
                 return done();
             }
             Ok((PostState::Failed(reason), ..)) => {
@@ -333,6 +348,7 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
                 let _ = s.set_publish(id, "complete", None, None, false, now);
                 let _ = s.transition_slot(slot_id, SlotState::SentToInbox, Some(draft_message()));
                 let _ = s.sync_variants_from_slots();
+                notify_slot(&s, slot_id, crate::notify::draft);
                 return done();
             }
             // Only part of the file is there, and no more is coming.
@@ -934,6 +950,7 @@ mod tests {
         assert_eq!((p.error, p.retry), (None, false));
         assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Published);
         assert_eq!(e.tt.state.lock().unwrap().init_bodies.len(), 1, "one post was opened");
+        assert!(crate::notify::sent().contains(&("Published", "Night cut · @cuenta".into())));
     }
 
     #[test]
@@ -945,6 +962,9 @@ mod tests {
         let p = wait_publish(&e, slot, "failed");
         assert_eq!((p.error.as_deref(), p.retry), (Some(PARTIAL_ERROR), true));
         assert_eq!(lock(&e.store).get_slot(slot).unwrap().unwrap().state, SlotState::Ready);
+        // `fail` tells the owner right after storing the failure.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(crate::notify::sent().contains(&("Post not published", format!("Night cut · @cuenta: {PARTIAL_ERROR}"))));
     }
 
     #[test]

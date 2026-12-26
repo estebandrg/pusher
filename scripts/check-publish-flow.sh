@@ -70,7 +70,7 @@ cli = os.environ.get('PUSHER_HF_CLI') or str(repo / 'tools/hyperframes/node_modu
 if not real:
     fake_cli = scratch / 'fake-hf'
     fake_cli.write_text(f'#!/bin/sh\ncase "$1" in check) echo \'{{"ok":true}}\' ;; render) cp "{fixture}" "$5" ;; *) exit 2 ;; esac\n'); fake_cli.chmod(0o700); cli = str(fake_cli)
-env = dict(os.environ, PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=f'http://127.0.0.1:{fake.server_port}', PUSHER_HF_CLI=cli)
+env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=f'http://127.0.0.1:{fake.server_port}', PUSHER_HF_CLI=cli)
 daemon = subprocess.Popen([str(binary)], env=env, cwd=str(repo), stdout=(scratch / 'daemon.log').open('w'), stderr=subprocess.STDOUT)
 sock = data / 'pusherd.sock'
 def ask(line, t=30):

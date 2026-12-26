@@ -61,7 +61,7 @@ esac
 ''')
     cli.chmod(0o700)
 
-    env = dict(os.environ, PUSHER_DATA_DIR=str(root / 'isolated data'),
+    env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(root / 'isolated data'),
                PUSHER_HF_CLI=str(cli), SMOKE_ROOT=str(root), TMPDIR=str(root))
     with (root / 'daemon.log').open('w+') as log:
         daemon = subprocess.Popen([binary], cwd=root, env=env, stdout=log, stderr=log)

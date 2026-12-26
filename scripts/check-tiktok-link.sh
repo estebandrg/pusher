@@ -49,7 +49,7 @@ else:
     temporary = tempfile.TemporaryDirectory(prefix='pusher-tt-', dir='/tmp')
     scratch = Path(temporary.name)
 data = scratch / 'data'
-env = dict(os.environ, PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=base)
+env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(data), PUSHER_TIKTOK_TEST_BASE=base)
 daemon = subprocess.Popen([str(binary)], env=env, stdout=(scratch / 'daemon.log').open('w'), stderr=subprocess.STDOUT, start_new_session=keep)
 sock = data / 'pusherd.sock'
 def ask(line):

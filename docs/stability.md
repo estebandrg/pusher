@@ -16,6 +16,10 @@ The service copies `pusher.db` into `backups/` inside the data directory once a 
 
 To go back to a copy: close Pusher, stop `pusherd`, move `pusher.db`, `pusher.db-wal` and `pusher.db-shm` aside, then copy the chosen `backups/pusher-<UTC time>.db` to `pusher.db` and start again. Posts published after the copy are not in it: check the accounts before running missed posts.
 
+## Desktop notifications
+
+`pusherd` uses `notify-send` to report a post that was published, was not published, was missed or waits as a draft in TikTok, also with the window closed. Set `PUSHER_NOTIFICATIONS=0` in its environment to turn this off. Without `notify-send` nothing is shown.
+
 ## Check this installation
 
 Run `target/debug/pusherd --doctor` (or the installed `pusherd --doctor`). This read-only check reports the selected data directory, Unix socket path problems and executable availability. It does not start a service, access provider credentials or run the tools. A successful check does not certify the browser, network, accounts or GPU.

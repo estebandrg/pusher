@@ -14,7 +14,7 @@ if not binary.is_file():
 signal.signal(signal.SIGTERM, lambda s, f: (_ for _ in ()).throw(SystemExit(143)))
 with tempfile.TemporaryDirectory(prefix='pusher-flow-', dir='/tmp') as scratch:
     data = Path(scratch) / 'data'
-    env = dict(os.environ, PUSHER_DATA_DIR=str(data))
+    env = dict(os.environ, PUSHER_NOTIFICATIONS='0', PUSHER_DATA_DIR=str(data))
     sock = data / 'pusherd.sock'
     log = (Path(scratch) / 'daemon.log').open('w')
     daemon = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=subprocess.STDOUT)

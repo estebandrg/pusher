@@ -21,6 +21,7 @@ mod library;
 mod media_server;
 mod metrics;
 mod net;
+mod notify;
 #[cfg(test)]
 mod networks_tests;
 mod planner;
@@ -151,6 +152,7 @@ fn main() -> ExitCode {
             copy_database(&dir);
         });
     }
+    notify::enable_from_env();
 
     println!("pusherd {} ready, data in {}", env!("CARGO_PKG_VERSION"), dir.display());
     // Keep one serial render worker, but never put the clock behind Chrome.

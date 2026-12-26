@@ -35,6 +35,7 @@ pub struct Pass {
 pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result<Pass> {
     let mut pass = Pass::default();
     let mut to_publish = Vec::new();
+    let mut missed = Vec::new();
     {
     let mut store = lock(shared);
     for slot in store.list_slots()? {
@@ -45,7 +46,10 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
             }
             Some((JobState::Failed, reason)) => {
                 let why = reason.unwrap_or_else(|| "The render failed.".into());
-                pass.synced += store.transition_slot(slot.id, SlotState::Failed, Some(&why)).is_ok() as usize;
+                if store.transition_slot(slot.id, SlotState::Failed, Some(&why)).is_ok() {
+                    pass.synced += 1;
+                    crate::notify::failed(&slot.title, &slot.account, &why);
+                }
             }
             _ => {}
         }
@@ -57,7 +61,12 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
                     continue; // on its way to TikTok, or already there: the publish decides its state
                 }
                 let why = "Its time passed before it went out; nothing was published out of schedule.";
-                pass.missed += store.transition_slot(id, SlotState::Missed, Some(why)).is_ok() as usize;
+                if store.transition_slot(id, SlotState::Missed, Some(why)).is_ok() {
+                    pass.missed += 1;
+                    if let Some(slot) = store.get_slot(id)? {
+                        missed.push((slot.title, slot.account));
+                    }
+                }
             }
             Action::StartRender(id) => match store.start_slot_render(id) {
                 Ok(_) => pass.started += 1,
@@ -75,13 +84,19 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
     }
     let _ = store.sync_variants_from_slots();
     }
+    crate::notify::missed(&missed);
     // Outside the store lock: starting a publish takes it again.
     for (id, opts, mode) in to_publish {
         match crate::publish::start_mode(shared, id, opts, mode, now) {
             Ok(_) => pass.published += 1,
             Err(e) => {
                 eprintln!("pusherd: slot {id} not published automatically: {e}");
-                let _ = lock(shared).mark_auto_tried(id, now, Some(&format!("Automatic publishing could not start: {e}")));
+                let why = format!("Automatic publishing could not start: {e}");
+                let s = lock(shared);
+                let _ = s.mark_auto_tried(id, now, Some(&why));
+                if let Ok(Some(slot)) = s.get_slot(id) {
+                    crate::notify::failed(&slot.title, &slot.account, &why);
+                }
             }
         }
     }
@@ -136,6 +151,8 @@ mod tests {
         let slot = lock(&s).get_slot(id).unwrap().unwrap();
         assert_eq!(slot.state, SlotState::Failed);
         assert_eq!(slot.reason.as_deref(), Some("no ffmpeg"));
+        tick(&s, now + 2, LEAD).unwrap();
+        assert_eq!(crate::notify::sent().iter().filter(|(t, b)| *t == "Post not published" && b == "clip 5060 · @a: no ffmpeg").count(), 1, "told once");
     }
 
     #[test]
@@ -145,6 +162,8 @@ mod tests {
         let old = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now - 3 * 3600, 8)).unwrap();
         assert_eq!(tick(&s, now, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() });
         assert_eq!(state(&s, old), SlotState::Missed);
+        let told = |s: &str| crate::notify::sent().iter().filter(|(_, body)| body.contains(s)).count();
+        assert_eq!(told("clip 8989200 · @a did not go out"), 1);
         assert!(lock(&s).claim_next().unwrap().is_none(), "no job was created for it");
         // Missed stays missed on later passes: the owner decides.
         assert_eq!(tick(&s, now + 60, LEAD).unwrap(), Pass::default());
