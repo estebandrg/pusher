@@ -25,7 +25,7 @@ const RETRY_WINDOW_SECS: i64 = 3600;
 /// A consenting slot whose automatic attempt sent nothing and may still be repeated: its consent
 /// and the earliest time for the next try.
 fn pending_retry(store: &Store, slot: &Slot, now: i64) -> rusqlite::Result<Option<(serde_json::Value, i64)>> {
-    if slot.state != SlotState::Ready || now > slot.at + RETRY_WINDOW_SECS {
+    if slot.state != SlotState::Ready || now > slot.at + RETRY_WINDOW_SECS || store.paused_since()?.is_some() {
         return Ok(None);
     }
     let Some(auto) = store.slot_auto_publish(slot.id)? else { return Ok(None) };
@@ -38,6 +38,52 @@ fn pending_retry(store: &Store, slot: &Slot, now: i64) -> rusqlite::Result<Optio
         return Ok(None);
     }
     Ok(Some((auto, failed_at.max(tried_at) + RETRY_WAIT_SECS)))
+}
+
+const PAUSED_WHY: &str = "Automatic publishing was paused at its time; nothing was published. Reschedule it to send it.";
+
+/// Automatic posts that came due during the pause are missed, so resuming never sends them late.
+fn miss_paused(store: &Store, since: i64, now: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut missed = Vec::new();
+    for slot in store.list_slots()? {
+        if !matches!(slot.state, SlotState::Planned | SlotState::Creating | SlotState::Ready)
+            || slot.at < since
+            || slot.at > now
+            || store.slot_auto_publish(slot.id)?.is_none()
+            || may_be_out(store, slot.id)?
+        {
+            continue;
+        }
+        if store.transition_slot(slot.id, SlotState::Missed, Some(PAUSED_WHY)).is_ok() {
+            missed.push((slot.title, slot.account));
+        }
+    }
+    Ok(missed)
+}
+
+/// On its way or already there, or failed in a way that may have posted it: never say otherwise.
+fn may_be_out(store: &Store, slot_id: i64) -> rusqlite::Result<bool> {
+    Ok(store.has_live_publish(slot_id)? || store.latest_publish(slot_id)?.is_some_and(|p| p.status == "failed" && !p.retry))
+}
+
+/// The owner's switch. Pausing holds every automatic publish and retry from this moment.
+pub fn set_paused(shared: &Mutex<Store>, paused: bool, now: i64) -> rusqlite::Result<()> {
+    let missed = {
+        let store = lock(shared);
+        if paused {
+            store.pause_automation(now)?;
+            Vec::new()
+        } else {
+            let missed = match store.paused_since()? {
+                Some(since) => miss_paused(&store, since, now)?,
+                None => Vec::new(),
+            };
+            store.resume_automation()?;
+            missed
+        }
+    };
+    crate::notify::missed(&missed);
+    Ok(())
 }
 
 /// What one pass did, for the log.
@@ -77,18 +123,26 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
             _ => {}
         }
     }
+    let paused = store.paused_since()?;
+    if let Some(since) = paused {
+        missed = miss_paused(&store, since, now)?;
+        pass.missed += missed.len();
+    }
     for action in plan_step(&store.list_slots()?, now, lead) {
         match action {
             Action::MarkMissed(id) => {
-                // On its way or already there, or failed in a way that may have posted it: never say otherwise.
-                if store.has_live_publish(id)? || store.latest_publish(id)?.is_some_and(|p| p.status == "failed" && !p.retry) {
+                if may_be_out(&store, id)? {
                     continue;
                 }
                 // Still owed an automatic retry: not missed yet.
                 if let Some(slot) = store.get_slot(id)? && pending_retry(&store, &slot, now)?.is_some() {
                     continue;
                 }
-                let why = "Its time passed before it went out; nothing was published out of schedule.";
+                let why = if paused.is_some() && store.slot_auto_publish(id)?.is_some() {
+                    PAUSED_WHY
+                } else {
+                    "Its time passed before it went out; nothing was published out of schedule."
+                };
                 if store.transition_slot(id, SlotState::Missed, Some(why)).is_ok() {
                     pass.missed += 1;
                     if let Some(slot) = store.get_slot(id)? {
@@ -102,7 +156,8 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
             },
         }
     }
-    for (slot, auto) in store.auto_publish_due()? {
+    let due = if paused.is_some() { Vec::new() } else { store.auto_publish_due()? };
+    for (slot, auto) in due {
         // Not before its time; and a slot past the grace is missed, never posted.
         if now < slot.at || now > slot.at + MISSED_GRACE_SECS || store.has_live_publish(slot.id)? {
             continue;
@@ -537,5 +592,110 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    // -------------------------------------------- pausing automatic posts --
+
+    fn automation(s: &Arc<Mutex<Store>>, name: &str, body: &str) -> Result<serde_json::Value, String> {
+        let runner: Arc<dyn pusher_core::models::ModelRunner> = Arc::new(crate::runner::CliRunner);
+        crate::flow::command(s, &runner, name, body).unwrap_or_else(|| Err("unknown command".into()))
+    }
+
+    fn set_paused(s: &Arc<Mutex<Store>>, paused: bool) {
+        assert_eq!(automation(s, "automation.set", &json!({"paused": paused}).to_string()).unwrap(), json!({"paused": paused}));
+    }
+
+    #[test]
+    fn s12_the_switch_is_global_and_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("pusher-pause-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let open = || Arc::new(Mutex::new(Store::open(&path).unwrap()));
+        let s = open();
+        assert_eq!(automation(&s, "automation.get", "").unwrap(), json!({"paused": false}));
+        for bad in ["", "{}", r#"{"paused":1}"#, r#"{"paused":true,"workspace":1}"#] {
+            assert!(automation(&s, "automation.set", bad).is_err(), "{bad}");
+        }
+        assert!(automation(&s, "automation.get", r#"{"workspace":1}"#).unwrap_err().contains("workspace"));
+        assert_eq!(automation(&s, "automation.get", "{}").unwrap(), json!({"paused": false}), "nothing refused changed it");
+        set_paused(&s, true);
+        set_paused(&s, true);
+        drop(s);
+        let s = open();
+        assert_eq!(automation(&s, "automation.get", "").unwrap(), json!({"paused": true}));
+        set_paused(&s, false);
+        assert_eq!(automation(&s, "automation.get", "").unwrap(), json!({"paused": false}));
+        drop(s);
+        for suffix in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(suffix));
+        }
+    }
+
+    #[test]
+    fn s12_while_paused_a_post_whose_time_passes_is_missed_and_never_goes_out_after_resume() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        with_linked_account(&s);
+        let file = video("paused");
+        let now = unix_now();
+        set_paused(&s, true);
+        let auto = ready_slot(&s, now + 60, 10, true, &file);
+        let manual = ready_slot(&s, now + 60, 11, false, &file);
+        let rendering = lock(&s).add_slot(DEFAULT_WORKSPACE, &new(now + 600, 12)).unwrap();
+        assert_eq!(tick(&s, now, LEAD).unwrap(), Pass { started: 1, ..Pass::default() }, "rendering goes on");
+        assert_eq!(state(&s, auto), SlotState::Ready, "its time has not come");
+        assert_eq!(tick(&s, now + 60, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() });
+        assert_eq!((state(&s, auto), state(&s, manual), state(&s, rendering)), (SlotState::Missed, SlotState::Ready, SlotState::Creating));
+        let why = lock(&s).get_slot(auto).unwrap().unwrap().reason.unwrap();
+        assert!(why.contains("paused"), "{why}");
+        set_paused(&s, false);
+        assert_eq!(tick(&s, now + 61, LEAD).unwrap().published, 0);
+        assert!(lock(&s).latest_publish(auto).unwrap().is_none());
+        // Without the pause a slot without consent keeps its usual grace.
+        assert_eq!(state(&s, manual), SlotState::Ready);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn s12_resuming_misses_what_came_due_even_without_a_pass_in_between_and_keeps_what_is_ahead() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        with_linked_account(&s);
+        let file = video("resume");
+        set_paused(&s, true);
+        let now = unix_now();
+        let due = ready_slot(&s, now, 10, true, &file);
+        let ahead = ready_slot(&s, now + 3600, 11, true, &file);
+        set_paused(&s, false);
+        assert_eq!((state(&s, due), state(&s, ahead)), (SlotState::Missed, SlotState::Ready));
+        assert!(lock(&s).get_slot(due).unwrap().unwrap().reason.unwrap().contains("paused"));
+        assert_eq!(tick(&s, now + 3600, LEAD).unwrap().published, 1, "what is still ahead goes out");
+        assert!(lock(&s).latest_publish(due).unwrap().is_none());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn s12_no_retry_starts_while_paused_and_a_manual_publish_still_works() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let data = std::env::temp_dir().join(format!("pusher-pause-data-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        crate::flow::set_data_dir(data.clone());
+        let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let account = with_linked_account(&s);
+        lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
+        let file = video("pause-retry");
+        let at = unix_now() - 600;
+        let failed = failed_auto(&s, account, at, 10, &file, true, None, false, true);
+        let first = lock(&s).latest_publish(failed).unwrap().unwrap().id;
+        set_paused(&s, true);
+        assert_eq!(tick(&s, at + 200, LEAD).unwrap(), Pass::default(), "a retry is due, but paused");
+        assert_eq!(lock(&s).latest_publish(failed).unwrap().unwrap().id, first);
+        assert_eq!(tick(&s, at + GRACE + 1, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() });
+        assert!(lock(&s).get_slot(failed).unwrap().unwrap().reason.unwrap().contains("paused"));
+        let manual = ready_slot(&s, unix_now() + 3600, 11, true, &file);
+        let opts = crate::flow::post_options(&json!({"privacy_level": "SELF_ONLY"}));
+        crate::publish::start(&s, manual, opts, unix_now()).unwrap();
+        settled(&s, manual);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

@@ -648,7 +648,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 91] = [
+pub(crate) const OURS: [&str; 93] = [
     "sound.create", "music.create", "music.generate",
     "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "agent.stop",
@@ -663,7 +663,7 @@ pub(crate) const OURS: [&str; 91] = [
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
 "photos.create", "publish.photos", "publish.photos_status", "agent.confirm", "agent.cancel",
-"variant.get", "variant.set_audio", "variant.voiceover", "metrics.export", "storage.summary", "storage.cleanup",
+"variant.get", "variant.set_audio", "variant.voiceover", "metrics.export", "storage.summary", "storage.cleanup", "automation.get", "automation.set",
 ];
 
 /// A `publish.photos` request, every field read with its type checked (a wrong one is an error naming it).
@@ -749,6 +749,17 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let all = lock(store).list_workspaces().map_err(|e| e.to_string())?;
                 let roots = all.iter().map(workspace_root).collect::<Result<Vec<_>, _>>()?;
                 Ok(crate::storage::summary(&data_dir()?, &roots))
+            }
+            "automation.get" => {
+                only(o, &[])?;
+                let since = lock(store).paused_since().map_err(|e| e.to_string())?;
+                Ok(json!({"paused": since.is_some()}))
+            }
+            "automation.set" => {
+                only(o, &["paused"])?;
+                let paused = o.get("paused").and_then(Value::as_bool).ok_or("paused must be true or false")?;
+                crate::scheduler::set_paused(store, paused, clock()).map_err(|e| e.to_string())?;
+                Ok(json!({"paused": paused}))
             }
             "storage.cleanup" => {
                 only(o, &["older_than_days", "dry_run"])?;

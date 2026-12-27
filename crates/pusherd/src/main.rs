@@ -5,6 +5,7 @@ mod agent_commands;
 mod agent_video;
 mod alerts;
 mod campaigns;
+mod cli;
 mod codex_images;
 mod experiments;
 mod earshot;
@@ -67,10 +68,7 @@ fn main() -> ExitCode {
     }
     // Only the owner may migrate or recover this store. Keep the lock for
     // the process lifetime, including if the socket is accidentally removed.
-    let _owner = match std::fs::File::open(&dir).and_then(|directory| {
-        directory.try_lock()?;
-        Ok(directory)
-    }) {
+    let _owner = match control::lock_data(&dir) {
         Ok(owner) => owner,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             eprintln!("pusherd: already running ({})", dir.display());

@@ -636,6 +636,23 @@ fn s8_the_agent_counts_on_its_own_but_deleting_waits_for_the_owner() {
 }
 
 #[test]
+fn s12_the_agent_pauses_at_once_but_resuming_waits_for_the_owner() {
+    let e = env();
+    let paused = || call(&e, "automation.get", json!({})).unwrap()["paused"].clone();
+    let (_, st) = chat(&e, "para todo", Plan::new(done_after(1, vec![pusher("automation.set", json!({"paused": true}))])));
+    assert_eq!((st[0]["status"].as_str(), &st[0]["data"]["result"]), (Some("done"), &json!({"paused": true})), "{st:#?}");
+    assert_eq!(paused(), json!(true));
+    let (_, st) = chat(&e, "sigue", Plan::new(done_after(1, vec![pusher("automation.set", json!({"paused": false}))])));
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting", "{st:#?}");
+    assert_eq!(paused(), json!(true), "nothing was resumed yet");
+    assert_eq!(confirm(&e, &pending_id(&st[0])).unwrap()["result"], json!({"paused": false}));
+    assert_eq!(paused(), json!(false));
+    let (_, st) = chat(&e, "sigue", Plan::new(done_after(1, vec![pusher("automation.set", json!({}))])));
+    assert_eq!(st[0]["status"], "failed");
+    assert!(st[0]["data"]["pending"].is_null());
+}
+
+#[test]
 fn cancelling_drops_the_action_and_unknown_expired_or_foreign_ids_are_refused() {
     let e = env();
     let tt = tiktok_fake();

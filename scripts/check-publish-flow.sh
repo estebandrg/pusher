@@ -116,7 +116,7 @@ try:
     sch = cmd('variant.schedule', {'id': vid, 'account_id': acc, 'at': at, 'local_hour': 15})
     print(f"2 variant scheduled: slot {sch['slot_id']}, video {sch['seconds']} s composed from 3 media files")
     duplicate = err('variant.schedule', {'id': vid, 'account_id': acc, 'at': at + 90000, 'local_hour': 15})
-    assert 'only an approved one' in duplicate, duplicate
+    assert 'already scheduled' in duplicate, duplicate
     assert len(cmd('slot.list')['slots']) == 1
 
     slot = sch['slot_id']

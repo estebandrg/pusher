@@ -76,6 +76,11 @@ pub fn interrupted(store: &crate::store::Store) {
     }
 }
 
+/// Said the day before, while there is still time to fix it.
+pub fn cannot_go_out(title: &str, account: &str, why: &str) {
+    send(true, "Post cannot go out", format!("{}: {why}. Fix it in Pusher before its time.", named(title, account)));
+}
+
 /// A draft waits for the owner in the TikTok app.
 pub fn draft(title: &str, account: &str) {
     send(false, "Draft in your TikTok inbox", format!("{}. Open TikTok to finish and post it.", named(title, account)));

@@ -3,11 +3,13 @@
 
 use crate::flow::{Shared, lock};
 use crate::store::Store;
+use pusher_core::slots::SlotState;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 const LOW_DISK: u64 = 2_000_000_000;
-const WEEK: i64 = 7 * 86_400;
+const DAY: i64 = 86_400;
+const WEEK: i64 = 7 * DAY;
 
 /// One look from the maintenance loop. `df` runs before the store is locked.
 pub fn run(store: &Shared, now: i64) {
@@ -56,7 +58,31 @@ pub fn check(store: &Shared, free: Option<u64>, now: i64) {
     {
         crate::notify::disk_low(free);
     }
+    blocked(&st, now);
     weekly(&st, now);
+}
+
+/// Automatic posts of the next day that cannot go out, each told once.
+fn blocked(st: &Store, now: i64) {
+    for slot in st.list_slots().unwrap_or_default() {
+        if !matches!(slot.state, SlotState::Planned | SlotState::Creating | SlotState::Ready)
+            || slot.at <= now
+            || slot.at - now > DAY
+            || !matches!(st.slot_auto_publish(slot.id), Ok(Some(_)))
+        {
+            continue;
+        }
+        let account = st.account_for_slot(slot.id, &slot.account).ok().flatten().filter(|a| a.auth_state == "linked");
+        let why = match account {
+            None => "the account is not linked",
+            Some(a) if !crate::net::keys_saved(a.id) => "the account's app keys are missing",
+            Some(_) if slot.state == SlotState::Ready && !slot.output.is_file() => "the rendered video file is gone",
+            Some(_) => continue,
+        };
+        if st.record_notice(&format!("blocked:{}", slot.id), now).unwrap_or(false) {
+            crate::notify::cannot_go_out(&slot.title, &slot.account, why);
+        }
+    }
 }
 
 /// Every seven days, what went out in them. The first look only starts the week.
@@ -145,8 +171,7 @@ mod tests {
 
     #[test]
     fn s9_the_week_is_summed_up_once_every_seven_days_across_restarts() {
-        use pusher_core::slots::{NewSlot, SlotState};
-        const DAY: i64 = 86_400;
+        use pusher_core::slots::NewSlot;
         let path = std::env::temp_dir().join(format!("pusher-digest-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let open = || -> Shared { Arc::new(Mutex::new(Store::open(&path).unwrap())) };
@@ -189,6 +214,70 @@ mod tests {
         for suffix in ["db", "db-wal", "db-shm"] {
             let _ = std::fs::remove_file(path.with_extension(suffix));
         }
+    }
+
+    #[test]
+    fn s13_the_day_before_an_automatic_post_that_cannot_go_out_is_told_once() {
+        use pusher_core::slots::NewSlot;
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pusher-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("oauth")).unwrap();
+        crate::flow::set_data_dir(dir.clone());
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let s: Shared = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let account = |handle: &str, linked: bool, keys: bool| {
+            let st = lock(&s);
+            let id = st.add_account(handle, "", 0, 1).unwrap();
+            if linked {
+                st.set_auth_state(id, "linked").unwrap();
+            }
+            let file = dir.join("oauth").join(format!("{id}.json"));
+            let _ = std::fs::remove_file(&file);
+            if keys {
+                std::fs::write(&file, r#"{"client_key":"k","client_secret":"s"}"#).unwrap();
+            }
+        };
+        account("@fine", true, true);
+        account("@unlinked", false, true);
+        account("@nokeys", true, false);
+        account("@nofile", true, true);
+        account("@manual", false, false);
+        let now = 2_000_000_000;
+        let slot = |handle: &str, title: &str, at: i64, output: &Path, auto: bool, ready: bool| {
+            let st = lock(&s);
+            let new = NewSlot { account: handle.into(), at, local_hour: 1, title: title.into(), project_dir: "/p".into(), output: output.into() };
+            let id = st.add_slot(crate::store::DEFAULT_WORKSPACE, &new).unwrap();
+            if ready {
+                st.transition_slot(id, SlotState::Creating, None).unwrap();
+                st.transition_slot(id, SlotState::Ready, None).unwrap();
+            }
+            if auto {
+                st.set_slot_auto_publish(id, Some(&serde_json::json!({"privacy_level": "SELF_ONLY"}))).unwrap();
+            }
+        };
+        let gone = dir.join("gone.mp4");
+        slot("@fine", "s13-fine", now + 3600, &video, true, true);
+        slot("@fine", "s13-unrendered", now + 3600, &gone, true, false);
+        slot("@unlinked", "s13-unlinked", now + DAY, &video, true, true);
+        slot("@nokeys", "s13-keys", now + 3600, &video, true, false);
+        slot("@nofile", "s13-file", now + 3600, &gone, true, true);
+        slot("@manual", "s13-manual", now + 3600, &gone, false, true);
+        slot("@unlinked", "s13-later", now + DAY + 90, &video, true, true);
+        let count = |part: &str| told("Post cannot go out", part);
+        check(&s, None, now);
+        check(&s, None, now + 60);
+        assert_eq!(count("s13-unlinked · @unlinked: the account is not linked"), 1);
+        assert_eq!(count("s13-keys · @nokeys: the account's app keys are missing"), 1);
+        assert_eq!(count("s13-file · @nofile: the rendered video file is gone"), 1);
+        for quiet in ["s13-fine", "s13-unrendered", "s13-manual", "s13-later"] {
+            assert_eq!(count(quiet), 0, "{quiet}");
+        }
+        check(&s, None, now + 120);
+        assert_eq!(count("s13-later"), 1, "a day before its time");
+        assert_eq!(count("s13-unlinked"), 1, "once per slot");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

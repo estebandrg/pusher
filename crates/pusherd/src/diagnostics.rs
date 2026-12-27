@@ -8,7 +8,9 @@ const USAGE: &str = "Usage: pusherd [--doctor | --version | --help]
   No arguments   Start the local service
   --doctor       Check local render tools and the socket path without starting
   --version      Show the service version
-  --help         Show this help";
+  --help         Show this help
+  restore <backup>                  Put a database copy back (service stopped)
+  autostart enable|disable|status   Manage the systemd user unit of the service";
 
 pub fn renderer() -> PathBuf {
     if let Some(path) = std::env::var_os("PUSHER_HF_CLI") {
@@ -70,7 +72,24 @@ pub fn flags() -> Option<std::process::ExitCode> {
     use std::process::ExitCode;
     let mut args = std::env::args_os().skip(1);
     let flag = args.next()?;
-    if args.next().is_none() {
+    if flag == "restore"
+        && let (Some(backup), None) = (args.next(), args.next())
+    {
+        return Some(crate::cli::restore(Path::new(&backup)));
+    }
+    if flag == "autostart" {
+        use crate::cli::Autostart;
+        let action = match (args.next().as_ref().and_then(|a| a.to_str()), args.next()) {
+            (Some("enable"), None) => Some(Autostart::Enable),
+            (Some("disable"), None) => Some(Autostart::Disable),
+            (Some("status"), None) => Some(Autostart::Status),
+            _ => None,
+        };
+        if let Some(action) = action {
+            return Some(crate::cli::autostart(action));
+        }
+    }
+    if args.next().is_none() && flag != "restore" && flag != "autostart" {
         match flag.to_str() {
             Some("--doctor") => {
                 return Some(if doctor() {

@@ -138,6 +138,8 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("metrics.export", Ws, NOW, false, "{}: writes a CSV of this workspace's posts and their latest numbers into exports/ of the library", "{path, relative, rows}"),
     c("storage.summary", Global, NOW, false, "{}: disk bytes over all workspaces", "{renders, projects, library, trash, backups, total, unreadable}"),
     c("storage.cleanup", Global, NOW, false, "{older_than_days: 7 or more, dry_run: true|false}: the rendered video files of posts published longer ago than that; with dry_run false they are deleted for good after the owner confirms", "{files, bytes}"),
+    c("automation.get", Global, NOW, false, "{}: whether automatic publishing is paused, for every workspace", "{paused}"),
+    c("automation.set", Global, NOW, false, "{paused: true|false}: true pauses every automatic publish and retry at once; false resumes them after the owner confirms", "{paused}"),
     c("usage.summary", Global, NOW, false, "{since?}", "{rows}"),
     c("usage.daily", Global, NOW, false, "{since?, offset?}", "{rows}"),
     c("board.get", Ws, NOW, false, "{}", "{columns}"),
@@ -508,6 +510,7 @@ fn fields(name: &str) -> Option<&'static [&'static str]> {
         "workspace.link_account" | "workspace.unlink_account" => &["workspace", "account"],
         "models.set" => &["role", "provider", "model"],
         "storage.cleanup" => &["older_than_days", "dry_run"],
+        "automation.set" => &["paused"],
         _ => return None,
     })
 }
@@ -568,6 +571,10 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
                 _ => "Run local MusicGen (Meta weights are non-commercial)",
             };
             format!("{action} and save {}s: “{}”", req.seconds, req.prompt)
+        }
+        "automation.set" => {
+            args.get("paused").and_then(Value::as_bool).ok_or("paused must be true or false")?;
+            "Resume automatic publishing and retries, in every workspace".to_owned()
         }
         "storage.cleanup" => {
             let mut dry = args.clone();
@@ -785,7 +792,8 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
     }
     // Only the count runs on its own.
     let deletes = name == "storage.cleanup" && args.get("dry_run") != Some(&json!(true));
-    if cmd.confirm || deletes || wants_auto_publish(&args) {
+    let resumes = name == "automation.set" && args.get("paused") != Some(&json!(true));
+    if cmd.confirm || deletes || resumes || wants_auto_publish(&args) {
         let summary = summarize(ctx, &name, &args)?;
         return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
     }

@@ -177,6 +177,14 @@ TikTok's API cannot add a trending sound to a video. With `mode: "draft"` (in `s
 - A slot is not marked `missed` while it has a running or complete attempt, or is still owed an automatic retry. Otherwise a ready slot with no attempt (or only failed ones) still becomes `missed` after the 5 min grace (one whose failure offers no retry stays `ready` for the owner), and a missed slot never publishes.
 - Past the grace the slot is missed, not posted: nothing goes out out of schedule.
 
+### Pausing automatic publishing
+
+`automation.get` returns `{"paused": bool}`; `automation.set {"paused": bool}` sets it and returns the same. Both are global (they refuse `workspace`), and the switch survives restarts. While paused no automatic publish or automatic retry starts; rendering and manual `slot.publish` work as before. A slot with consent whose time passes during the pause is `missed` at that moment (on `automation.set {"paused": false}` at the latest), with the reason `Automatic publishing was paused at its time; …`, so resuming never sends it late; reschedule it to send it. The chat agent pauses at once, while resuming only prepares a confirmation card.
+
+### The day-before warning
+
+Once per slot, within 24 hours before an automatic post, the service sends a desktop notification when the post cannot go out: the account is not linked, its app keys are not saved, or the rendered file is gone.
+
 ## Calendar overview
 
 `slots.overview {from?, to?}` (unix s, `to` exclusive) returns `{"slots":[...]}` ordered by `at`; each item: `id, account, at, local_hour, title, state, reason, output, output_exists, variant_id, variant_title, template_name, auto_publish, publish, metrics`. `variant_*`, `template_name` are `null` for a slot not made from a variant; `auto_publish` is the stored object or `null`; `publish` is `{status, error, retry, privacy, mode}` of the latest attempt, or `null`; `metrics` is the latest numbers of its post (see Metrics) or `null`.
@@ -374,7 +382,7 @@ Irreversible actions are never run by the chat agent on its own word. When the a
 
 Both exist only on the client socket: `agent.confirm` and `agent.cancel` are on the agent's deny list, so no model can approve its own action. An id that is unknown, belongs to another workspace, has expired (`That confirmation expired.`) or was already decided (`That action was already confirmed.` / `cancelled.`) is refused, so an action runs at most once. A daemon restart forgets pending actions (they read as unknown/expired).
 
-Actions that wait: `publish.photos`, `slot.publish`, `slot.set_auto_publish`, any command given a non-empty `auto_publish`, `variant.unschedule`, `slot.cancel`, `slot.mark_published`, `campaign.remove`, `experiment.cancel`, `library.empty_trash`, `storage.cleanup` with `dry_run: false`, `account.remove`, `account.update`, `account.set_oauth`, `account.clear_oauth`, `account.link_start`, `account.link_finish`, `account.unlink`, `workspace.link_account`, `workspace.unlink_account`, `models.set`, `models.test`. Everything else (photos, templates, folders, delete to trash, restore) runs without intervention. The dedicated tools `schedule`, `create_campaign` and `create_experiment` refuse `auto_publish` and point to `pusher` (`variant.schedule`, `campaign.create`, `experiment.create`), where it waits for the owner.
+Actions that wait: `publish.photos`, `slot.publish`, `slot.set_auto_publish`, any command given a non-empty `auto_publish`, `variant.unschedule`, `slot.cancel`, `slot.mark_published`, `campaign.remove`, `experiment.cancel`, `library.empty_trash`, `storage.cleanup` with `dry_run: false`, `automation.set` with `paused: false`, `account.remove`, `account.update`, `account.set_oauth`, `account.clear_oauth`, `account.link_start`, `account.link_finish`, `account.unlink`, `workspace.link_account`, `workspace.unlink_account`, `models.set`, `models.test`. Everything else (photos, templates, folders, delete to trash, restore) runs without intervention. The dedicated tools `schedule`, `create_campaign` and `create_experiment` refuse `auto_publish` and point to `pusher` (`variant.schedule`, `campaign.create`, `experiment.create`), where it waits for the owner.
 
 ## The chat agent's tools
 

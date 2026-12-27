@@ -196,6 +196,15 @@ fn has_scope(scopes: Option<&str>, want: &str) -> bool {
     scopes.is_some_and(|s| s.split(',').any(|x| x == want))
 }
 
+fn has_keys(config: &Value) -> bool {
+    has_text(config, "client_key") && has_text(config, "client_secret")
+}
+
+/// Whether the account's app keys are saved.
+pub(crate) fn keys_saved(id: i64) -> bool {
+    oauth_config(id).is_some_and(|c| has_keys(&c))
+}
+
 /// Whether the account can report per-post numbers.
 pub fn can_measure(a: &Account) -> bool {
     has_scope(a.scopes.as_deref(), of(&a.network).measure_scope())
@@ -206,7 +215,7 @@ pub fn can_measure(a: &Account) -> bool {
 pub fn readiness(a: &Account) -> Value {
     let n = of(&a.network);
     let config = oauth_config(a.id).unwrap_or(Value::Null);
-    let keys = has_text(&config, "client_key") && has_text(&config, "client_secret");
+    let keys = has_keys(&config);
     let mut missing: Vec<(&str, String)> = Vec::new();
     if !keys {
         missing.push(("keys", n.keys_hint().to_owned()));

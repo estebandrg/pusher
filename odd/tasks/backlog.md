@@ -33,6 +33,6 @@ S12 One switch pauses every automatic publish (and retry) until resumed, survive
 S13 The day before an automatic post the owner is told once when it cannot go out: account not linked, keys missing, or the rendered file gone.
 S14 `pusherd restore <backup>` restores a database copy while the service is stopped, keeping the current database aside first; it refuses while the service runs or the file is not a Pusher database.
 S15 `pusherd autostart enable|disable|status` manages a systemd user unit for the service, so scheduled posts go out after a reboot; nothing is enabled without that command.
-T9 S12 S13 S14 S15 worker (daemon)
-T10 S12(app) worker
+T9 S12 S13 S14 S15 worker done (restore also pauses automatic publishing)
+T10 S12(app) worker done
 L4 Batch 3 defined by the agent under L1.

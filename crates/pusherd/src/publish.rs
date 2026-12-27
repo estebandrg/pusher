@@ -159,7 +159,14 @@ fn start_by(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMode, aut
     }
     net.validate_publish(&opts)?;
     net.check_publish(&account)?;
-    let id = lock(store).begin_publish_by(slot_id, account.id, &opts.privacy_level, &opts.caption, mode.as_str(), auto, now)?;
+    let id = {
+        let mut s = lock(store);
+        // Checked under the same lock that records the attempt: a pause holds at once.
+        if auto && s.paused_since().map_err(|e| e.to_string())?.is_some() {
+            return Err("Automatic publishing is paused.".into());
+        }
+        s.begin_publish_by(slot_id, account.id, &opts.privacy_level, &opts.caption, mode.as_str(), auto, now)?
+    };
     let job = crate::net::PublishJob { store: store.clone(), id, slot_id, account_id: account.id, file: slot.output.clone(), title: slot.title.clone(), opts, mode };
     std::thread::spawn(move || net.run_publish(job));
     Ok(id)

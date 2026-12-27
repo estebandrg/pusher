@@ -14,11 +14,19 @@ After a crash, the next owner replaces a refused socket, requeues interrupted re
 
 The service copies `pusher.db` into `backups/` inside the data directory once a day, and before a newer build opens it. The newest seven are kept. A failed copy is logged and does not stop the service. Copies hold the calendar, templates, variants and history, not account tokens, keys or media.
 
-To go back to a copy: close Pusher, stop `pusherd`, move `pusher.db`, `pusher.db-wal` and `pusher.db-shm` aside, then copy the chosen `backups/pusher-<UTC time>.db` to `pusher.db` and start again. Posts published after the copy are not in it: check the accounts before running missed posts.
+To go back to a copy: close Pusher, stop `pusherd`, run `pusherd restore <data dir>/backups/pusher-<UTC time>.db` and start again. It refuses while the service runs (its directory lock or socket) and when the file is not a Pusher database (SQLite with Pusher's tables, passing a quick check). The current `pusher.db` with its `-wal`, `-shm` and journal files is moved together into `replaced-<UTC time>/` inside the data directory; that folder is never pruned, and its `pusher.db` can be restored the same way. The copy itself is left as it is. Exit status: 0 restored, 1 refused or failed, 2 wrong arguments.
+
+Posts published after the copy are not in it and look unsent, so the restored database has automatic publishing paused. Check the accounts, then resume it in Calendar.
+
+## Start with the session
+
+`pusherd autostart enable` writes `$XDG_CONFIG_HOME/systemd/user/pusherd.service` (default `~/.config/...`), pointing to the program that was run, and runs `systemctl --user daemon-reload` and `enable`. The unit keeps the data directory, `PATH`, `PUSHER_HF_CLI` and `PUSHER_NOTIFICATIONS` of that shell: run it again after moving the program or changing them. It does not start a service now. A user unit starts at login; to have scheduled posts go out after a reboot with nobody logged in, also run `loginctl enable-linger`.
+
+`pusherd autostart status` prints what systemd says and exits 0 only when the service is enabled. `pusherd autostart disable` disables and removes the unit; a running service keeps running. A unit file Pusher did not write is never overwritten or removed. Nothing is enabled without `enable`.
 
 ## Desktop notifications
 
-`pusherd` uses `notify-send` to report a post that was published, was not published, was missed or waits as a draft in TikTok, also with the window closed. It also says once when an account needs to be linked again, when an active campaign has no approved variant left, when an experiment finishes (with its verdict) and when less than 2 GB is free on the data directory's disk; these are looked at every minute, what was said is remembered across restarts, and a condition that ends and comes back is said again. Once every seven days it also says how many posts were published in those days and their last measured views (nothing when there were none); the first week starts counting when this version first runs. Set `PUSHER_NOTIFICATIONS=0` in its environment to turn this off. Without `notify-send` nothing is shown.
+The day before an automatic post it says once when it cannot go out (account not linked, app keys missing or rendered file gone). `pusherd` uses `notify-send` to report a post that was published, was not published, was missed or waits as a draft in TikTok, also with the window closed. It also says once when an account needs to be linked again, when an active campaign has no approved variant left, when an experiment finishes (with its verdict) and when less than 2 GB is free on the data directory's disk; these are looked at every minute, what was said is remembered across restarts, and a condition that ends and comes back is said again. Once every seven days it also says how many posts were published in those days and their last measured views (nothing when there were none); the first week starts counting when this version first runs. Set `PUSHER_NOTIFICATIONS=0` in its environment to turn this off. Without `notify-send` nothing is shown.
 
 ## Check this installation
 

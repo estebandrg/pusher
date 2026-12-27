@@ -10,6 +10,7 @@ use std::path::Path;
 
 mod accounts;
 mod ai;
+mod automation;
 mod campaigns;
 mod experiments;
 mod metrics;
@@ -111,6 +112,7 @@ impl Store {
         campaigns::migrate(&conn)?;
         conn.execute_batch(experiments::SCHEMA)?;
         conn.execute_batch(notices::SCHEMA)?;
+        conn.execute_batch(automation::SCHEMA)?;
         Ok(Self { conn })
     }
 

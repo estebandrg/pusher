@@ -190,6 +190,13 @@ pub fn handle(store: &Mutex<Store>, line: &str) -> String {
     }
 }
 
+/// The lock that makes one process the owner of a data directory, held while the file lives.
+pub fn lock_data(dir: &Path) -> io::Result<std::fs::File> {
+    let directory = std::fs::File::open(dir)?;
+    directory.try_lock()?;
+    Ok(directory)
+}
+
 /// Binds the socket. Fails with `AddrInUse` if another daemon answers on it;
 /// a stale socket file left by a dead process is replaced.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
