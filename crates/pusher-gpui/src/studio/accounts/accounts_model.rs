@@ -70,6 +70,11 @@ pub fn add_body(handle: &str, network: &str, note: &str, hue: i64) -> Value {
     json!({ "handle": handle.trim(), "network": network, "note": note, "hue": hue })
 }
 
+/// `account.update` overwrites both fields, so both always go.
+pub fn update_body(id: i64, note: &str, hue: i64) -> Value {
+    json!({ "id": id, "note": note, "hue": hue })
+}
+
 /// The action that fixes one `missing` item.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fix {
@@ -290,6 +295,12 @@ mod tests {
         assert!(validate_add("@clips", "instagram").is_ok());
         assert_eq!(validate_add("  ", "youtube").unwrap_err(), "Enter the youtube channel handle.");
         assert!(validate_add("@x", "myspace").unwrap_err().contains("Unknown network"));
+    }
+
+    #[test]
+    fn editing_sends_both_note_and_colour_because_the_daemon_overwrites_both() {
+        assert_eq!(update_body(4, "Main channel", 3), json!({"id": 4, "note": "Main channel", "hue": 3}));
+        assert_eq!(update_body(4, "", 0), json!({"id": 4, "note": "", "hue": 0}), "an emptied note is sent, not left out");
     }
 
     #[test]

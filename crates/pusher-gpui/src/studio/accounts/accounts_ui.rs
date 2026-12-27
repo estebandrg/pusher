@@ -17,6 +17,8 @@ pub(super) enum AccField {
     PublicBase,
     PublicPort,
     Paste,
+    /// The note of the account being edited, apart from the add form's.
+    EditNote,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,9 @@ pub(super) struct AccountsUi {
     limits_open: HashSet<i64>,
     /// The account whose deletion waits for a second press.
     deleting: Option<i64>,
+    /// The account being edited and its chosen colour; its note is in `edit_note`.
+    editing: Option<(i64, i64)>,
+    edit_note: String,
     focus: HashMap<AccField, FocusHandle>,
 }
 
@@ -49,6 +54,7 @@ impl AccountsUi {
             AccField::PublicBase => &mut self.public_base,
             AccField::PublicPort => &mut self.public_port,
             AccField::Paste => &mut self.paste,
+            AccField::EditNote => &mut self.edit_note,
         }
     }
 
@@ -61,6 +67,7 @@ fn max_len(f: AccField) -> usize {
     match f {
         AccField::PublicPort => 5,
         AccField::Redirect | AccField::PublicBase => 300,
+        AccField::EditNote => 500,
         AccField::Paste => 2000,
     }
 }
@@ -80,7 +87,7 @@ impl PusherApp {
     /// Create the page's state on first use and ask the daemon for its networks (once; retried later if it failed).
     pub(super) fn accounts_ui_init(&self, cx: &mut Context<Self>) {
         if !cx.has_global::<AccountsUi>() {
-            let focus = [AccField::Redirect, AccField::PublicBase, AccField::PublicPort, AccField::Paste].into_iter().map(|f| (f, cx.focus_handle().tab_stop(true))).collect();
+            let focus = [AccField::Redirect, AccField::PublicBase, AccField::PublicPort, AccField::Paste, AccField::EditNote].into_iter().map(|f| (f, cx.focus_handle().tab_stop(true))).collect();
             cx.set_global(AccountsUi {
                 networks: vec![],
                 loading: false,
@@ -94,6 +101,8 @@ impl PusherApp {
                 card_error: HashMap::new(),
                 limits_open: HashSet::new(),
                 deleting: None,
+                editing: None,
+                edit_note: String::new(),
                 focus,
             });
         }
@@ -172,6 +181,12 @@ impl PusherApp {
                             None => (Tone::Good, format!("{what}: done.")),
                         });
                         after(app);
+                        if name == "account.update" {
+                            let u = cx.global_mut::<AccountsUi>();
+                            if u.editing.map(|e| e.0) == card {
+                                u.editing = None;
+                            }
+                        }
                         app.studio_reload(cx);
                         app.refresh_metrics(cx);
                     }
@@ -211,6 +226,7 @@ impl PusherApp {
                         app.studio.acc_handle.clear();
                         app.studio.acc_note.clear();
                         app.studio.acc_selected = v["id"].as_i64();
+                        cx.global_mut::<AccountsUi>().editing = None;
                         app.studio_reload(cx);
                         app.refresh_metrics(cx);
                     }
@@ -225,19 +241,12 @@ impl PusherApp {
         cx.notify();
     }
 
-    pub(super) fn account_form(&self, cx: &mut Context<Self>) -> Div {
-        let s = &self.studio;
-        let u = cx.global::<AccountsUi>().clone();
-        let network = u.form_network;
-        let label = network_name(network);
-        let hue = hue_of(s.acc_hue);
-        let handle = s.acc_handle.trim();
-        let preview = if handle.is_empty() { handle_placeholder(network) } else { handle };
-        let swatches = ["Rose", "Lilac", "Peach", "Mint", "Sky", "Coral"]
+    fn hue_swatches(&self, prefix: &'static str, chosen: i64, pick: fn(&mut Self, i64, &mut Context<Self>), cx: &mut Context<Self>) -> Vec<gpui::Stateful<Div>> {
+        ["Rose", "Lilac", "Peach", "Mint", "Sky", "Coral"]
             .into_iter().enumerate().map(|(index, name)| {
                 let i = index as i64;
-                let selected = s.acc_hue == i;
-                div().id(SharedString::from(format!("acc-hue-{i}")))
+                let selected = chosen == i;
+                div().id(SharedString::from(format!("{prefix}-{i}")))
                     .aria_label(name).tab_index(0).cursor_pointer()
                     .size(px(30.0)).rounded_full().p(px(3.0))
                     .border_1().border_color(hex_a(hue_of(i), if selected { 255 } else { 0 }))
@@ -247,10 +256,21 @@ impl PusherApp {
                         .flex().items_center().justify_center()
                         .children(selected.then(|| ui::icon("check", 14.0, rgb(tokens::BG)))))
                     .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                        app.studio.acc_hue = i;
+                        pick(app, i, cx);
                         cx.notify();
                     }))
-            }).collect::<Vec<_>>();
+            }).collect()
+    }
+
+    pub(super) fn account_form(&self, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let u = cx.global::<AccountsUi>().clone();
+        let network = u.form_network;
+        let label = network_name(network);
+        let hue = hue_of(s.acc_hue);
+        let handle = s.acc_handle.trim();
+        let preview = if handle.is_empty() { handle_placeholder(network) } else { handle };
+        let swatches = self.hue_swatches("acc-hue", s.acc_hue, |app, i, _| app.studio.acc_hue = i, cx);
         let picker = NETWORK_IDS.map(|id| {
             social::picker(network_name(id), id == network).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 let u = cx.global_mut::<AccountsUi>();
@@ -453,7 +473,9 @@ impl PusherApp {
                 app.studio.acc_selected = if app.studio.acc_selected == Some(id) { None } else { Some(id) };
                 app.studio.acc_key.clear();
                 app.studio.acc_secret.clear();
-                cx.global_mut::<AccountsUi>().card_error.remove(&id);
+                let u = cx.global_mut::<AccountsUi>();
+                u.card_error.remove(&id);
+                u.editing = None;
                 cx.notify();
             }))
             .child(channel_avatar(&a.handle, hue, a.platform().0))
@@ -576,9 +598,38 @@ impl PusherApp {
             let (net_for_link, unlink_first) = (a.network.clone(), plan.unlink_first);
             let limits_open = u.limits_open.contains(&id);
             let limits = if plan.limits.is_empty() { info.map(|n| n.limits.clone()).unwrap_or_default() } else { plan.limits.clone() };
+            let edit_form = u.editing.filter(|e| e.0 == id).map(|(_, chosen)| {
+                let swatches = self.hue_swatches("acc-edit-hue", chosen, |_, i, cx| {
+                    if let Some(e) = cx.global_mut::<AccountsUi>().editing.as_mut() { e.1 = i; }
+                }, cx);
+                div().flex().flex_col().gap(px(8.0))
+                    .child(self.acc_input(AccField::EditNote, SharedString::from(format!("acc-edit-note-{id}")), "Note (optional)", &u.edit_note, "What this account is for", false, u.focus[&AccField::EditNote].clone(), cx))
+                    .child(div().flex().flex_wrap().items_center().gap_2().child(caption("Calendar color")).children(swatches))
+                    .child(div().flex().flex_wrap().gap(px(8.0))
+                        .child(button(SharedString::from(format!("acc-edit-save-{id}")), "Save", true).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                            let u = cx.global::<AccountsUi>();
+                            let Some((_, hue)) = u.editing.filter(|e| e.0 == id) else { return };
+                            let body = update_body(id, &u.edit_note, hue);
+                            app.acc_run("account.update", body, "Save account", Some(id), |_| {}, cx);
+                        })))
+                        .child(button(SharedString::from(format!("acc-edit-cancel-{id}")), "Cancel", false).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.global_mut::<AccountsUi>().editing = None;
+                            cx.notify();
+                        }))))
+            });
+            let edit_button = edit_form.is_none().then(|| {
+                let (note, hue) = (a.note.clone(), a.hue);
+                button(SharedString::from(format!("acc-edit-{id}")), "Edit", false).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    let u = cx.global_mut::<AccountsUi>();
+                    u.editing = Some((id, hue.rem_euclid(6)));
+                    u.edit_note = note.clone();
+                    cx.notify();
+                }))
+            });
             div().flex().flex_col().gap(px(10.0)).mt(px(6.0)).pt(px(10.0)).border_t_1().border_color(hex_a(tokens::TEXT, 0x18))
                 .children(a.link_error.clone().map(|e| note(Tone::Bad, &e)))
                 .children(u.card_error.get(&id).map(|e| note(Tone::Bad, e)))
+                .children(edit_form)
                 .child(readiness)
                 .children(keys_form)
                 .children(public_address)
@@ -596,6 +647,7 @@ impl PusherApp {
                     .children(linked.then(|| button(SharedString::from(format!("acc-unlink-{id}")), format!("Disconnect {net} globally"), false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         app.acc_run("account.unlink", json!({ "id": id }), "Unlink", Some(id), |_| {}, cx);
                     }))))
+                    .children(edit_button)
                     .child(div().flex_1())
                     .child(button(SharedString::from(format!("acc-del-{id}")), if confirming { "Click again to remove" } else { "Remove from workspace" }, false).on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                         if app.studio.acc_confirm == Some(id) {
