@@ -152,18 +152,22 @@ fn wanted((workspace, id): (i64, i64), current: i64, open: Option<i64>) -> bool 
 #[derive(Default)]
 pub(crate) struct Board {
     list: Vec<Experiment>,
-    message: Option<(bool, String)>,
+    pub(super) message: Option<(bool, String)>,
     /// The experiment whose cancellation waits for a second press.
     cancelling: Option<i64>,
     /// The experiment whose results are shown, and what `experiment.get` said.
     open: Option<(i64, Option<Result<Detail, String>>)>,
-    busy: bool,
+    pub(super) busy: bool,
+    pub(super) form: Option<super::experiment_form_view::Open>,
+    /// Forms opened so far, to tell a late answer from the current form's.
+    pub(super) forms: u64,
 }
 
 impl PusherApp {
     pub(crate) fn load_experiments(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let workspace = client.workspace;
+        self.experiments.form.take_if(|o| o.form.workspace() != workspace);
         cx.spawn(async move |this, cx| {
             let reply = cx.background_executor().spawn(async move { client.call("experiment.list", &json!({}), TIMEOUT) }).await;
             let _ = this.update(cx, |app, cx| {
@@ -221,11 +225,8 @@ impl PusherApp {
         cx.notify();
     }
 
-    pub(crate) fn experiments_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn experiments_card(&self, cx: &mut Context<Self>) -> Div {
         let board = &self.experiments;
-        if board.list.is_empty() {
-            return None;
-        }
         let quiet = |text: String| div().text_size(px(12.)).text_color(muted(0.7)).child(text);
         let rows = board.list.iter().map(|e| {
             let id = e.id;
@@ -285,12 +286,13 @@ impl PusherApp {
                     Some(Ok(d)) => results_view(d),
                 }))
         });
-        Some(ui::glass_card().flex().flex_col().gap_3().p_3()
+        ui::glass_card().flex().flex_col().gap_3().p_3()
             .child(ui::section_header("activity", "Experiments", ""))
             .children(board.message.as_ref().map(|(good, text)| {
                 div().text_size(px(12.)).text_color(rgb(if *good { tokens::MINT } else { tokens::PEACH })).child(text.clone())
             }))
-            .children(rows))
+            .children(rows)
+            .child(self.experiment_form_view(cx))
     }
 }
 
