@@ -80,7 +80,7 @@ fn ranked(data: &Value) -> Vec<&Value> {
     sorted
 }
 
-fn visibility(state: &str) -> &'static str {
+pub(crate) fn visibility(state: &str) -> &'static str {
     match state {
         "private" => "Private post: TikTok gives no numbers for it",
         "pending" => "Waiting for TikTok to make it public",
