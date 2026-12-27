@@ -74,7 +74,7 @@ CREATE INDEX IF NOT EXISTS slots_at ON slots(at, id);
 /// attempt was made, so it happens once.
 fn migrate_slots(conn: &Connection) -> rusqlite::Result<()> {
     let have: Vec<String> = conn.prepare("PRAGMA table_info(slots)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
-    for (name, ty) in [("auto_publish", "TEXT"), ("auto_tried_at", "INTEGER")] {
+    for (name, ty) in [("auto_publish", "TEXT"), ("auto_tried_at", "INTEGER"), ("auto_retries", "INTEGER NOT NULL DEFAULT 0")] {
         if !have.iter().any(|c| c == name) {
             conn.execute(&format!("ALTER TABLE slots ADD COLUMN {name} {ty}"), [])?;
         }
@@ -298,7 +298,7 @@ impl Store {
         // A missed or failed slot goes back to planned so the scheduler can pick it up.
         self.conn
             .execute(
-                "UPDATE slots SET at = ?2, local_hour = ?3, state = 'planned', reason = NULL, job_id = NULL, auto_tried_at = NULL WHERE id = ?1",
+                "UPDATE slots SET at = ?2, local_hour = ?3, state = 'planned', reason = NULL, job_id = NULL, auto_tried_at = NULL, auto_retries = 0 WHERE id = ?1",
                 params![id, at, local_hour],
             )
             .map(|_| ())
@@ -323,7 +323,7 @@ impl Store {
         }
         let text = auto.map(|v| v.to_string());
         self.conn
-            .execute("UPDATE slots SET auto_publish = ?2, auto_tried_at = NULL WHERE id = ?1", params![id, text])
+            .execute("UPDATE slots SET auto_publish = ?2, auto_tried_at = NULL, auto_retries = 0 WHERE id = ?1", params![id, text])
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -339,6 +339,35 @@ impl Store {
     /// Record that the automatic attempt was made (and why it could not start, if so).
     pub fn mark_auto_tried(&self, id: i64, now: i64, failure: Option<&str>) -> rusqlite::Result<()> {
         self.conn.execute("UPDATE slots SET auto_tried_at = ?2, reason = COALESCE(?3, reason) WHERE id = ?1", params![id, now, failure])?;
+        Ok(())
+    }
+
+    /// Files that templates, variants and unfinished renders name.
+    pub fn files_in_use(&self) -> rusqlite::Result<Vec<std::path::PathBuf>> {
+        let mut out = Vec::new();
+        for sql in ["SELECT media FROM templates", "SELECT json_extract(brief, '$.media') FROM variants"] {
+            let mut stmt = self.conn.prepare(sql)?;
+            for row in stmt.query_map([], |r| r.get::<_, Option<String>>(0))? {
+                out.extend(row?.and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()).unwrap_or_default().into_iter().map(Into::into));
+            }
+        }
+        let mut stmt = self.conn.prepare("SELECT output FROM jobs WHERE state IN ('queued','rendering')")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            out.push(row?.into());
+        }
+        Ok(out)
+    }
+
+    /// `(retries already made, when the last automatic attempt was started)`; `None` before the first.
+    pub fn auto_retry_state(&self, id: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+        self.conn
+            .query_row("SELECT auto_retries, auto_tried_at FROM slots WHERE id = ?1 AND auto_tried_at IS NOT NULL", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    }
+
+    /// Counted before the retry starts, so a crash or a refused start can never repeat it for free.
+    pub fn count_auto_retry(&self, id: i64, now: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE slots SET auto_retries = auto_retries + 1, auto_tried_at = ?2 WHERE id = ?1", params![id, now])?;
         Ok(())
     }
 

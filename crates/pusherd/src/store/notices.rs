@@ -1,7 +1,7 @@
 //! What the owner has already been told, so it is said once.
 
 use super::Store;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS notices (
@@ -18,6 +18,11 @@ impl Store {
 
     pub fn has_notice(&self, key: &str) -> rusqlite::Result<bool> {
         self.conn.query_row("SELECT EXISTS(SELECT 1 FROM notices WHERE key = ?1)", [key], |r| r.get(0))
+    }
+
+    /// When a notice was recorded.
+    pub fn notice_time(&self, key: &str) -> rusqlite::Result<Option<i64>> {
+        self.conn.query_row("SELECT told_at FROM notices WHERE key = ?1", [key], |r| r.get(0)).optional()
     }
 
     /// The condition is over: the next time it happens it is told again.

@@ -85,9 +85,10 @@ fn slot_command(store: &Mutex<Store>, name: &str, body: &str) -> Result<Value, S
     match name {
         "slot.add" | "rules.check" => {
             let candidate = new_slot(obj)?;
-            store.linked_account_by_handle(ws, &candidate.account)?;
+            let account = store.linked_account_by_handle(ws, &candidate.account)?;
             let existing = store.list_slots().map_err(|e| e.to_string())?;
             slots::check_rules(&RULES, &existing, &candidate).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
+            crate::repeat::refuse(&store, account.id, &candidate.project_dir, Some(&candidate.output), None)?;
             if name == "rules.check" {
                 return Ok(json!({"accepted": true}));
             }
@@ -126,8 +127,14 @@ fn slot_command(store: &Mutex<Store>, name: &str, body: &str) -> Result<Value, S
             // The rule applies to the new time too, against the other slots.
             let current = store.get_slot(id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
             let others: Vec<Slot> = store.list_slots().map_err(|e| e.to_string())?.into_iter().filter(|s| s.id != id).collect();
-            let candidate = NewSlot { at, local_hour: hour, account: current.account, title: current.title, project_dir: current.project_dir, output: current.output };
+            let candidate = NewSlot { at, local_hour: hour, account: current.account.clone(), title: current.title.clone(), project_dir: current.project_dir.clone(), output: current.output.clone() };
             slots::check_rules(&RULES, &others, &candidate).map_err(|v| format!("rule {}: {}", v.rule.name(), v.message))?;
+            // Bringing back a post that did not happen must not double one scheduled since.
+            if matches!(current.state, SlotState::Missed | SlotState::Failed)
+                && let Some(account) = store.account_for_slot(id, &candidate.account)?
+            {
+                crate::repeat::refuse(&store, account.id, &candidate.project_dir, Some(&candidate.output), Some(id))?;
+            }
             store.reschedule_slot(id, at, hour).map(|()| json!({}))
         }
         _ => Err("unknown command".into()),
@@ -353,7 +360,7 @@ mod tests {
     }
 
     fn add(at: i64, hour: u8) -> Value {
-        json!({"account": "@a", "at": at, "local_hour": hour, "title": "Night cut", "project_dir": "/my projects/a b", "output": "/my out/a b.mp4"})
+        json!({"account": "@a", "at": at, "local_hour": hour, "title": "Night cut", "project_dir": "/my projects/a b", "output": format!("/my out/a b {at}.mp4")})
     }
 
     #[test]
@@ -380,7 +387,7 @@ mod tests {
         // Key order is not part of the protocol (another crate may enable serde_json's
         // preserve_order), so compare the document, not its text.
         let plain: Value = serde_json::from_str(handle(&s, "slot.list").strip_prefix("ok ").unwrap()).unwrap();
-        assert_eq!(plain["slots"][0]["output"], "/my out/a b.mp4");
+        assert_eq!(plain["slots"][0]["output"], "/my out/a b 1000.mp4");
         assert_eq!(plain["slots"][0]["job_id"], Value::Null);
         // A window filter.
         let none = cmd(&s, "slot.list", json!({"from": 2000}));
@@ -434,6 +441,50 @@ mod tests {
         assert_eq!(cmd(&s, "slot.cancel", json!({"id": 1})), "ok {}");
         assert!(cmd(&s, "slot.reschedule", json!({"id": 1, "at": 1, "local_hour": 1})).contains("cancelled slot cannot be rescheduled"));
         assert!(cmd(&s, "slot.cancel", json!({"id": 1})).starts_with("error: "));
+    }
+
+    #[test]
+    fn s10_the_same_video_is_not_scheduled_twice_on_one_account() {
+        let s = store();
+        let other = {
+            let st = lock(&s);
+            let b = st.add_account("@b", "", 0, 1).unwrap();
+            st.link_account(DEFAULT_WORKSPACE, b).unwrap();
+            b
+        };
+        assert!(other > 0);
+        let dir = std::env::temp_dir().join(format!("pusher-same-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, copy, different) = (dir.join("one.mp4"), dir.join("copy.mp4"), dir.join("different.mp4"));
+        std::fs::write(&one, b"video").unwrap();
+        std::fs::write(&copy, b"video").unwrap();
+        std::fs::write(&different, b"vidEo").unwrap();
+        let body = |account: &str, at: i64, output: &Path| json!({"account": account, "at": at, "local_hour": at / 3600 % 24, "title": "t", "project_dir": "/p", "output": output});
+        // 2100-01-01, at different hours.
+        let at = 4_102_444_800i64;
+        assert_eq!(cmd(&s, "slot.add", body("@a", at + 3600, &one)), "ok {\"id\":1}");
+        let when = jiff::Timestamp::from_second(at + 3600).unwrap().to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string();
+        for (name, output) in [("slot.add", &one), ("slot.add", &copy), ("rules.check", &copy)] {
+            assert_eq!(cmd(&s, name, body("@a", at + 7200, output)), format!("error: This video is already scheduled on @a for {when}."));
+        }
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
+        assert!(cmd(&s, "slot.add", body("@b", at + 7200, &one)).starts_with("ok "), "another account may post it");
+        assert!(cmd(&s, "slot.add", body("@a", at + 7200, &different)).starts_with("ok "));
+        // It went out: said as such.
+        for to in [SlotState::Creating, SlotState::Ready, SlotState::Published] {
+            lock(&s).transition_slot(1, to, None).unwrap();
+        }
+        assert_eq!(cmd(&s, "slot.add", body("@a", at + 10_800, &one)), format!("error: This video already went out on @a on {when}."));
+        // A slot that never went out does not block, and cannot come back once the video is scheduled again.
+        let spare = dir.join("spare.mp4");
+        std::fs::write(&spare, b"spare").unwrap();
+        cmd(&s, "slot.add", body("@a", at + 14_400, &spare));
+        lock(&s).transition_slot(4, SlotState::Missed, None).unwrap();
+        assert!(cmd(&s, "slot.add", body("@a", at + 18_000, &spare)).starts_with("ok "));
+        let back = cmd(&s, "slot.reschedule", json!({"id": 4, "at": at + 21_600, "local_hour": 6}));
+        assert!(back.starts_with("error: This video is already scheduled on @a for "), "{back}");
+        assert_eq!(lock(&s).get_slot(4).unwrap().unwrap().state, SlotState::Missed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

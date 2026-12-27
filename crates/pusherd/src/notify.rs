@@ -93,6 +93,11 @@ pub fn experiment_finished(verdict: &str) {
     send(false, "Experiment finished", verdict.to_owned());
 }
 
+pub fn week(posts: i64, views: i64) {
+    let s = |n: i64| if n == 1 { "" } else { "s" };
+    send(false, "Your week in Pusher", format!("{posts} post{} published in the last 7 days, {views} view{}.", s(posts), s(views)));
+}
+
 pub fn disk_low(free: u64) {
     // Rounded down, so it never reads as the limit it is below.
     let tenths = free / 100_000_000;

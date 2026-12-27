@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const LOW_DISK: u64 = 2_000_000_000;
+const WEEK: i64 = 7 * 86_400;
 
 /// One look from the maintenance loop. `df` runs before the store is locked.
 pub fn run(store: &Shared, now: i64) {
@@ -54,6 +55,19 @@ pub fn check(store: &Shared, free: Option<u64>, now: i64) {
         && once(&st, "disk", Some(free < LOW_DISK), now)
     {
         crate::notify::disk_low(free);
+    }
+    weekly(&st, now);
+}
+
+/// Every seven days, what went out in them. The first look only starts the week.
+fn weekly(st: &Store, now: i64) {
+    let Ok(last) = st.notice_time("week") else { return };
+    if last.is_some_and(|t| t <= now && now - t < WEEK) {
+        return;
+    }
+    let Ok((posts, views)) = st.posted_between(now - WEEK, now) else { return };
+    if st.forget_notice("week").is_ok() && st.record_notice("week", now).unwrap_or(false) && last.is_some() && posts > 0 {
+        crate::notify::week(posts, views);
     }
 }
 
@@ -127,6 +141,54 @@ mod tests {
         check(&s, Some(5_000_000_000), 6);
         check(&s, Some(1_000_000_000), 7);
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn s9_the_week_is_summed_up_once_every_seven_days_across_restarts() {
+        use pusher_core::slots::{NewSlot, SlotState};
+        const DAY: i64 = 86_400;
+        let path = std::env::temp_dir().join(format!("pusher-digest-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let open = || -> Shared { Arc::new(Mutex::new(Store::open(&path).unwrap())) };
+        let count = |part: &str| told("Your week in Pusher", part);
+        let start = 1_000 * DAY;
+        let s = open();
+        let account = lock(&s).add_account("@week", "", 0, 1).unwrap();
+        lock(&s).set_auth_state(account, "linked").unwrap();
+        let post = |s: &Shared, at: i64, views: i64| {
+            let st = &mut *lock(s);
+            let id = st.add_slot(crate::store::DEFAULT_WORKSPACE, &NewSlot { account: "@week".into(), at, local_hour: 1, title: "t".into(), project_dir: "/p".into(), output: "/o.mp4".into() }).unwrap();
+            st.transition_slot(id, SlotState::Creating, None).unwrap();
+            st.transition_slot(id, SlotState::Ready, None).unwrap();
+            let p = st.begin_publish(id, account, "PUBLIC_TO_EVERYONE", "", at).unwrap();
+            st.set_publish(p, "complete", None, None, false, at).unwrap();
+            st.transition_slot(id, SlotState::Published, None).unwrap();
+            st.begin_post_tracking(p, at, at, &[900_000 + p]).unwrap();
+            st.add_video_snapshot(900_000 + p, at + 10, views - 1, 0, 0, 0).unwrap();
+            st.add_video_snapshot(900_000 + p, at + 20, views, 0, 0, 0).unwrap();
+        };
+        check(&s, None, start); // the week starts counting
+        check(&s, None, start + 7 * DAY);
+        assert_eq!(count(""), 0, "nothing was posted");
+        post(&s, start + 8 * DAY, 120);
+        post(&s, start + 13 * DAY, 30);
+        check(&s, None, start + 13 * DAY);
+        assert_eq!(count(""), 0, "not a week yet");
+        drop(s);
+        let s = open();
+        check(&s, None, start + 14 * DAY);
+        check(&s, None, start + 14 * DAY + 60);
+        assert_eq!(count("2 posts published in the last 7 days, 150 views."), 1);
+        drop(s);
+        let s = open();
+        check(&s, None, start + 15 * DAY);
+        assert_eq!(count(""), 1, "not repeated after a restart");
+        check(&s, None, start + 21 * DAY);
+        assert_eq!(count(""), 1, "a week with nothing published says nothing");
+        drop(s);
+        for suffix in ["db", "db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(suffix));
+        }
     }
 
     #[test]

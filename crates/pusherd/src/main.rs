@@ -30,6 +30,7 @@ mod planner;
 #[cfg(test)]
 mod probe_tests;
 mod publish;
+mod repeat;
 mod runner;
 mod scheduler;
 mod still;

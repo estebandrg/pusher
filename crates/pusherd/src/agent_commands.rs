@@ -137,6 +137,7 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     c("metrics.overview", Ws, NOW, false, "{since?: unix seconds}", "overview"),
     c("metrics.export", Ws, NOW, false, "{}: writes a CSV of this workspace's posts and their latest numbers into exports/ of the library", "{path, relative, rows}"),
     c("storage.summary", Global, NOW, false, "{}: disk bytes over all workspaces", "{renders, projects, library, trash, backups, total, unreadable}"),
+    c("storage.cleanup", Global, NOW, false, "{older_than_days: 7 or more, dry_run: true|false}: the rendered video files of posts published longer ago than that; with dry_run false they are deleted for good after the owner confirms", "{files, bytes}"),
     c("usage.summary", Global, NOW, false, "{since?}", "{rows}"),
     c("usage.daily", Global, NOW, false, "{since?, offset?}", "{rows}"),
     c("board.get", Ws, NOW, false, "{}", "{columns}"),
@@ -506,6 +507,7 @@ fn fields(name: &str) -> Option<&'static [&'static str]> {
         "account.set_oauth" => &["id", "client_key", "client_secret", "redirect_uri", "public_base_url", "public_port", "photo_base_url", "photo_port"],
         "workspace.link_account" | "workspace.unlink_account" => &["workspace", "account"],
         "models.set" => &["role", "provider", "model"],
+        "storage.cleanup" => &["older_than_days", "dry_run"],
         _ => return None,
     })
 }
@@ -566,6 +568,13 @@ fn summarize(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Re
                 _ => "Run local MusicGen (Meta weights are non-commercial)",
             };
             format!("{action} and save {}s: “{}”", req.seconds, req.prompt)
+        }
+        "storage.cleanup" => {
+            let mut dry = args.clone();
+            dry.insert("dry_run".into(), json!(true));
+            args.get("dry_run").and_then(Value::as_bool).ok_or("dry_run must be true or false")?;
+            let found = call_once(&ctx.store, &ctx.runner, name, &Value::Object(dry).to_string())?;
+            format!("Delete {} rendered video file(s) ({} bytes) of posts published more than {} days ago, for good", found["files"], found["bytes"], as_i64(args, "older_than_days")?)
         }
         "library.empty_trash" => {
             let (library, _) = crate::still::workspace_dirs(&ctx.store, ctx.ws)?;
@@ -774,7 +783,9 @@ pub(crate) fn run(ctx: &Ctx, step: i64, a: &Value) -> Out {
             args.insert("media".into(), json!(check_media(ctx, &list)?));
         }
     }
-    if cmd.confirm || wants_auto_publish(&args) {
+    // Only the count runs on its own.
+    let deletes = name == "storage.cleanup" && args.get("dry_run") != Some(&json!(true));
+    if cmd.confirm || deletes || wants_auto_publish(&args) {
         let summary = summarize(ctx, &name, &args)?;
         return prepare_pending(ctx, step, &name, Value::Object(args).to_string(), summary);
     }

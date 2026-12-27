@@ -18,7 +18,7 @@ To go back to a copy: close Pusher, stop `pusherd`, move `pusher.db`, `pusher.db
 
 ## Desktop notifications
 
-`pusherd` uses `notify-send` to report a post that was published, was not published, was missed or waits as a draft in TikTok, also with the window closed. It also says once when an account needs to be linked again, when an active campaign has no approved variant left, when an experiment finishes (with its verdict) and when less than 2 GB is free on the data directory's disk; these are looked at every minute, what was said is remembered across restarts, and a condition that ends and comes back is said again. Set `PUSHER_NOTIFICATIONS=0` in its environment to turn this off. Without `notify-send` nothing is shown.
+`pusherd` uses `notify-send` to report a post that was published, was not published, was missed or waits as a draft in TikTok, also with the window closed. It also says once when an account needs to be linked again, when an active campaign has no approved variant left, when an experiment finishes (with its verdict) and when less than 2 GB is free on the data directory's disk; these are looked at every minute, what was said is remembered across restarts, and a condition that ends and comes back is said again. Once every seven days it also says how many posts were published in those days and their last measured views (nothing when there were none); the first week starts counting when this version first runs. Set `PUSHER_NOTIFICATIONS=0` in its environment to turn this off. Without `notify-send` nothing is shown.
 
 ## Check this installation
 

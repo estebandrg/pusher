@@ -1,10 +1,10 @@
 //! Executes what `pusher_core::slots::plan_step` decides. The clock is an
 //! argument, so this is tested without sleeping.
 
-use crate::store::Store;
+use crate::store::{Owned, Store};
 use pusher_core::{
     JobState,
-    slots::{Action, MISSED_GRACE_SECS, SlotState, plan_step},
+    slots::{Action, MISSED_GRACE_SECS, Slot, SlotState, plan_step},
 };
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +15,29 @@ fn lock(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
 
 pub fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Automatic publishing is retried this many times, this far apart, this long after the slot's time.
+const MAX_RETRIES: i64 = 2;
+const RETRY_WAIT_SECS: i64 = 3 * 60;
+const RETRY_WINDOW_SECS: i64 = 3600;
+
+/// A consenting slot whose automatic attempt sent nothing and may still be repeated: its consent
+/// and the earliest time for the next try.
+fn pending_retry(store: &Store, slot: &Slot, now: i64) -> rusqlite::Result<Option<(serde_json::Value, i64)>> {
+    if slot.state != SlotState::Ready || now > slot.at + RETRY_WINDOW_SECS {
+        return Ok(None);
+    }
+    let Some(auto) = store.slot_auto_publish(slot.id)? else { return Ok(None) };
+    let Some((retries, tried_at)) = store.auto_retry_state(slot.id)? else { return Ok(None) };
+    let Some(failed_at) = store.unsent_auto_failure(slot.id)? else { return Ok(None) };
+    let linked = store.account_for_slot(slot.id, &slot.account).ok().flatten().filter(|a| a.auth_state == "linked").is_some_and(|a| {
+        store.list_workspaces().unwrap_or_default().iter().any(|w| store.owns(w.id, Owned::Slot, slot.id).unwrap_or(false) && store.is_linked(w.id, a.id).unwrap_or(false))
+    });
+    if retries >= MAX_RETRIES || !linked {
+        return Ok(None);
+    }
+    Ok(Some((auto, failed_at.max(tried_at) + RETRY_WAIT_SECS)))
 }
 
 /// What one pass did, for the log.
@@ -31,7 +54,7 @@ pub struct Pass {
 /// then the planner decides. Renders still go through the single worker, one
 /// at a time. A slot is posted here only when the owner opted in for that slot
 /// and its time has come; a missed slot is never rendered or posted, and one
-/// that is being posted (or already was) is not marked missed.
+/// that is being posted (or already was, or is owed a retry) is not marked missed.
 pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result<Pass> {
     let mut pass = Pass::default();
     let mut to_publish = Vec::new();
@@ -61,6 +84,10 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
                 if store.has_live_publish(id)? || store.latest_publish(id)?.is_some_and(|p| p.status == "failed" && !p.retry) {
                     continue;
                 }
+                // Still owed an automatic retry: not missed yet.
+                if let Some(slot) = store.get_slot(id)? && pending_retry(&store, &slot, now)?.is_some() {
+                    continue;
+                }
                 let why = "Its time passed before it went out; nothing was published out of schedule.";
                 if store.transition_slot(id, SlotState::Missed, Some(why)).is_ok() {
                     pass.missed += 1;
@@ -83,12 +110,20 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
         store.mark_auto_tried(slot.id, now, None)?; // once, whatever happens next
         to_publish.push((slot.id, crate::flow::post_options(&auto), crate::flow::post_mode(&auto)));
     }
+    for slot in store.list_slots()? {
+        let Some((auto, due)) = pending_retry(&store, &slot, now)? else { continue };
+        if now < slot.at || now < due {
+            continue;
+        }
+        store.count_auto_retry(slot.id, now)?;
+        to_publish.push((slot.id, crate::flow::post_options(&auto), crate::flow::post_mode(&auto)));
+    }
     let _ = store.sync_variants_from_slots();
     }
     crate::notify::missed(&missed);
     // Outside the store lock: starting a publish takes it again.
     for (id, opts, mode) in to_publish {
-        match crate::publish::start_mode(shared, id, opts, mode, now) {
+        match crate::publish::start_auto(shared, id, opts, mode, now) {
             Ok(_) => pass.published += 1,
             Err(e) => {
                 eprintln!("pusherd: slot {id} not published automatically: {e}");
@@ -364,6 +399,110 @@ mod tests {
         lock(&s).transition_slot(id, SlotState::Creating, None).unwrap();
         lock(&s).transition_slot(id, SlotState::Ready, None).unwrap();
         assert_eq!(lock(&s).auto_publish_due().unwrap().len(), 1, "the consent stays, the attempt is available again");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // --------------------------------------------------- automatic retry --
+
+    /// A consenting slot at `at` whose automatic attempt failed at `at + 1`, as the daemon records it.
+    fn failed_auto(s: &Arc<Mutex<Store>>, account: i64, at: i64, hour: u8, file: &std::path::Path, auto: bool, reference: Option<&str>, sending: bool, retry: bool) -> i64 {
+        let slot = ready_slot(s, at, hour, true, file);
+        let st = &mut *lock(s);
+        st.mark_auto_tried(slot, at, None).unwrap();
+        let id = st.begin_publish_by(slot, account, "SELF_ONLY", "c", "direct", auto, at).unwrap();
+        if sending {
+            st.set_publish(id, "uploading", reference, None, false, at).unwrap();
+        }
+        st.set_publish(id, "failed", reference, Some("busy"), retry, at + 1).unwrap();
+        slot
+    }
+
+    /// Wait for the attempt's thread (no keys in the scratch data directory: it fails fast).
+    fn settled(s: &Arc<Mutex<Store>>, slot: i64) -> i64 {
+        for _ in 0..500 {
+            let p = lock(s).latest_publish(slot).unwrap().unwrap();
+            if p.status == "failed" {
+                return p.id;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the attempt never ended");
+    }
+
+    fn scratch_data() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pusher-retry-data-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::flow::set_data_dir(dir.clone());
+        dir
+    }
+
+    #[test]
+    fn s7_an_unsent_automatic_failure_is_retried_twice_a_few_minutes_apart_and_then_left() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let data = scratch_data();
+        let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let account = with_linked_account(&s);
+        lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
+        let file = video("retry");
+        let at = 2_000_000_000;
+        let slot = failed_auto(&s, account, at, 10, &file, true, None, false, true);
+        let first = lock(&s).latest_publish(slot).unwrap().unwrap().id;
+        // Too soon, and past the missed grace: neither retried nor given up as missed.
+        assert_eq!(tick(&s, at + 60, LEAD).unwrap(), Pass::default());
+        assert_eq!(tick(&s, at + GRACE + 1, LEAD).unwrap(), Pass { published: 1, ..Pass::default() });
+        let second = settled(&s, slot);
+        assert_ne!(second, first);
+        assert_eq!(state(&s, slot), SlotState::Ready);
+        lock(&s).set_publish(second, "failed", None, Some("busy"), true, at + 400).unwrap();
+        assert_eq!(tick(&s, at + 420, LEAD).unwrap().published, 0, "a few minutes apart");
+        assert_eq!(tick(&s, at + 700, LEAD).unwrap().published, 1);
+        let third = settled(&s, slot);
+        assert_ne!(third, second);
+        lock(&s).set_publish(third, "failed", None, Some("busy"), true, at + 800).unwrap();
+        assert_eq!(tick(&s, at + 1200, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() }, "two retries, no third");
+        assert_eq!(lock(&s).latest_publish(slot).unwrap().unwrap().id, third);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn s7_nothing_that_could_have_been_sent_or_was_not_asked_for_is_retried() {
+        let at = 2_000_000_000;
+        let file = video("noretry");
+        // (why, made by the scheduler, reference, bytes went out, retry offered, seconds after the slot time)
+        for (why, auto, reference, sending, retry, after) in [
+            ("a manual publish", false, None, false, true, 200),
+            ("a publish id", true, Some("v_pub~1"), false, true, 200),
+            ("bytes went out without an id", true, None, true, true, 200),
+            ("no retry offered", true, None, false, false, 200),
+            ("more than an hour late", true, None, false, true, 3601),
+        ] {
+            let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let account = with_linked_account(&s);
+            lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
+            let slot = failed_auto(&s, account, at, 10, &file, auto, reference, sending, retry);
+            let first = lock(&s).latest_publish(slot).unwrap().unwrap().id;
+            assert_eq!(tick(&s, at + after, LEAD).unwrap().published, 0, "{why}");
+            assert_eq!(lock(&s).latest_publish(slot).unwrap().unwrap().id, first, "{why}");
+        }
+        // Consent withdrawn, or the account no longer linked: nothing is retried and the slot is missed.
+        for why in ["consent", "account", "workspace link"] {
+            let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            let account = with_linked_account(&s);
+            if why != "workspace link" {
+                lock(&s).link_account(DEFAULT_WORKSPACE, account).unwrap();
+            }
+            let slot = failed_auto(&s, account, at, 10, &file, true, None, false, true);
+            let first = lock(&s).latest_publish(slot).unwrap().unwrap().id;
+            if why == "consent" {
+                lock(&s).set_slot_auto_publish(slot, None).unwrap();
+            }
+            if why == "account" {
+                lock(&s).set_auth_state(account, "needs_relink").unwrap();
+            }
+            assert_eq!(tick(&s, at + GRACE + 1, LEAD).unwrap(), Pass { missed: 1, ..Pass::default() }, "{why}");
+            assert_eq!(lock(&s).latest_publish(slot).unwrap().unwrap().id, first, "{why}");
+        }
         let _ = std::fs::remove_file(&file);
     }
 

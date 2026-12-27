@@ -52,6 +52,77 @@ fn bytes_are_counted_once_by_kind_and_links_are_never_followed() {
     assert_eq!(got, json!({"renders": 129, "projects": 6, "library": 280, "trash": 32, "backups": 64, "total": 511, "unreadable": 0}));
 }
 
+/// A slot with this output; `published` = how many days ago its publish completed.
+fn slot_with(st: &mut Store, account: i64, output: &Path, published: Option<i64>) -> i64 {
+    use pusher_core::slots::{NewSlot, SlotState};
+    let now = crate::scheduler::unix_now();
+    let new = NewSlot { account: "@a".into(), at: now, local_hour: 1, title: "t".into(), project_dir: "/p".into(), output: output.into() };
+    let id = st.add_slot(crate::store::DEFAULT_WORKSPACE, &new).unwrap();
+    if let Some(days) = published {
+        st.transition_slot(id, SlotState::Creating, None).unwrap();
+        st.transition_slot(id, SlotState::Ready, None).unwrap();
+        let p = st.begin_publish(id, account, "SELF_ONLY", "", 1).unwrap();
+        st.set_publish(p, "complete", None, None, false, now - days * 86_400).unwrap();
+        st.transition_slot(id, SlotState::Published, None).unwrap();
+    }
+    id
+}
+
+#[test]
+fn s8_cleanup_counts_and_then_deletes_only_old_published_renders_nothing_else_needs() {
+    let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let s = scratch("cleanup");
+    let data = s.0.join("data");
+    let outside = s.0.join("outside");
+    let renders = data.join("renders");
+    let named = |n: &str| renders.join(n);
+    for (name, size) in [("old.mp4", 3), ("recent.mp4", 5), ("shared.mp4", 7), ("template.mp4", 11), ("variant.mp4", 13), ("orphan.mp4", 17), ("hand.mp4", 19)] {
+        file(named(name), size);
+    }
+    file(outside.join("target.mp4"), 23);
+    file(data.join("media/source.mp4"), 29);
+    file(data.join("projects/p/clip.mp4"), 31);
+    symlink(outside.join("target.mp4"), named("link.mp4")).unwrap();
+    symlink(&outside, named("linked")).unwrap();
+    crate::flow::set_data_dir(data.clone());
+    let mut st = Store::open_in_memory().unwrap();
+    let a = st.add_account("@a", "", 0, 1).unwrap();
+    let outputs = [
+        named("old.mp4"), named("shared.mp4"), named("template.mp4"), named("variant.mp4"), named("link.mp4"),
+        named("linked/target.mp4"), data.join("media/source.mp4"), data.join("projects/p/clip.mp4"), named("gone.mp4"),
+    ];
+    for o in &outputs {
+        slot_with(&mut st, a, o, Some(30));
+    }
+    slot_with(&mut st, a, &named("old.mp4"), Some(40)); // one file, two old posts: counted once
+    slot_with(&mut st, a, &named("recent.mp4"), Some(6));
+    slot_with(&mut st, a, &named("shared.mp4"), None); // still planned
+    let hand = slot_with(&mut st, a, &named("hand.mp4"), None); // confirmed by hand: no completed publish
+    for to in [pusher_core::slots::SlotState::Creating, pusher_core::slots::SlotState::Ready, pusher_core::slots::SlotState::Published] {
+        st.transition_slot(hand, to, None).unwrap();
+    }
+    let t = st.create_template(crate::store::DEFAULT_WORKSPACE, "T", "", &[named("template.mp4").to_string_lossy().into_owned()], 1).unwrap();
+    st.add_variants(t, &[("v".into(), json!({"media": [named("variant.mp4")]}))], 1).unwrap();
+    let st = Arc::new(Mutex::new(st));
+    let runner: Arc<dyn pusher_core::models::ModelRunner> = Arc::new(crate::runner::CliRunner);
+    let run = |body: &str| crate::flow::command(&st, &runner, "storage.cleanup", body).expect("storage.cleanup is a daemon command");
+    for bad in [r#"{"older_than_days":6,"dry_run":true}"#, r#"{"older_than_days":7}"#, r#"{"dry_run":false}"#, r#"{"older_than_days":7,"dry_run":"no"}"#, r#"{"older_than_days":7,"dry_run":false,"workspace":1}"#] {
+        assert!(run(bad).is_err(), "{bad}");
+    }
+    assert_eq!(run(r#"{"older_than_days":7,"dry_run":true}"#).unwrap(), json!({"files": 1, "bytes": 3}));
+    assert!(named("old.mp4").is_file(), "a dry run deletes nothing");
+    assert_eq!(run(r#"{"older_than_days":31,"dry_run":true}"#).unwrap(), json!({"files": 0, "bytes": 0}), "old.mp4 also belongs to a newer post");
+    assert_eq!(run(r#"{"older_than_days":7,"dry_run":false}"#).unwrap(), json!({"files": 1, "bytes": 3}));
+    assert!(!named("old.mp4").exists());
+    for kept in ["recent.mp4", "shared.mp4", "template.mp4", "variant.mp4", "orphan.mp4", "hand.mp4", "link.mp4"] {
+        assert!(named(kept).exists(), "{kept}");
+    }
+    for kept in [outside.join("target.mp4"), data.join("media/source.mp4"), data.join("projects/p/clip.mp4")] {
+        assert!(kept.is_file(), "{}", kept.display());
+    }
+    assert_eq!(run(r#"{"older_than_days":7,"dry_run":false}"#).unwrap(), json!({"files": 0, "bytes": 0}));
+}
+
 #[test]
 fn an_empty_install_takes_nothing() {
     let s = scratch("empty");

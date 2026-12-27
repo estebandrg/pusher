@@ -525,6 +525,8 @@ pub(crate) fn schedule_variant(store: &Shared, ws: i64, id: i64, account_id: i64
         }
         let w = st.get_workspace(ws).map_err(|e| e.to_string())?.ok_or("There is no such workspace.")?;
         let root = workspace_root(&w)?;
+        // Before anything is composed: the live slot's project must not be rebuilt under it.
+        crate::repeat::refuse(&st, a.id, &root.join("projects").join(format!("variant-{id}")), None, None)?;
         // The one caller that takes the variant composes it; anyone else is refused here.
         st.reserve_variant(id)?;
         (v, t, a, root)
@@ -646,7 +648,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 90] = [
+pub(crate) const OURS: [&str; 91] = [
     "sound.create", "music.create", "music.generate",
     "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "agent.stop",
@@ -661,7 +663,7 @@ pub(crate) const OURS: [&str; 90] = [
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
 "photos.create", "publish.photos", "publish.photos_status", "agent.confirm", "agent.cancel",
-"variant.get", "variant.set_audio", "variant.voiceover", "metrics.export", "storage.summary",
+"variant.get", "variant.set_audio", "variant.voiceover", "metrics.export", "storage.summary", "storage.cleanup",
 ];
 
 /// A `publish.photos` request, every field read with its type checked (a wrong one is an error naming it).
@@ -747,6 +749,16 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                 let all = lock(store).list_workspaces().map_err(|e| e.to_string())?;
                 let roots = all.iter().map(workspace_root).collect::<Result<Vec<_>, _>>()?;
                 Ok(crate::storage::summary(&data_dir()?, &roots))
+            }
+            "storage.cleanup" => {
+                only(o, &["older_than_days", "dry_run"])?;
+                let days = int(o, "older_than_days")?;
+                let dry_run = o.get("dry_run").and_then(Value::as_bool).ok_or("dry_run must be true or false")?;
+                // Held throughout, so nothing is scheduled onto a file while it is deleted.
+                let st = lock(store);
+                let all = st.list_workspaces().map_err(|e| e.to_string())?;
+                let roots = all.iter().map(workspace_root).collect::<Result<Vec<_>, _>>()?;
+                crate::storage::cleanup(&st, &roots, days, dry_run, clock())
             }
             "workspace.list" => {
                 only(o, &[])?;
@@ -1771,6 +1783,27 @@ mod tests {
         assert_eq!((back.status.as_str(), back.slot_id), ("approved", None));
         assert_eq!(lock(&s).get_slot(slot).unwrap().unwrap().state, pusher_core::slots::SlotState::Cancelled);
         assert!(call(&s, &fake, "variant.unschedule", json!({"id": v})).unwrap_err().contains("not scheduled"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s10_a_variant_that_is_scheduled_or_went_out_is_refused_with_its_date() {
+        let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, t, account, dir) = variant_env("s10");
+        let fake = Fake::new(vec![]);
+        let at = crate::scheduler::unix_now() + 86_400;
+        let v = approved_variant(&s, t, "Once", "h", json!([]));
+        let body = json!({"id": v, "account_id": account, "at": at, "local_hour": 18});
+        let slot = call(&s, &fake, "variant.schedule", body.clone()).unwrap()["slot_id"].as_i64().unwrap();
+        let when = jiff::Timestamp::from_second(at).unwrap().to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string();
+        assert_eq!(call(&s, &fake, "variant.schedule", body.clone()).unwrap_err(), format!("This video is already scheduled on @cuenta for {when}."));
+        for to in [pusher_core::slots::SlotState::Creating, pusher_core::slots::SlotState::Ready, pusher_core::slots::SlotState::Published] {
+            lock(&s).transition_slot(slot, to, None).unwrap();
+        }
+        lock(&s).sync_variants_from_slots().unwrap();
+        assert_eq!(call(&s, &fake, "variant.schedule", body).unwrap_err(), format!("This video already went out on @cuenta on {when}."));
+        assert_eq!(lock(&s).list_slots().unwrap().len(), 1);
+        assert!(lock(&s).get_slot(slot).unwrap().unwrap().project_dir.join("index.html").is_file(), "its project was not rebuilt or removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

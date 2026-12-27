@@ -620,6 +620,22 @@ fn publishing_only_prepares_a_pending_action_and_the_owners_confirm_sends_it_exa
 }
 
 #[test]
+fn s8_the_agent_counts_on_its_own_but_deleting_waits_for_the_owner() {
+    let e = env();
+    let (_, st) = chat(&e, "cuánto puedo liberar", Plan::new(done_after(1, vec![pusher("storage.cleanup", json!({"older_than_days": 7, "dry_run": true}))])));
+    assert_eq!((st[0]["status"].as_str(), &st[0]["data"]["result"]), (Some("done"), &json!({"files": 0, "bytes": 0})), "{st:#?}");
+    let (_, st) = chat(&e, "bórralos", Plan::new(done_after(1, vec![pusher("storage.cleanup", json!({"older_than_days": 30, "dry_run": false}))])));
+    let p = &st[0]["data"]["pending"];
+    assert_eq!(p["state"], "waiting", "{st:#?}");
+    assert!(p["summary"].as_str().unwrap().contains("0 rendered video file(s)"), "{p}");
+    assert_eq!(confirm(&e, &pending_id(&st[0])).unwrap()["result"], json!({"files": 0, "bytes": 0}));
+    // A bad request is refused before the owner is asked.
+    let (_, st) = chat(&e, "borra", Plan::new(done_after(1, vec![pusher("storage.cleanup", json!({"older_than_days": 1, "dry_run": false}))])));
+    assert_eq!(st[0]["status"], "failed");
+    assert!(st[0]["data"]["pending"].is_null());
+}
+
+#[test]
 fn cancelling_drops_the_action_and_unknown_expired_or_foreign_ids_are_refused() {
     let e = env();
     let tt = tiktok_fake();

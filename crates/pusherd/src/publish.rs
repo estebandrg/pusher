@@ -119,6 +119,15 @@ pub fn start(store: &Shared, slot_id: i64, opts: PostOptions, now: i64) -> Resul
 
 /// `start`, as a direct post or as a draft in the owner's TikTok inbox.
 pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMode, now: i64) -> Result<i64, String> {
+    start_by(store, slot_id, opts, mode, false, now)
+}
+
+/// `start_mode` for the scheduler, acting on the owner's consent.
+pub(crate) fn start_auto(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMode, now: i64) -> Result<i64, String> {
+    start_by(store, slot_id, opts, mode, true, now)
+}
+
+fn start_by(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMode, auto: bool, now: i64) -> Result<i64, String> {
     let (slot, account) = {
         let s = lock(store);
         let slot = s.get_slot(slot_id).map_err(|e| e.to_string())?.ok_or("There is no such slot.")?;
@@ -150,7 +159,7 @@ pub fn start_mode(store: &Shared, slot_id: i64, opts: PostOptions, mode: PostMod
     }
     net.validate_publish(&opts)?;
     net.check_publish(&account)?;
-    let id = lock(store).begin_publish_mode(slot_id, account.id, &opts.privacy_level, &opts.caption, mode.as_str(), now)?;
+    let id = lock(store).begin_publish_by(slot_id, account.id, &opts.privacy_level, &opts.caption, mode.as_str(), auto, now)?;
     let job = crate::net::PublishJob { store: store.clone(), id, slot_id, account_id: account.id, file: slot.output.clone(), title: slot.title.clone(), opts, mode };
     std::thread::spawn(move || net.run_publish(job));
     Ok(id)

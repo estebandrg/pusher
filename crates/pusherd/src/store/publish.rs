@@ -26,8 +26,17 @@ pub(super) fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if !have.iter().any(|c| c == "mode") {
         conn.execute("ALTER TABLE publishes ADD COLUMN mode TEXT NOT NULL DEFAULT 'direct'", [])?;
     }
+    // `auto`: the scheduler started it. `sent`: the file began to travel (YouTube has no publish id then).
+    for name in ["auto", "sent"] {
+        if !have.iter().any(|c| c == name) {
+            conn.execute(&format!("ALTER TABLE publishes ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"), [])?;
+        }
+    }
     Ok(())
 }
+
+/// When a slot's post completed, over `slots s`: a draft left in the inbox is not one.
+pub(super) const COMPLETED_AT: &str = "(SELECT MAX(p.updated_at) FROM publishes p WHERE p.slot_id = s.id AND p.status = 'complete' AND (p.mode = 'direct' OR EXISTS (SELECT 1 FROM post_tracking t WHERE t.publish_id = p.id)))";
 
 /// `preparing` (checking with TikTok), `uploading`, `processing` (TikTok has the
 /// file), `complete`, `failed`.
@@ -67,6 +76,11 @@ impl Store {
     }
 
     pub fn begin_publish_mode(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, mode: &str, now: i64) -> Result<i64, String> {
+        self.begin_publish_by(slot_id, account_id, privacy, caption, mode, false, now)
+    }
+
+    /// `auto` marks an attempt the scheduler made with the owner's consent; only those are ever retried.
+    pub fn begin_publish_by(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, mode: &str, auto: bool, now: i64) -> Result<i64, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         // The caller read the slot earlier: it may have been cancelled or missed since.
         let state: Option<String> = tx.query_row("SELECT state FROM slots WHERE id = ?1", [slot_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
@@ -83,8 +97,8 @@ impl Store {
             return Err("This video was already published.".into());
         }
         tx.execute(
-            "INSERT INTO publishes (slot_id, account_id, status, privacy, caption, created_at, updated_at, mode) VALUES (?1, ?2, 'preparing', ?3, ?4, ?5, ?5, ?6)",
-            params![slot_id, account_id, privacy, caption, now, mode],
+            "INSERT INTO publishes (slot_id, account_id, status, privacy, caption, created_at, updated_at, mode, auto) VALUES (?1, ?2, 'preparing', ?3, ?4, ?5, ?5, ?6, ?7)",
+            params![slot_id, account_id, privacy, caption, now, mode, auto],
         ).map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
         tx.commit().map_err(|e| e.to_string())?;
@@ -93,7 +107,7 @@ impl Store {
 
     pub fn set_publish(&self, id: i64, status: &str, publish_id: Option<&str>, error: Option<&str>, retry: bool, now: i64) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE publishes SET status = ?2, publish_id = COALESCE(?3, publish_id), error = ?4, retry = ?5, updated_at = ?6 WHERE id = ?1",
+            "UPDATE publishes SET status = ?2, publish_id = COALESCE(?3, publish_id), error = ?4, retry = ?5, updated_at = ?6, sent = sent OR ?2 = 'uploading' WHERE id = ?1",
             params![id, status, publish_id, error, retry as i64, now],
         )?;
         Ok(())
@@ -103,6 +117,20 @@ impl Store {
     pub fn has_live_publish(&self, slot_id: i64) -> rusqlite::Result<bool> {
         let n: i64 = self.conn.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status IN ('preparing','uploading','processing','complete')", [slot_id], |r| r.get(0))?;
         Ok(n > 0)
+    }
+
+    /// When the slot's latest attempt failed, if it may be repeated without any risk of posting twice:
+    /// the scheduler made it, it offers a retry, and no attempt of the slot ever sent anything.
+    pub fn unsent_auto_failure(&self, slot_id: i64) -> rusqlite::Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT updated_at FROM publishes p WHERE p.id = (SELECT MAX(id) FROM publishes WHERE slot_id = ?1)
+                   AND p.status = 'failed' AND p.auto = 1 AND p.retry = 1
+                   AND NOT EXISTS (SELECT 1 FROM publishes x WHERE x.slot_id = ?1 AND (x.publish_id IS NOT NULL OR x.sent = 1))",
+                [slot_id],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     pub fn get_publish(&self, id: i64) -> rusqlite::Result<Option<Publish>> {
@@ -137,6 +165,24 @@ impl Store {
             [now],
         )?;
         Ok(unsure + unsent)
+    }
+
+    /// Posts that went out in `(since, now]` and the views last measured for them. A post
+    /// the owner confirmed by hand counts at its slot's time.
+    pub fn posted_between(&self, since: i64, now: i64) -> rusqlite::Result<(i64, i64)> {
+        let sql = format!(
+            "WITH posted AS (SELECT s.id FROM slots s WHERE s.state = 'published' AND COALESCE({COMPLETED_AT}, s.at) > ?1 AND COALESCE({COMPLETED_AT}, s.at) <= ?2)
+             SELECT (SELECT COUNT(*) FROM posted),
+                    (SELECT COALESCE(SUM((SELECT views FROM video_snapshots v WHERE v.post_id = i.post_id ORDER BY v.at DESC, v.id DESC LIMIT 1)), 0)
+                       FROM post_ids i JOIN publishes p ON p.id = i.publish_id WHERE p.slot_id IN (SELECT id FROM posted))"
+        );
+        self.conn.query_row(&sql, [since, now], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// Published slots whose post completed before `before`.
+    pub fn published_before(&self, before: i64) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT s.id FROM slots s WHERE s.state = 'published' AND {COMPLETED_AT} < ?1"))?;
+        stmt.query_map([before], |r| r.get(0))?.collect()
     }
 
     pub fn account_by_handle(&self, handle: &str) -> rusqlite::Result<Option<super::Account>> {
