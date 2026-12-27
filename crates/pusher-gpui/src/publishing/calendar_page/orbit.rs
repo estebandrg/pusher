@@ -294,7 +294,8 @@ impl PusherApp {
             } else {
                 ("Resume", "campaign.resume", format!("“{}” is active again.", c.name))
             };
-            div()
+            let opened = o.campaign.as_ref().filter(|open| open.id == id);
+            let summary = div()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -312,12 +313,18 @@ impl PusherApp {
                 )
                 .children((!active).then(|| ui::badge("Paused", tokens::LILAC)))
                 .child(
+                    button(SharedString::from(format!("campaign-open-{id}")), if opened.is_some() { "Close" } else { "Open" }, false)
+                        .aria_label(format!("{} campaign {}", if opened.is_some() { "Close" } else { "Open" }, c.name))
+                        .on_click(cx.listener(move |app, _, _, cx| app.toggle_campaign(id, cx))),
+                )
+                .child(
                     button(SharedString::from(format!("campaign-{id}")), action, false)
                         .aria_label(format!("{action} campaign {}", c.name))
                         .on_click(cx.listener(move |app, _, _, cx| {
                             app.slot_call(command, json!({"id": id}), action, done.clone(), cx)
                         })),
-                )
+                );
+            column().child(summary).children(opened.map(|open| self.campaign_details(open, cx)))
         });
         column()
             .p_2()
@@ -327,6 +334,64 @@ impl PusherApp {
             .bg(hex_a(tokens::LILAC, 10))
             .child(header)
             .children(open.then(|| column().children(rows)))
+    }
+
+    fn campaign_details(&self, open: &OpenCampaign, cx: &mut Context<Self>) -> Div {
+        let id = open.id;
+        let out = column().pl_3().border_l_1().border_color(hex_a(tokens::LILAC, 68));
+        let detail = match &open.detail {
+            None => return out.child(quiet("Loading…".into())),
+            Some(Err(e)) => {
+                return out.child(note(Tone::Bad, e)).child(
+                    row_bar().child(
+                        button(SharedString::from(format!("campaign-retry-{id}")), "Retry", false)
+                            .on_click(cx.listener(move |app, _, _, cx| app.campaign_load(id, cx))),
+                    ),
+                );
+            }
+            Some(Ok(detail)) => detail,
+        };
+        let occurrences = detail.occurrences.iter().enumerate().map(|(i, occ)| {
+            let slot = occ.slot_id.filter(|slot| self.overview.slots.iter().any(|s| s.id == *slot));
+            row_bar()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(12.5)).child(format!("{} · {}", occ.when, occ.outcome)))
+                        .children(occ.what.clone().map(quiet)),
+                )
+                .children(slot.map(|slot| {
+                    button(SharedString::from(format!("campaign-slot-{id}-{i}")), "View post", false)
+                        .aria_label(format!("View post {}", occ.when))
+                        .on_click(cx.listener(move |app, _, _, cx| app.show_slot(slot, cx)))
+                }))
+        }).collect::<Vec<_>>();
+        let actions = if open.removing {
+            row_bar().child(quiet("Removing…".into()))
+        } else if open.confirm_remove {
+            row_bar()
+                .child(quiet("Remove this campaign?".into()))
+                .child(self.campaign_remove_button(id, &detail.name, false, cx))
+                .child(self.campaign_remove_button(id, &detail.name, true, cx))
+                .child(button(SharedString::from(format!("campaign-remove-back-{id}")), "Back", false).on_click(cx.listener(move |app, _, _, cx| app.confirm_campaign_remove(id, false, cx))))
+        } else {
+            row_bar().child(button(SharedString::from(format!("campaign-remove-{id}")), "Remove…", false).on_click(cx.listener(move |app, _, _, cx| app.confirm_campaign_remove(id, true, cx))))
+        };
+        out.children(detail.settings.iter().map(|(label, value)| row(label, value.clone())))
+            .child(actions)
+            .child(caption("Occurrences"))
+            .children(detail.occurrences.is_empty().then(|| quiet("Nothing handled yet.".into())))
+            .children(occurrences)
+    }
+
+    fn campaign_remove_button(&self, id: i64, name: &str, cancel: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (key, label) = if cancel { ("remove-cancel", "Also cancel them") } else { ("remove-keep", "Keep planned posts") };
+        let name = name.to_owned();
+        button(SharedString::from(format!("campaign-{key}-{id}")), label, false)
+            .on_click(cx.listener(move |app, _, _, cx| app.campaign_remove(id, name.clone(), cancel, cx)))
     }
 
     fn calendar_filters(&self, cx: &mut Context<Self>) -> Div {

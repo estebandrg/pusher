@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 const SHORT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(15);
 const BACKGROUND: Duration = Duration::from_secs(60);
+/// Removing waits for a campaign that is composing a video.
+const REMOVE: Duration = Duration::from_secs(120);
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Load {
@@ -63,6 +65,15 @@ pub(crate) struct Overview {
     failures_told: HashSet<i64>,
     campaigns: Vec<Campaign>,
     campaigns_open: bool,
+    campaign: Option<OpenCampaign>,
+}
+
+struct OpenCampaign {
+    id: i64,
+    /// `None` until the daemon first answers.
+    detail: Option<Result<campaign_model::Detail, String>>,
+    confirm_remove: bool,
+    removing: bool,
 }
 
 impl Overview {
@@ -87,6 +98,7 @@ impl Overview {
             failures_told: HashSet::new(),
             campaigns: Vec::new(),
             campaigns_open: false,
+            campaign: None,
         }
     }
 }
@@ -214,7 +226,12 @@ impl PusherApp {
                 let o = &mut app.overview;
                 if let Some(v) = campaigns {
                     o.campaigns = campaign_model::parse(&v);
+                    o.campaign = o.campaign.take().filter(|open| o.campaigns.iter().any(|c| c.id == open.id));
+                    if let Some(id) = o.campaign.as_ref().map(|c| c.id) {
+                        app.campaign_load(id, cx);
+                    }
                 }
+                let o = &mut app.overview;
                 match slots {
                     Ok(v) => {
                         o.slots = om::parse_overview(&v);
@@ -279,6 +296,106 @@ impl PusherApp {
             many => ("Posts not published", format!("{} posts failed. Open Calendar to see why and decide.", many.len())),
         };
         self.push_notice("circle-x", tokens::ACCENT_STRONG, title, body);
+    }
+
+    // ----------------------------------------------------------- campaigns --
+
+    fn toggle_campaign(&mut self, id: i64, cx: &mut Context<Self>) {
+        let o = &mut self.overview;
+        if o.campaign.take().is_none_or(|c| c.id != id) {
+            o.campaign = Some(OpenCampaign { id, detail: None, confirm_remove: false, removing: false });
+            self.campaign_load(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_campaign_remove(&mut self, id: i64, on: bool, cx: &mut Context<Self>) {
+        if let Some(open) = self.overview.campaign.as_mut().filter(|c| c.id == id) {
+            open.confirm_remove = on;
+            cx.notify();
+        }
+    }
+
+    fn campaign_load(&mut self, id: i64, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let workspace = client.workspace;
+            let reply = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut reply = client.call("campaign.get", &json!({"id": id, "limit": 500}), SHORT)?;
+                    if let Ok(t) = client.call("template.get", &json!({"id": reply["template_id"]}), SHORT) {
+                        reply["template_name"] = t["name"].clone();
+                    }
+                    Ok::<_, String>(reply)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace {
+                    return;
+                }
+                let accounts: Vec<(i64, &str)> = app.calendar_accounts().iter().map(|a| (a.id, a.handle.as_str())).collect();
+                let detail = reply.and_then(|v| campaign_model::detail(&v, &accounts).ok_or_else(|| "The daemon's answer could not be read.".to_owned()));
+                if let Some(open) = app.overview.campaign.as_mut().filter(|c| c.id == id) {
+                    open.detail = Some(detail);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn campaign_remove(&mut self, id: i64, name: String, cancel: bool, cx: &mut Context<Self>) {
+        let Some(open) = self.overview.campaign.as_mut().filter(|c| c.id == id && !c.removing) else {
+            return;
+        };
+        open.removing = true;
+        self.overview.message = Some((Tone::Info, "Remove…".into()));
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let workspace = client.workspace;
+            let reply = cx
+                .background_executor()
+                .spawn(async move { client.call("campaign.remove", &json!({"id": id, "cancel_future": cancel}), REMOVE) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace {
+                    return;
+                }
+                let o = &mut app.overview;
+                match reply {
+                    Ok(v) => {
+                        o.message = Some((Tone::Good, campaign_model::removed(&name, cancel, &v)));
+                        o.campaigns.retain(|c| c.id != id);
+                        o.campaign = o.campaign.take().filter(|c| c.id != id);
+                        app.overview_reload(cx);
+                    }
+                    Err(e) => {
+                        o.message = Some((Tone::Bad, format!("Remove failed: {e}")));
+                        if let Some(open) = o.campaign.as_mut().filter(|c| c.id == id) {
+                            open.removing = false;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show a campaign's post in the calendar, whatever period and filters are on.
+    fn show_slot(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(slot) = self.overview.slots.iter().find(|s| s.id == id) else {
+            return;
+        };
+        self.overview.planner = planner::Planner {
+            focus: om::local_date(slot.at, &tz()),
+            cancelled: om::kind(&slot.state) == Kind::Cancelled,
+            ..Default::default()
+        };
+        self.overview.selected = None;
+        self.select_slot(id, cx);
     }
 
     // ------------------------------------------------------------- actions --
