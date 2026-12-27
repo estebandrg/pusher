@@ -81,6 +81,24 @@ pub fn draft(title: &str, account: &str) {
     send(false, "Draft in your TikTok inbox", format!("{}. Open TikTok to finish and post it.", named(title, account)));
 }
 
+pub fn relink(account: &str, network: &str) {
+    send(true, "Account needs relinking", format!("{account} ({network}) no longer honours the saved authorization. Link it again in Pusher."));
+}
+
+pub fn campaign_empty(name: &str) {
+    send(true, "Campaign out of variants", format!("\"{name}\" has no approved variant left for its next post."));
+}
+
+pub fn experiment_finished(verdict: &str) {
+    send(false, "Experiment finished", verdict.to_owned());
+}
+
+pub fn disk_low(free: u64) {
+    // Rounded down, so it never reads as the limit it is below.
+    let tenths = free / 100_000_000;
+    send(true, "Disk almost full", format!("Only {}.{} GB free where Pusher keeps its data.", tenths / 10, tenths % 10));
+}
+
 /// One notice however many were missed (the computer may have been off for days).
 pub fn missed(posts: &[(String, String)]) {
     match posts {

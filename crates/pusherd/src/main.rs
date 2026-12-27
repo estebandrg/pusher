@@ -3,6 +3,7 @@ mod backup;
 mod stop;
 mod agent_commands;
 mod agent_video;
+mod alerts;
 mod campaigns;
 mod codex_images;
 mod experiments;

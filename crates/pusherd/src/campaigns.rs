@@ -276,6 +276,21 @@ fn needed(st: &Store, c: &Campaign, now: i64) -> usize {
         .count()
 }
 
+/// Whether an active campaign has run out of approved variants (`Some(true)`),
+/// has them again (`Some(false)`), or nothing new can be said.
+pub fn out_of_variants(st: &Store, c: &Campaign, now: i64) -> Option<bool> {
+    if !available_variants(st, c).is_empty() {
+        return Some(false);
+    }
+    if needed(st, c, now) > 0 {
+        // Variants being written for it are not a shortage yet.
+        return c.gen_job.is_none().then_some(true);
+    }
+    // A shortage can be over between two looks: the new variant already has its slot.
+    let last = st.campaign_occurrences(c.id).ok()?.into_iter().max_by_key(|o| o.id)?;
+    (last.outcome == "scheduled").then_some(false)
+}
+
 /// A finished variants job: approve its drafts when the campaign says so, or note why it failed.
 fn settle_generation(store: &Shared, c: &Campaign) {
     let Some(job) = c.gen_job else { return };
@@ -819,6 +834,30 @@ mod tests {
     fn assign_writer(e: &Env) {
         lock(&e.s).set_assignment(&Assignment { role: Role::VariantWriter, provider: Provider::Claude, model: "sonnet".into() }).unwrap();
         lock(&e.s).set_template_state(e.template, "analyzed", Some(&json!({"summary": "s"})), None, 2).unwrap();
+    }
+
+    #[test]
+    fn s3_a_campaign_out_of_approved_variants_is_told_once() {
+        let e = env("alert-empty", 1);
+        let vs = variants(&e, "V", 1);
+        let id = create(&e, json!({"name": "Starving nightly"}));
+        let told = || crate::notify::sent().iter().filter(|(t, b)| *t == "Campaign out of variants" && b.contains("Starving nightly")).count();
+        crate::alerts::check(&e.s, None, T0);
+        assert_eq!(told(), 0, "a variant is still free");
+        run(&e, T0);
+        assert_eq!(rows(&e, id).iter().filter(|o| o.variant_id == Some(vs[0])).count(), 1);
+        crate::alerts::check(&e.s, None, T0);
+        crate::alerts::check(&e.s, None, T0 + 60);
+        assert_eq!(told(), 1);
+        // A new approved variant ends the shortage; running out again is told again.
+        let more = variants(&e, "W", 1);
+        crate::alerts::check(&e.s, None, T0 + 120);
+        lock(&e.s).set_variant_status(more[0], "draft").unwrap();
+        crate::alerts::check(&e.s, None, T0 + 180);
+        assert_eq!(told(), 2);
+        cmd(&e, "campaign.pause", json!({"id": id}), T0).unwrap();
+        crate::alerts::check(&e.s, None, T0 + 240);
+        assert_eq!(told(), 2);
     }
 
     // S2: every invalid request is refused with its reason and creates nothing.

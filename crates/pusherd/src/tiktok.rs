@@ -596,6 +596,7 @@ pub fn run_maintenance(store: Shared) {
     loop {
         std::thread::sleep(Duration::from_secs(60));
         maintain(&store, crate::scheduler::unix_now());
+        crate::alerts::run(&store, crate::scheduler::unix_now());
     }
 }
 

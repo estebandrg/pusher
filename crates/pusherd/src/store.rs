@@ -13,6 +13,7 @@ mod ai;
 mod campaigns;
 mod experiments;
 mod metrics;
+mod notices;
 mod plans;
 mod publish;
 mod workspaces;
@@ -109,6 +110,7 @@ impl Store {
         conn.execute_batch(campaigns::SCHEMA)?;
         campaigns::migrate(&conn)?;
         conn.execute_batch(experiments::SCHEMA)?;
+        conn.execute_batch(notices::SCHEMA)?;
         Ok(Self { conn })
     }
 

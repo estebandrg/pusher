@@ -568,6 +568,20 @@ fn summary_json(e: &Experiment, r: &Report) -> Value {
            "verdict": {"leader": v["leader"], "lift": v["lift"], "confidence": v["confidence"]}})
 }
 
+/// What to tell the owner once the experiment has finished; `None` until then.
+pub fn finished_notice(st: &Store, e: &Experiment) -> Option<String> {
+    let r = report(st, e);
+    if status(e, &r) != "finished" {
+        return None;
+    }
+    let v = &r.verdict;
+    let said = match (v.leader, v.lift) {
+        (Some(leader), Some(lift)) => format!("{} leads by {:+.0}% in {} at 24 h ({}).", r.arms[leader].label, lift * 100.0, v.metric, v.confidence),
+        _ => format!("{}. {}", v.confidence, v.reason.as_deref().unwrap_or_default()),
+    };
+    Some(format!("{}: {said}", e.name))
+}
+
 // -------------------------------------------------------------- learning --
 
 /// A finished experiment whose verdict is likely or clear, for the learning block.
@@ -820,6 +834,23 @@ mod tests {
             measure(e, slot, views, views / 10);
         }
         id
+    }
+
+    #[test]
+    fn s3_a_finished_experiment_is_told_once_with_its_verdict() {
+        let e = env("alert-finished", 1);
+        let told = || crate::notify::sent().into_iter().filter(|(t, b)| *t == "Experiment finished" && b.contains("Alert test")).map(|(_, b)| b).collect::<Vec<_>>();
+        let va = variants(&e, "A", 3);
+        let vb = variants(&e, "B", 3);
+        let id = rpc(&e, "experiment.create", spec(&e, &va, &vb, 1, json!({"name": "Alert test"}))).unwrap()["id"].as_i64().unwrap();
+        crate::alerts::check(&e.s, None, 1);
+        assert!(told().is_empty(), "still running");
+        for (arm, _, slot) in slots_of(&e, id) {
+            measure(&e, slot, if arm == 0 { 100 } else { 200 }, 1);
+        }
+        crate::alerts::check(&e.s, None, 2);
+        crate::alerts::check(&e.s, None, 3);
+        assert_eq!(told(), ["Alert test: B leads by +100% in views at 24 h (clear)."]);
     }
 
     fn arm<'a>(v: &'a Value, label: &str) -> &'a Value {
