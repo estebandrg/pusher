@@ -8,12 +8,22 @@ S4 The owner can export the workspace's post metrics as CSV into the media libra
 S5 The app shows how much disk renders, projects, library, trash and backups take.
 S6 The app removes a workspace with a two-step confirmation that says what happens to its media.
 ## Tasks
-T1 S1 worker
-T2 S2 worker
-T3 S3 worker
-T4 S4
-T5 S5
-T6 S6
+T1 S1 worker done
+T2 S2 worker done
+T3 S3 worker done
+T4 S4 worker done
+T5 S5 worker done
+T6 S6 worker done
 ## Log
 L1 "Continua, sigue autonomamente sin nada de supervicion mia, solo no audites, difini ya mucho trabajo y ponete a implementar, y luego volve a considerar que mejorar. sin parar."
 L2 The verification of improvements.md died on the session quota; no more audits by owner request (L1). The suite passed (102+261+448) on 89a-series commits.
+
+## Batch 2
+S7 An automatic post that failed before anything was sent (retry offered, no publish id) is tried again by itself at most twice, a few minutes apart and only within an hour of its time.
+S8 The owner can free disk by deleting the rendered files of posts published more than N days ago (N ≥ 7), after seeing how many files and bytes; nothing else is touched and nothing is automatic. Protocol: storage.cleanup {older_than_days, dry_run} → {files, bytes}.
+S9 Once a week the owner gets a notice with the posts published and their views in the last 7 days (nothing when there were none).
+S10 Scheduling the same video again on the same account is refused with the date it already goes out or went out.
+S11 The campaign and experiment forms suggest posting hours from the workspace's measured results, only when there is enough data, and never invent them.
+T7 S7 S8(daemon) S9 S10 worker
+T8 S8(app) S11 worker
+L3 Batch 2 defined by the agent under L1.
