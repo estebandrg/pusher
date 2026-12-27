@@ -278,6 +278,13 @@ fn wants_auto_publish(args: &serde_json::Map<String, Value>) -> bool {
 /// Fields of `campaign.update` that do not change what goes out, where or when.
 const QUIET_CAMPAIGN_FIELDS: &[&str] = &["workspace", "id", "name"];
 
+/// Whether resuming this campaign of the workspace would start posting by itself again.
+pub(crate) fn resumes_posting(ctx: &Ctx, id: i64) -> Result<bool, String> {
+    flow::mine(&ctx.store, ctx.ws, Owned::Campaign, id, "There is no such campaign.")?;
+    let campaign = lock_store(ctx).get_campaign(id).map_err(|e| e.to_string())?;
+    Ok(campaign.is_some_and(|c| c.state == "paused" && c.auto_publish.is_some()))
+}
+
 /// A change to something that already posts by itself decides when or where it goes public, so the
 /// owner confirms it like the posting itself. The summary for the card, or nothing to confirm.
 fn moves_automatic_post(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Value>) -> Result<Option<String>, String> {
@@ -296,6 +303,10 @@ fn moves_automatic_post(ctx: &Ctx, name: &str, args: &serde_json::Map<String, Va
                 .strftime("%Y-%m-%d %H:%M")
                 .to_string();
             Ok(Some(format!("Move slot #{id} ({}) to {when}; it goes out by itself at that time", slot.account)))
+        }
+        "campaign.resume" => {
+            let id = as_i64(args, "id")?;
+            Ok(resumes_posting(ctx, id)?.then(|| format!("Resume campaign #{id}, which posts by itself")))
         }
         "campaign.update" => {
             let id = as_i64(args, "id")?;

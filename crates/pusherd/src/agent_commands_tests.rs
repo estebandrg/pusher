@@ -253,6 +253,20 @@ fn call(e: &Env, name: &str, body: Value) -> Result<Value, String> {
 // ------------------------------------------------------------- S1 + S3 ----
 
 #[test]
+fn resuming_an_automatic_campaign_waits_for_the_owner() {
+    let e = env();
+    let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, a).unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
+    let id = call(&e, "campaign.create", json!({"name":"D","template_id":t,"accounts":[a],"times":["09:00","18:00"],"time_zone":"UTC","every_days":1,"auto_publish":{"privacy_level":"SELF_ONLY"}})).unwrap()["id"].as_i64().unwrap();
+    for tool in [pusher("campaign.resume", json!({"id":id})), ("resume_campaign", json!({"campaign_id":id}))] {
+        call(&e, "campaign.pause", json!({"id":id})).unwrap();
+        chat(&e, "sigue", Plan::new(done_after(1, vec![tool])));
+        assert_eq!(lock(&e.store).get_campaign(id).unwrap().unwrap().state, "paused");
+    }
+}
+
+#[test]
 fn three_photos_twice_then_a_six_photo_template_and_three_texted_variants_come_out_as_photos() {
     let e = env();
     let texts = ["Sin excusas", "Hoy cuenta", "Un día más fuerte"];

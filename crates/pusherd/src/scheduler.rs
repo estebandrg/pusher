@@ -57,8 +57,9 @@ pub fn tick(shared: &Arc<Mutex<Store>>, now: i64, lead: i64) -> rusqlite::Result
     for action in plan_step(&store.list_slots()?, now, lead) {
         match action {
             Action::MarkMissed(id) => {
-                if store.has_live_publish(id)? {
-                    continue; // on its way to TikTok, or already there: the publish decides its state
+                // On its way or already there, or failed in a way that may have posted it: never say otherwise.
+                if store.has_live_publish(id)? || store.latest_publish(id)?.is_some_and(|p| p.status == "failed" && !p.retry) {
+                    continue;
                 }
                 let why = "Its time passed before it went out; nothing was published out of schedule.";
                 if store.transition_slot(id, SlotState::Missed, Some(why)).is_ok() {

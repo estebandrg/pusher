@@ -66,6 +66,16 @@ pub fn published(title: &str, account: &str) {
     send(false, "Published", named(title, account));
 }
 
+/// Attempts a restart ended: the service was not running to say so then.
+pub fn interrupted(store: &crate::store::Store) {
+    for slot in store.list_slots().unwrap_or_default() {
+        let Ok(Some(p)) = store.latest_publish(slot.id) else { continue };
+        if p.status == "failed" && p.error.as_deref().is_some_and(|e| e.starts_with("Interrupted:")) && slot.state == pusher_core::slots::SlotState::Ready {
+            failed(&slot.title, &slot.account, p.error.as_deref().unwrap_or_default());
+        }
+    }
+}
+
 /// A draft waits for the owner in the TikTok app.
 pub fn draft(title: &str, account: &str) {
     send(false, "Draft in your TikTok inbox", format!("{}. Open TikTok to finish and post it.", named(title, account)));

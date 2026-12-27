@@ -308,7 +308,7 @@ fn dispatch(ctx: &Ctx, step: i64, tool: &str, a: &Value, videos: &mut crate::age
         "add_account" => add_account(ctx, a),
         "create_campaign" => create_campaign(ctx, a),
         "pause_campaign" => set_campaign_state(ctx, a, "campaign.pause"),
-        "resume_campaign" => set_campaign_state(ctx, a, "campaign.resume"),
+        "resume_campaign" => resume_campaign(ctx, step, a),
         "create_experiment" => create_experiment(ctx, a),
         "experiment_status" => experiment_status(ctx, a),
         "pusher" => crate::agent_commands::run(ctx, step, a),
@@ -720,6 +720,15 @@ fn create_campaign(ctx: &Ctx, a: &Value) -> Out {
     let c = crate::campaigns::command(&ctx.store, ctx.ws, "campaign.get", &json!({"id": id, "limit": 1}).as_object().cloned().unwrap_or_default(), now)?;
     let name = c["name"].as_str().unwrap_or("").to_owned();
     Ok((Some(format!("Campaign “{name}” created")), campaign_card(ctx, &c, "Created")))
+}
+
+/// A campaign that posts by itself waits for the owner's card, like any other way of resuming it.
+fn resume_campaign(ctx: &Ctx, step: i64, a: &Value) -> Out {
+    let id = arg_int(a, "campaign_id")?;
+    if crate::agent_commands::resumes_posting(ctx, id)? {
+        return crate::agent_commands::run(ctx, step, &json!({"command": "campaign.resume", "args": {"id": id}}));
+    }
+    set_campaign_state(ctx, a, "campaign.resume")
 }
 
 fn set_campaign_state(ctx: &Ctx, a: &Value, command: &str) -> Out {

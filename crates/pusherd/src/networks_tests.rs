@@ -630,6 +630,10 @@ fn a_lost_answer_at_the_end_of_a_youtube_upload_is_settled_by_asking_the_session
     rpc(&e, "slot.publish", publish_opts(slot, "SELF_ONLY")).unwrap();
     let p = wait_publish(&e, slot, "failed");
     assert!(!p.retry && p.error.as_deref().unwrap().contains("YouTube Studio"), "{p:?}");
+    // An attempt that may have posted is never turned into "nothing was published".
+    let at = lock(&e.store).get_slot(slot).unwrap().unwrap().at;
+    crate::scheduler::tick(&e.store, at + 7 * 24 * 3600, 3600).unwrap();
+    assert_ne!(slot_state(&e, slot), SlotState::Missed);
 }
 
 #[test]

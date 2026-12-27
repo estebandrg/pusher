@@ -299,6 +299,8 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
     }
     let attempt = lock(store).get_publish(id).ok().flatten();
     let draft = attempt.as_ref().is_some_and(|p| p.mode == "draft");
+    // An error on a followed attempt means the upload's answer was lost or cut: only then can the file be partial.
+    let lost = attempt.as_ref().is_some_and(|p| p.error.is_some());
     let started = attempt.map_or(i64::MAX, |p| p.created_at);
     let size = lock(store).get_slot(slot_id).ok().flatten().and_then(|s| std::fs::metadata(&s.output).ok()).map(|m| m.len());
     let (mut received, mut stalled) = (None, 0);
@@ -354,7 +356,7 @@ pub(crate) fn follow(store: &Shared, id: i64, slot_id: i64, account_id: i64, pub
             }
             // Only part of the file is there, and no more is coming.
             Ok((PostState::Processing(stage), _, bytes)) if stage == "PROCESSING_UPLOAD" => {
-                let partial = matches!((bytes, size), (Some(b), Some(s)) if b < s);
+                let partial = lost && matches!((bytes, size), (Some(b), Some(s)) if b < s);
                 stalled = if partial && bytes == received { stalled + 1 } else { 0 };
                 received = bytes;
                 let overdue = now.saturating_sub(started) > UPLOAD_DEADLINE_SECS;
@@ -935,7 +937,7 @@ mod tests {
         // Simulate a restart while TikTok was processing: the attempt is followed up, not lost.
         let (slot, _) = ready_slot(&e, 1 << 20);
         let id = lock(&e.store).begin_publish(slot, e.account, "SELF_ONLY", "c", 1).unwrap();
-        lock(&e.store).set_publish(id, "processing", Some("v_pub_file~v2-1.42"), None, false, 2).unwrap();
+        lock(&e.store).set_publish(id, "processing", Some("v_pub_file~v2-1.42"), Some(CHECKING), false, 2).unwrap();
         e.tt.state.lock().unwrap().script = vec!["PUBLISH_COMPLETE".into()];
         resume_processing(&e.store);
         resume_processing(&e.store); // a second call does not start a second follower

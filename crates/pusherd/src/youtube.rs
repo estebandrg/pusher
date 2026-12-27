@@ -237,8 +237,9 @@ fn landed(session: &str, size: u64, allow_http: bool) -> Landed {
         std::thread::sleep(Duration::from_millis(crate::publish::POLL_MS.load(Ordering::Relaxed)));
         match send(&Request::new("PUT", session, allow_http).header("Content-Length", "0").header("Content-Range", format!("bytes */{size}"))) {
             Ok(r) if r.status == 200 || r.status == 201 => return yt::parse_uploaded(&r.body).map_or(Landed::Unknown, Landed::Yes),
-            Ok(_) => return Landed::No,
-            Err(_) => {}
+            Ok(r) if r.status == 308 => return Landed::No,
+            // A refused question says nothing about the file.
+            Ok(_) | Err(_) => {}
         }
     }
     Landed::Unknown

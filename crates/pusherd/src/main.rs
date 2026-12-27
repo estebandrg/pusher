@@ -111,7 +111,10 @@ fn main() -> ExitCode {
         }
     }
     match store.fail_interrupted_publishes(scheduler::unix_now()) {
-        Ok(n) if n > 0 => println!("pusherd: marked {n} interrupted publish attempt(s) as failed"),
+        Ok(n) if n > 0 => {
+            println!("pusherd: marked {n} interrupted publish attempt(s) as failed");
+            notify::interrupted(&store);
+        }
         Ok(_) => {}
         Err(e) => {
             eprintln!("pusherd: publish recovery failed: {e}");
