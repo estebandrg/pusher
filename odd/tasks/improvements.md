@@ -12,7 +12,7 @@ S7 An account with active campaigns is not deleted.
 T1 S1 inline done
 T2 S2 inline done
 T3 S3 S7 inline done
-T4 S4 inline
+T4 S4 worker done
 T5 S5 worker done
 T6 S6 worker done
 T7 next audit round
