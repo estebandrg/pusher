@@ -257,6 +257,7 @@ impl PusherApp {
                     ))),
             );
         }
+        page = page.children(self.recovery_view(!missed.is_empty(), &zone, cx));
         let body = if prefs.calendar_agenda {
             self.agenda(&days, &zone, false, cx)
         } else {

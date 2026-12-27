@@ -373,6 +373,13 @@ impl PusherApp {
                 })))
         });
 
+        let (generate, approve) = (form.auto_generate, form.auto_approve);
+        let variants = column()
+            .child(row_bar().child(self.campaign_chip("campaign-auto-generate".into(), "Auto-generate".into(), generate, move |f| f.set_auto_generate(!generate), cx)))
+            .child(quiet("When approved variants run short, the Variant writer drafts more, at most once a day.".into()))
+            .child(row_bar().child(self.campaign_chip("campaign-auto-approve".into(), "Auto-approve".into(), approve, move |f| f.set_auto_approve(!approve), cx)))
+            .child(quiet("The drafts written by auto-generate are approved without your review. Needs auto-generate.".into()));
+
         let preview = form.preview.as_ref().map(|p| {
             let shown = p.rows.len() as u64;
             column()
@@ -407,6 +414,7 @@ impl PusherApp {
             .child(mode)
             .child(cadence)
             .child(dates)
+            .child(variants)
             .child(auto)
             .children(privacy)
             .children(preview)

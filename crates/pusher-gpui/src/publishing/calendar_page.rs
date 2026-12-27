@@ -3,6 +3,7 @@ mod automation_ui;
 mod campaign_form_ui;
 mod planner;
 mod orbit;
+mod recovery_ui;
 
 use crate::decisions::{button, icon_action};
 use crate::flow_model::{
@@ -12,6 +13,7 @@ use crate::flow_model::{
 use crate::overview_model::{self as om, Kind, OvPublish, OvSlot};
 use super::automation::Automation;
 use super::campaign_model::{self, Campaign};
+use super::recovery::{Busy, Recovery};
 use crate::posts_page::Thumb;
 use crate::studio::{Tone, chip_button, note, now_secs, pill};
 use crate::tokens::{self, hex_a, muted};
@@ -72,6 +74,7 @@ pub(crate) struct Overview {
     form: Option<campaign_form_ui::FormView>,
     forms_opened: u64,
     automation: Automation,
+    recovery: Option<Recovery>,
 }
 
 struct OpenCampaign {
@@ -110,6 +113,7 @@ impl Overview {
             form: None,
             forms_opened: 0,
             automation: Automation::default(),
+            recovery: None,
         }
     }
 }

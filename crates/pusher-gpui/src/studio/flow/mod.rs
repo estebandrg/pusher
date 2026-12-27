@@ -352,6 +352,7 @@ impl PusherApp {
             .overflow_y_scroll()
             .flex_col()
             .gap_4()
+            .children(self.attention_card())
             .child(hero)
             .child(pipeline)
             .child(
@@ -365,6 +366,36 @@ impl PusherApp {
                     .child(team),
             )
             .into_any_element()
+    }
+
+    fn attention_card(&self) -> Option<Div> {
+        let a = &self.studio.attention;
+        if a.hidden() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_2()
+                .p_3()
+                .rounded(px(14.))
+                .border_1()
+                .border_color(hex_a(tokens::PEACH, 0x60))
+                .bg(hex_a(tokens::PEACH, 0x12))
+                .child(heading("Needs attention"))
+                .children(a.items.iter().map(|item| {
+                    let (icon, hue) = if item.high { ("circle-x", tokens::ACCENT_STRONG) } else { ("triangle-alert", tokens::PEACH) };
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(ui::icon(icon, 15., rgb(hue)))
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(item.text.clone()))
+                }))
+                .children(a.error.as_ref().map(|e| note(Tone::Bad, e))),
+        )
     }
 
     fn flow_templates(&self, cx: &mut Context<Self>) -> AnyElement {

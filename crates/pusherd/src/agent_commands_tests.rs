@@ -1342,3 +1342,47 @@ fn public_footage_needs_opt_in_and_a_separate_bound_approval() {
     assert!(confirm(&e,&pending_id(&rows[0])).unwrap_err().contains("Studio"));
     assert!(ls(&e.lib).is_empty());
 }
+
+#[test]
+fn s17_the_agent_moves_missed_posts_at_once_but_keeping_auto_publish_waits_for_the_owner() {
+    let e = env();
+    let missed = |title: &str| {
+        let st = lock(&e.store);
+        let a = st.account_by_handle("@missed").unwrap().map(|a| a.id).unwrap_or_else(|| {
+            let id = st.add_account("@missed", "", 0, 1).unwrap();
+            st.link_account(DEFAULT_WORKSPACE, id).unwrap();
+            id
+        });
+        let new = pusher_core::slots::NewSlot { account: "@missed".into(), at: 1_000_000, local_hour: 3, title: title.into(), project_dir: format!("/p/{title}").into(), output: format!("/nowhere/{title}.mp4").into() };
+        let id = st.add_slot(DEFAULT_WORKSPACE, &new).unwrap();
+        st.set_slot_account(id, a).unwrap();
+        st.set_slot_auto_publish(id, Some(&json!({"privacy_level": "SELF_ONLY"}))).unwrap();
+        st.transition_slot(id, pusher_core::slots::SlotState::Missed, None).unwrap();
+        id
+    };
+    let slot = |id: i64| {
+        let st = lock(&e.store);
+        (st.get_slot(id).unwrap().unwrap().state.as_str(), st.slot_auto_publish(id).unwrap().is_some())
+    };
+    let (one, two) = (missed("one"), missed("two"));
+    let later = crate::scheduler::unix_now() + 3 * 86_400;
+    let (_, st) = chat(&e, "qué se perdió", Plan::new(done_after(1, vec![pusher("attention.list", json!({})), pusher("missed.plan", json!({}))])));
+    assert!(st.iter().all(|s| s["status"] == "done" && s["data"]["pending"].is_null()), "{st:#?}");
+    let (_, st) = chat(&e, "muévelo", Plan::new(done_after(1, vec![pusher("missed.apply", json!({"moves": [{"slot_id": one, "at": later}]}))])));
+    assert_eq!((st[0]["status"].as_str(), &st[0]["data"]["result"]), (Some("done"), &json!({"moved": 1})), "{st:#?}");
+    assert_eq!(slot(one), ("planned", false));
+
+    let keep = json!({"moves": [{"slot_id": two, "at": later + 7200}], "keep_auto_publish": true});
+    let (_, st) = chat(&e, "muévelo y que salga solo", Plan::new(done_after(1, vec![pusher("missed.apply", keep)])));
+    assert_eq!(st[0]["data"]["pending"]["state"], "waiting", "{st:#?}");
+    assert!(st[0]["data"]["pending"]["summary"].as_str().unwrap().contains("by itself"), "{st:#?}");
+    assert_eq!(slot(two), ("missed", true), "nothing moved yet");
+    assert_eq!(confirm(&e, &pending_id(&st[0])).unwrap()["result"], json!({"moved": 1}));
+    assert_eq!(slot(two), ("planned", true));
+
+    // A move that cannot be applied is refused before the owner is asked.
+    let bad = json!({"moves": [{"slot_id": one, "at": later}], "keep_auto_publish": true});
+    let (_, st) = chat(&e, "otra vez", Plan::new(done_after(1, vec![pusher("missed.apply", bad)])));
+    assert_eq!(st[0]["status"], "failed", "{st:#?}");
+    assert!(st[0]["data"]["pending"].is_null());
+}

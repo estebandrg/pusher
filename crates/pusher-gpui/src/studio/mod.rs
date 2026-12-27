@@ -4,6 +4,7 @@
 
 use crate::chat_search;
 use crate::decisions::button;
+use crate::publishing::attention::Attention;
 pub(crate) mod flow_model;
 use flow_model::*;
 use crate::tokens::{self, hex_a, muted};
@@ -79,6 +80,7 @@ pub(crate) struct Studio {
     media_selected: Option<std::path::PathBuf>,
     /// How many library tiles the Media tab draws.
     media_shown: usize,
+    attention: Attention,
     board: Vec<BoardColumn>,
     accounts: Vec<AccountView>,
     available_accounts: Vec<AccountView>,
@@ -169,6 +171,7 @@ impl Studio {
             thumbing: false,
             media_shown: crate::studio::previews::MEDIA_PAGE,
             media_selected: dev_var("PUSHER_MEDIA_PICK").map(std::path::PathBuf::from),
+            attention: Attention::default(),
             board: vec![],
             accounts: vec![],
             available_accounts: vec![],
@@ -303,6 +306,7 @@ impl PusherApp {
                 let Some(client) = client else { continue };
                 let reply = cx.background_executor().spawn(async move { client.call("board.get", &json!({}), SHORT) }).await;
                 if this.update(cx, |app, cx| {
+                    app.attention_load(cx);
                     if let Ok(v) = reply {
                         app.studio.board = parse_board(&v);
                         cx.notify();
@@ -312,7 +316,27 @@ impl PusherApp {
         }).detach();
     }
 
+    fn attention_load(&mut self, cx: &mut Context<Self>) {
+        let ticket = self.studio.attention.ask();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let workspace = client.workspace;
+            let reply = cx.background_executor().spawn(async move { client.call("attention.list", &json!({}), SHORT) }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace {
+                    return;
+                }
+                app.studio.attention.answered(ticket, reply);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn studio_page_opened(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Studio {
+            self.attention_load(cx);
+        }
         if page == Page::Studio && self.studio.tab == Tab::Media {
             self.refresh_media(cx);
         }
@@ -326,6 +350,7 @@ impl PusherApp {
 
     fn studio_reload(&mut self, cx: &mut Context<Self>) {
         self.studio.load = Load::Loading;
+        self.attention_load(cx);
         if self.studio.show_usage {
             self.load_storage(cx);
         }

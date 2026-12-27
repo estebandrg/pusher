@@ -59,6 +59,8 @@ pub(crate) struct Form {
     pub weekly: bool,
     pub weekdays: Vec<&'static str>,
     pub auto: Auto,
+    pub auto_generate: bool,
+    pub auto_approve: bool,
     pub busy: Option<Step>,
     pub preview: Option<Preview>,
     pub error: Option<String>,
@@ -79,6 +81,8 @@ impl Form {
             weekly: false,
             weekdays: vec![],
             auto: Auto::Off,
+            auto_generate: false,
+            auto_approve: false,
             busy: None,
             preview: None,
             error: None,
@@ -107,6 +111,8 @@ impl Form {
         if !campaign["auto_publish"].is_null() {
             form.auto = Auto::Keep;
         }
+        form.auto_generate = campaign["auto_generate"] == true;
+        form.auto_approve = campaign["auto_approve"] == true;
         form.original = Some(campaign.clone());
         Some(form)
     }
@@ -179,6 +185,18 @@ impl Form {
         }
     }
 
+    pub(crate) fn set_auto_generate(&mut self, on: bool) {
+        if self.auto_generate != on && self.touch() {
+            self.auto_generate = on;
+        }
+    }
+
+    pub(crate) fn set_auto_approve(&mut self, on: bool) {
+        if self.auto_approve != on && self.touch() {
+            self.auto_approve = on;
+        }
+    }
+
     /// Everything the form says, except the consent.
     fn fields(&self) -> Map<String, Value> {
         let typed = |f: Field| self.text(f).trim();
@@ -228,14 +246,19 @@ impl Form {
         let consent = self.consent()?;
         let Some(original) = &self.original else {
             body.extend(consent.map(|c| ("auto_publish".to_owned(), c)));
+            for (key, on) in [("auto_generate", self.auto_generate), ("auto_approve", self.auto_approve)] {
+                if on {
+                    body.insert(key.into(), true.into());
+                }
+            }
             let command = if step == Step::Preview { "campaign.preview" } else { "campaign.create" };
             return Ok((command, Value::Object(body)));
         };
         if step == Step::Preview {
             body.extend(consent.filter(|c| !c.is_null()).map(|c| ("auto_publish".to_owned(), c)));
-            for key in ["horizon_days", "auto_generate", "auto_approve"] {
-                body.insert(key.into(), original[key].clone());
-            }
+            body.insert("horizon_days".into(), original["horizon_days"].clone());
+            body.insert("auto_generate".into(), self.auto_generate.into());
+            body.insert("auto_approve".into(), self.auto_approve.into());
             return Ok(("campaign.preview", Value::Object(body)));
         }
         let before = Self::edit(original).map(|f| f.fields()).unwrap_or_default();
@@ -249,6 +272,11 @@ impl Form {
             }
         }
         changed.extend(consent.map(|c| ("auto_publish".to_owned(), c)));
+        for (key, on) in [("auto_generate", self.auto_generate), ("auto_approve", self.auto_approve)] {
+            if on != (original[key] == true) {
+                changed.insert(key.into(), on.into());
+            }
+        }
         if changed.is_empty() {
             return Err(NOTHING.into());
         }
@@ -468,6 +496,43 @@ mod tests {
         assert_eq!(f.request(Step::Preview).unwrap(), ("campaign.preview", json!({"name": "Late", "template_id": 3, "accounts": [1, 2],
             "times": ["18:00", "21:00"], "time_mode": "each", "every_days": 2, "time_zone": "UTC", "starts_on": "2027-01-01", "ends_on": "2027-02-01",
             "horizon_days": 7, "auto_generate": true, "auto_approve": false})));
+    }
+
+    #[test]
+    fn writing_and_approving_variants_are_off_until_chosen() {
+        let mut f = filled();
+        assert!(!f.auto_generate && !f.auto_approve);
+        assert!(send(&f).get("auto_generate").is_none() && send(&f).get("auto_approve").is_none());
+        f.set_auto_generate(true);
+        f.set_auto_approve(true);
+        for step in [Step::Preview, Step::Save] {
+            let body = f.request(step).unwrap().1;
+            assert_eq!((&body["auto_generate"], &body["auto_approve"]), (&json!(true), &json!(true)));
+        }
+    }
+
+    #[test]
+    fn an_edit_sends_the_variant_switches_only_when_changed() {
+        let mut f = Form::edit(&stored(consent())).unwrap();
+        assert!(f.auto_generate && !f.auto_approve);
+        f.set_auto_approve(true);
+        assert_eq!(send(&f), json!({"id": 9, "auto_approve": true}));
+        let preview = f.request(Step::Preview).unwrap().1;
+        assert_eq!((&preview["auto_generate"], &preview["auto_approve"]), (&json!(true), &json!(true)));
+        f.set_auto_approve(false);
+        f.set_auto_generate(false);
+        assert_eq!(send(&f), json!({"id": 9, "auto_generate": false}));
+        f.set_auto_generate(true);
+        assert_eq!(f.request(Step::Save), Err("Nothing has changed.".into()));
+    }
+
+    #[test]
+    fn a_variant_switch_makes_the_preview_stale() {
+        let mut f = filled();
+        let (_, _, stamp) = f.begin(Step::Preview).unwrap();
+        f.answered(stamp, Step::Preview, Ok(reply()));
+        f.set_auto_generate(true);
+        assert_eq!(f.preview, None);
     }
 
     fn reply() -> Value {

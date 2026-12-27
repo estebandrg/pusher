@@ -120,7 +120,7 @@ impl DaemonClient {
 
 fn workspace_body(id: i64, name: &str, body: &serde_json::Value) -> serde_json::Value {
     let mut scoped = body.clone();
-    if name.starts_with("slot.") || name.starts_with("campaign.") || name.starts_with("experiment.") || matches!(name,
+    if name.starts_with("slot.") || name.starts_with("campaign.") || name.starts_with("experiment.") || name.starts_with("missed.") || name == "attention.list" || matches!(name,
         "models.test" | "template.create" | "template.list" | "template.get" |
         "template.analyze" | "variants.generate" | "variants.list" | "variant.set_status" |
         "variant.schedule" | "variant.unschedule" | "ai.job" | "account.add" |
@@ -219,7 +219,7 @@ mod workspace_tests {
 
     #[test]
     fn scopes_campaign_commands_but_not_global_settings() {
-        for command in ["experiment.list", "experiment.cancel", "experiment.promote", "campaign.list", "campaign.pause", "campaign.resume", "sound.create", "chat.plan", "account.list", "account.add", "slot.add", "plan.accept",
+        for command in ["attention.list", "missed.plan", "missed.apply", "experiment.list", "experiment.cancel", "experiment.promote", "campaign.list", "campaign.pause", "campaign.resume", "sound.create", "chat.plan", "account.list", "account.add", "slot.add", "plan.accept",
                         "chat.agent", "agent.get", "agent.stop", "agent.confirm", "agent.cancel", "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check", "music.create", "music.generate", "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import", "voice.search", "voice.get", "voice.create", "variant.get", "variant.set_audio", "variant.voiceover"] {
             assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
         }

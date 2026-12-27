@@ -220,3 +220,18 @@ fn the_flags_from_before_still_answer_the_same() {
         assert!(out.stdout.is_empty() && text(&out).starts_with("Usage: pusherd"), "{}", text(&out));
     }
 }
+
+#[test]
+fn s16_status_says_so_when_the_service_is_not_running() {
+    let s = Scratch::new("status");
+    let out = s.run(&["status"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("pusherd: the service is not running ({}); start pusherd first\n", s.0.join("data").display())
+    );
+    assert!(fs::read_dir(s.0.join("data")).unwrap().next().is_none(), "nothing was created");
+    assert_eq!(s.run(&["status", "now"]).status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&s.run(&["--help"]).stdout).contains("status  "));
+}
