@@ -135,6 +135,8 @@ pub(crate) const COMMANDS: &[Cmd] = &[
     // --- metrics, usage, board ---
     c("metrics.post", Ws, NOW, false, "{slot_id}", "report"),
     c("metrics.overview", Ws, NOW, false, "{since?: unix seconds}", "overview"),
+    c("metrics.export", Ws, NOW, false, "{}: writes a CSV of this workspace's posts and their latest numbers into exports/ of the library", "{path, relative, rows}"),
+    c("storage.summary", Global, NOW, false, "{}: disk bytes over all workspaces", "{renders, projects, library, trash, backups, total, unreadable}"),
     c("usage.summary", Global, NOW, false, "{since?}", "{rows}"),
     c("usage.daily", Global, NOW, false, "{since?, offset?}", "{rows}"),
     c("board.get", Ws, NOW, false, "{}", "{columns}"),

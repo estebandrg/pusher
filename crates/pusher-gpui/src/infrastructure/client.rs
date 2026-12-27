@@ -124,7 +124,7 @@ fn workspace_body(id: i64, name: &str, body: &serde_json::Value) -> serde_json::
         "models.test" | "template.create" | "template.list" | "template.get" |
         "template.analyze" | "variants.generate" | "variants.list" | "variant.set_status" |
         "variant.schedule" | "variant.unschedule" | "ai.job" | "account.add" |
-        "metrics.post" | "metrics.overview" | "account.list" | "board.get" | "slots.overview" | "publish.status" |
+        "metrics.post" | "metrics.overview" | "metrics.export" | "account.list" | "board.get" | "slots.overview" | "publish.status" |
         "chat.plan" | "plan.get" | "plan.accept" | "rules.check" | "chat.agent" | "agent.get" | "agent.stop" | "agent.confirm" | "agent.cancel" |
         "sound.create" | "music.create" | "music.generate" | "youtube.search" | "youtube.import" | "footage.analyze" | "catalog.search" | "catalog.fetch" | "openverse.search" | "openverse.import" | "voice.search" | "voice.get" | "voice.create" | "variant.get" | "variant.set_audio" | "variant.voiceover"
     ) {
@@ -148,6 +148,13 @@ pub fn parse_reply(reply: &str) -> Result<serde_json::Value, String> {
 mod connect_tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn the_metrics_export_is_of_this_workspace_and_storage_is_of_all() {
+        let body = serde_json::json!({});
+        assert_eq!(workspace_body(3, "metrics.export", &body)["workspace"], 3);
+        assert_eq!(workspace_body(3, "storage.summary", &body), body);
+    }
 
     #[test]
     fn a_socket_nobody_listens_on_fails_at_once_with_a_connect_error() {

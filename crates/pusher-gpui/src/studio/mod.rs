@@ -60,6 +60,8 @@ pub(crate) enum Tone {
     Bad,
 }
 
+mod storage;
+
 pub(crate) struct Studio {
     tab: Tab,
     queue: Queue,
@@ -94,6 +96,8 @@ pub(crate) struct Studio {
     fish_has_key: bool,
     fish_model: String,
     fish_focus: FocusHandle,
+    storage: Option<Result<Value, String>>,
+    storage_loading: bool,
     acc_confirm: Option<i64>,
     link_on: Vec<bool>,
     sched_open: Option<i64>,
@@ -180,6 +184,8 @@ impl Studio {
             fish_has_key: false,
             fish_model: String::new(),
             fish_focus: cx.focus_handle().tab_stop(true),
+            storage: None,
+            storage_loading: false,
             acc_confirm: None,
             link_on: LINK_SCOPES.iter().map(|s| s.3).collect(),
             sched_open: None,
@@ -318,6 +324,9 @@ impl PusherApp {
 
     fn studio_reload(&mut self, cx: &mut Context<Self>) {
         self.studio.load = Load::Loading;
+        if self.studio.show_usage {
+            self.load_storage(cx);
+        }
         let client = self.client.clone();
         let days = self.studio.usage_days;
         cx.spawn(async move |this, cx| {

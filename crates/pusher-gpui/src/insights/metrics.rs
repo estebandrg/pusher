@@ -25,6 +25,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn an_export_reports_its_file_or_the_refusal_as_it_is() {
+        let done = |rows| export_outcome(&Ok(json!({"path": "/ws/media/exports/m.csv", "rows": rows})));
+        assert_eq!(done(2), Ok("Exported 2 posts to /ws/media/exports/m.csv".into()));
+        assert_eq!(done(1), Ok("Exported 1 post to /ws/media/exports/m.csv".into()));
+        assert_eq!(export_outcome(&Err("Could not write the export: full".into())), Err("Could not write the export: full".into()));
+        assert!(export_outcome(&Ok(json!({}))).is_err());
+    }
+
+    #[test]
     fn ranks_by_views_and_distinguishes_unmeasured_posts() {
         let rows = json!([{"views": 0}, {"views": 200}]);
         assert_eq!(ranked(&rows)[0]["views"], 200);
@@ -43,6 +52,15 @@ mod tests {
 use crate::decisions::{button, icon_action};
 use serde_json::json;
 
+/// What to say about a `metrics.export` reply; a refusal is shown as the daemon wrote it.
+fn export_outcome(reply: &Result<Value, String>) -> Result<String, String> {
+    let data = reply.as_ref().map_err(Clone::clone)?;
+    let (Some(path), Some(count)) = (data["path"].as_str(), data["rows"].as_u64()) else {
+        return Err("The service did not say where the export is.".into());
+    };
+    Ok(format!("Exported {count} {} to {path}", if count == 1 { "post" } else { "posts" }))
+}
+
 pub struct Dashboard {
     days: u64,
     platform: Option<&'static str>,
@@ -50,6 +68,8 @@ pub struct Dashboard {
     generation: u64,
     report: Option<Value>,
     pub error: Option<String>,
+    exporting: bool,
+    export: Option<Result<String, String>>,
 }
 
 impl Dashboard {
@@ -61,6 +81,8 @@ impl Dashboard {
             generation: 0,
             report: None,
             error: None,
+            exporting: false,
+            export: None,
         }
     }
     pub fn account(&self, id: i64) -> Option<Div> {
@@ -440,6 +462,28 @@ impl PusherApp {
         cx.notify()
     }
 
+    fn export_metrics(&mut self, cx: &mut Context<Self>) {
+        if self.metrics.exporting {
+            return;
+        }
+        self.metrics.exporting = true;
+        self.metrics.export = None;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { client.call("metrics.export", &json!({}), Duration::from_secs(30)) })
+                .await;
+            let _ = this.update(cx, |a, c| {
+                a.metrics.exporting = false;
+                a.metrics.export = Some(export_outcome(&reply));
+                c.notify()
+            });
+        })
+        .detach();
+        cx.notify()
+    }
+
     pub(crate) fn metrics_link(&self, id: i64, cx: &mut Context<Self>) -> Stateful<Div> {
         icon_action(SharedString::from(format!("metrics-{id}")), "activity", "View metrics")
         .on_click(cx.listener(move |a, _, _, c| {
@@ -486,14 +530,22 @@ impl PusherApp {
                     a.refresh_metrics(c)
                 }))
             }));
+            header = header.child(
+                button("metrics-export", if m.exporting { "Exporting…" } else { "Export CSV" }, false)
+                    .on_click(cx.listener(|a, _, _, c| a.export_metrics(c))),
+            );
         }
+        let export = m.export.as_ref().filter(|_| m.slot.is_none()).map(|outcome| match outcome {
+            Ok(text) => caption(text.clone()).text_color(rgb(tokens::MINT)),
+            Err(text) => caption(text.clone()).text_color(rgb(tokens::PEACH)),
+        });
         let content = match (&m.report, &m.error) {
             (Some(data), _) if m.slot.is_some() => history(data),
             (Some(data), _) => overview(data, m.days, m.platform, self.settings.density(Area::Metrics), cx),
             (_, Some(error)) => caption(error.clone()).text_color(rgb(tokens::PEACH)),
             _ => caption("Loading workspace metrics…"),
         };
-        let experiments = if m.slot.is_none() { self.experiments_card(cx) } else { None };
+        let experiments = m.slot.is_none().then(|| self.experiments_card(cx));
         div()
             .flex()
             .flex_col()
@@ -507,6 +559,7 @@ impl PusherApp {
                         .on_click(cx.listener(|a, _, _, c| a.refresh_metrics(c))),
                 ),
             )
+            .children(export)
             .child(
                 div()
                     .id(if m.slot.is_some() {

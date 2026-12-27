@@ -49,6 +49,27 @@ impl Space {
     }
 }
 
+const DEFAULT_ID: i64 = 1;
+
+/// Exactly what `workspace.remove` does.
+fn removal_warning(space: &Space) -> String {
+    format!(
+        "Removes “{}” from Pusher and unlinks its accounts (the accounts stay). No files are deleted: its media, trash, projects and renders stay in {}, but the app no longer shows them and the workspace cannot be added back. A workspace that still has templates, posts or AI work is not removed.",
+        space.name,
+        space.root.display()
+    )
+}
+
+/// The workspace to open instead, when the one removed is the one in this window.
+fn after_removal(list: &[Space], removed: i64, active: i64, data_dir: PathBuf) -> Option<Space> {
+    (removed == active).then(|| {
+        list.iter()
+            .find(|w| w.id == DEFAULT_ID)
+            .cloned()
+            .unwrap_or_else(|| Space { id: DEFAULT_ID, name: "Default".into(), root: data_dir })
+    })
+}
+
 pub(crate) struct Switcher {
     active: Space,
     pub open: bool,
@@ -58,6 +79,8 @@ pub(crate) struct Switcher {
     name: chat_search::SearchQuery,
     /// The name field renames the open workspace instead of creating one.
     renaming: bool,
+    /// The workspace whose removal waits for the second click.
+    removing: Option<i64>,
     focus: FocusHandle,
 }
 
@@ -75,6 +98,7 @@ impl Switcher {
             error: None,
             name: Default::default(),
             renaming: false,
+            removing: None,
             focus: cx.focus_handle().tab_stop(true),
         }
     }
@@ -174,6 +198,7 @@ impl PusherApp {
             .child(ui::icon(if self.spaces.open { "chevron-down" } else { "chevron-right" }, 13., rgb(tokens::ACCENT)))
             .on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                 app.spaces.open = !app.spaces.open;
+                app.spaces.removing = None;
                 if app.spaces.open {
                     app.notif_open = false;
                     app.settings_open = false;
@@ -210,6 +235,43 @@ impl PusherApp {
             });
         })
         .detach();
+    }
+
+    fn remove_space(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces.busy {
+            return;
+        }
+        self.spaces.busy = true;
+        self.spaces.error = None;
+        let client = self.client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { client.call("workspace.remove", &json!({"id":id}), Duration::from_secs(4)) })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.spaces.busy = false;
+                app.spaces.removing = None;
+                match reply {
+                    Ok(_) => {
+                        app.spaces.list.retain(|w| w.id != id);
+                        let next = after_removal(&app.spaces.list, id, app.spaces.active.id, app.client.data_dir());
+                        if let Some(space) = next {
+                            // The removed one cannot stay open, so a failed save does not stop the switch.
+                            if let Err(e) = space.remember(&app.client) {
+                                eprintln!("pusher: workspace choice not remembered: {e}");
+                            }
+                            app.settings.flush();
+                            window.replace_root(cx, |_, cx| Self::in_space(space, false, cx));
+                        }
+                    }
+                    Err(e) => app.spaces.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Put the open workspace's name in the field, or go back to creating.
@@ -258,7 +320,7 @@ impl PusherApp {
                     }
                     cx.notify();
                 }));
-            div()
+            let line = div()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -267,6 +329,40 @@ impl PusherApp {
                     decisions::icon_action("workspace-rename", if s.renaming { "x" } else { "pencil" }, if s.renaming { "Stop renaming" } else { "Rename workspace" })
                         .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.toggle_rename(window, cx)))
                 }))
+                .children((space.id != DEFAULT_ID).then(|| {
+                    let id = space.id;
+                    decisions::icon_action(("workspace-remove", id as u64), "trash", "Remove workspace")
+                        .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                            app.spaces.removing = Some(id);
+                            app.spaces.error = None;
+                            cx.notify();
+                        }))
+                }));
+            let confirm = (s.removing == Some(space.id)).then(|| {
+                let id = space.id;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(hex_a(tokens::PEACH, 0x70))
+                    .child(div().text_size(px(12.0)).child(removal_warning(space)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(decisions::button("workspace-remove-keep", "Keep", false).on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                                app.spaces.removing = None;
+                                cx.notify();
+                            })))
+                            .child(decisions::button("workspace-remove-confirm", "Remove workspace", true).on_click(cx.listener(
+                                move |app, _: &ClickEvent, window, cx| app.remove_space(id, window, cx),
+                            ))),
+                    )
+            });
+            div().flex().flex_col().gap_2().child(line).children(confirm)
         });
         let focus = s.focus.clone();
         div()
@@ -384,6 +480,19 @@ impl PusherApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_workspace_says_what_stays_and_leaves_it_only_if_it_was_open() {
+        let space = |id, name: &str| Space { id, name: name.into(), root: PathBuf::from(format!("/w/{id}")) };
+        let text = removal_warning(&space(2, "Cocina"));
+        for part in ["“Cocina”", "unlinks its accounts", "No files are deleted", "/w/2", "cannot be added back", "templates, posts or AI work"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let list = [space(2, "Cocina"), space(1, "Main")];
+        assert_eq!(after_removal(&list, 2, 2, "/data".into()), Some(space(1, "Main")));
+        assert_eq!(after_removal(&list, 2, 1, "/data".into()), None);
+        assert_eq!(after_removal(&[], 2, 2, "/data".into()), Some(Space { id: 1, name: "Default".into(), root: "/data".into() }));
+    }
 
     #[test]
     fn workspace_selection_survives_reopen_and_keeps_chat_history_separate() {

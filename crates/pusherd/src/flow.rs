@@ -93,7 +93,7 @@ fn make_workspace_dirs(root: &std::path::Path) -> Result<(), String> {
 
 /// Commands whose rows belong to a workspace. They take an optional
 /// `workspace`; without it they mean the default workspace.
-const SCOPED: [&str; 60] = [
+const SCOPED: [&str; 61] = [
     "sound.create", "music.create", "music.generate",
     "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "models.test", "template.create", "template.list", "template.get", "template.analyze", "variants.generate", "variants.list",
@@ -102,7 +102,7 @@ const SCOPED: [&str; 60] = [
     "campaign.create", "campaign.list", "campaign.get", "campaign.update", "campaign.pause", "campaign.resume", "campaign.remove", "campaign.preview",
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
     "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
-    "photos.create", "publish.photos", "publish.photos_status", "variant.get", "variant.set_audio", "variant.voiceover",
+    "photos.create", "publish.photos", "publish.photos_status", "variant.get", "variant.set_audio", "variant.voiceover", "metrics.export",
 ];
 const SCOPED_PLANS: [&str; 6] = ["agent.stop", "plan.get", "plan.accept", "agent.get", "agent.confirm", "agent.cancel"];
 
@@ -646,7 +646,7 @@ fn spawn<F: FnOnce() + Send + 'static>(f: F) {
 }
 
 /// Every command this module answers (the still and network modules list their own).
-pub(crate) const OURS: [&str; 88] = [
+pub(crate) const OURS: [&str; 90] = [
     "sound.create", "music.create", "music.generate",
     "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import",
     "agent.stop",
@@ -661,7 +661,7 @@ pub(crate) const OURS: [&str; 88] = [
     "experiment.create", "experiment.preview", "experiment.list", "experiment.get", "experiment.cancel", "experiment.promote",
 "library.list", "library.create_folder", "library.rename", "library.move", "library.delete", "library.trash_list", "library.restore", "library.empty_trash",
 "photos.create", "publish.photos", "publish.photos_status", "agent.confirm", "agent.cancel",
-"variant.get", "variant.set_audio", "variant.voiceover",
+"variant.get", "variant.set_audio", "variant.voiceover", "metrics.export", "storage.summary",
 ];
 
 /// A `publish.photos` request, every field read with its type checked (a wrong one is an error naming it).
@@ -737,6 +737,17 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
         let o = &map;
         let clock = crate::scheduler::unix_now;
         match name {
+            "metrics.export" => {
+                only(o, &[])?;
+                crate::export::metrics(store, ws, clock())
+            }
+            "storage.summary" => {
+                only(o, &[])?;
+                // The lock is released before the disk is walked.
+                let all = lock(store).list_workspaces().map_err(|e| e.to_string())?;
+                let roots = all.iter().map(workspace_root).collect::<Result<Vec<_>, _>>()?;
+                Ok(crate::storage::summary(&data_dir()?, &roots))
+            }
             "workspace.list" => {
                 only(o, &[])?;
                 let st = lock(store);

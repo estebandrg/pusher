@@ -21,7 +21,7 @@ pub use workspaces::{DEFAULT as DEFAULT_WORKSPACE, Owned, Workspace};
 pub use accounts::Account;
 pub use campaigns::{Campaign, Occurrence};
 pub use experiments::{Arm, ExpPost, Experiment, NO_DRAFT as NO_DRAFT_FOR_EXPERIMENT};
-pub use metrics::{MeasuredPost, Snapshot};
+pub use metrics::{ExportRow, MeasuredPost, Snapshot};
 pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, Variant};
 

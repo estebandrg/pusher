@@ -105,6 +105,27 @@ pub struct DayPost {
     pub views: i64,
 }
 
+/// One line of the metrics export: a post (or a slot published by hand) with its latest numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRow {
+    pub slot_id: i64,
+    pub account: String,
+    pub network: Option<String>,
+    pub title: String,
+    pub template: Option<String>,
+    pub variant: Option<String>,
+    pub scheduled_at: i64,
+    pub published_at: Option<i64>,
+    pub privacy: Option<String>,
+    pub visibility: Option<String>,
+    pub post_id: Option<String>,
+    pub measured_at: Option<i64>,
+    pub views: Option<i64>,
+    pub likes: Option<i64>,
+    pub comments: Option<i64>,
+    pub shares: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
     pub at: i64,
@@ -214,6 +235,38 @@ impl Store {
         }
         let Some(first) = latest.values().next().cloned() else { return Ok(None) };
         Ok(Some(latest.values().skip(1).fold(first, |a, s| Snapshot { post_id: a.post_id, at: a.at.max(s.at), views: a.views + s.views, likes: a.likes + s.likes, comments: a.comments + s.comments, shares: a.shares + s.shares })))
+    }
+
+    /// Every post of a workspace: one row per post id of a completed publish (one with none yet
+    /// still has its row), and one per slot the owner marked as published.
+    pub fn export_rows(&self, workspace: i64) -> rusqlite::Result<Vec<ExportRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.account,
+                    COALESCE(a.network, (SELECT MIN(network) FROM accounts WHERE handle = s.account GROUP BY handle HAVING COUNT(*) = 1)),
+                    s.title, t.name, v.title, s.at, COALESCE(pt.started_at, p.updated_at), p.privacy,
+                    CASE WHEN p.id IS NOT NULL THEN COALESCE(pt.visibility, 'untracked') END,
+                    i.post_id, m.at, m.views, m.likes, m.comments, m.shares
+             FROM slots s
+             LEFT JOIN publishes p ON p.slot_id = s.id AND p.status = 'complete' AND (p.mode = 'direct' OR EXISTS (SELECT 1 FROM post_tracking x WHERE x.publish_id = p.id))
+             LEFT JOIN post_tracking pt ON pt.publish_id = p.id
+             LEFT JOIN post_ids i ON i.publish_id = p.id
+             LEFT JOIN accounts a ON a.id = COALESCE(p.account_id, s.account_id)
+             LEFT JOIN variants v ON v.slot_id = s.id
+             LEFT JOIN templates t ON t.id = v.template_id
+             LEFT JOIN video_snapshots m ON m.id = (SELECT id FROM video_snapshots WHERE post_id = i.post_id ORDER BY at DESC, id DESC LIMIT 1)
+             WHERE s.workspace_id = ?1 AND (p.id IS NOT NULL OR s.state = 'published')
+             ORDER BY s.at, s.id, p.id, i.post_id",
+        )?;
+        stmt.query_map([workspace], |r| {
+            // A negative key stands for another network's own id.
+            let post_id = r.get::<_, Option<i64>>(10)?.map(|key| if key < 0 { self.post_external(key).unwrap_or_default() } else { key.to_string() });
+            Ok(ExportRow {
+                slot_id: r.get(0)?, account: r.get(1)?, network: r.get(2)?, title: r.get(3)?, template: r.get(4)?, variant: r.get(5)?,
+                scheduled_at: r.get(6)?, published_at: r.get(7)?, privacy: r.get(8)?, visibility: r.get(9)?, post_id,
+                measured_at: r.get(11)?, views: r.get(12)?, likes: r.get(13)?, comments: r.get(14)?, shares: r.get(15)?,
+            })
+        })?
+        .collect()
     }
 
     /// The measured public posts of one workspace published at or after `since`.

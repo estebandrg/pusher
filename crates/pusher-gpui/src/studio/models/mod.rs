@@ -88,6 +88,9 @@ impl PusherApp {
                 .text_size(px(13.)).child(label)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     app.studio.show_usage = usage;
+                    if usage {
+                        app.load_storage(cx);
+                    }
                     cx.notify();
                 }))
         });
@@ -95,7 +98,7 @@ impl PusherApp {
             let mut scroll = div().id(if s.show_usage { "usage-scroll" } else { "setup-scroll" })
                 .flex_1().min_h_0().overflow_y_scroll().px_1().pb_4();
             if s.show_usage {
-                return scroll.child(ui::reveal_choice("usage-in", self.models_charts(cx))).into_any_element();
+                return scroll.child(ui::reveal_choice("usage-in", self.models_charts(cx))).child(self.storage_card().mt_3()).into_any_element();
             }
             let roles = &s.roles[..s.roles.len().min(s.model_text.len())];
             let voice = roles.len();
