@@ -9,9 +9,9 @@ S5 The app shows a campaign's occurrences with their reasons and can remove it, 
 S6 The app shows an experiment's results per arm.
 S7 An account with active campaigns is not deleted.
 ## Tasks
-T1 S1 inline
-T2 S2 inline
-T3 S3 S7 inline
+T1 S1 inline done
+T2 S2 inline done
+T3 S3 S7 inline done
 T4 S4 inline
 T5 S5 inline
 T6 S6 inline
