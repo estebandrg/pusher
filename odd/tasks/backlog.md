@@ -36,3 +36,11 @@ S15 `pusherd autostart enable|disable|status` manages a systemd user unit for th
 T9 S12 S13 S14 S15 worker done (restore also pauses automatic publishing)
 T10 S12(app) worker done
 L4 Batch 3 defined by the agent under L1.
+
+## Batch 4
+S16 One "needs attention" list: accounts to relink, failed or uncertain posts, missed posts of the last 7 days, campaigns without approved variants, automatic publishing paused, disk low. Shown in the app and by `pusherd status`. Protocol: attention.list → {items:[{kind, severity: "high"|"low", text, slot_id?, account_id?, campaign_id?}]}, workspace-scoped (global items always included).
+S17 Missed posts can be moved to new times in one go: missed.plan → {moves:[{slot_id, title, account, at}]} proposes the next free times that keep the posting rules (same hour of day when possible), missed.apply {moves} applies exactly those; nothing moves without it, and automatic publishing consent is cleared on moved posts unless apply asks to keep it.
+S18 The campaign form offers auto-generate and auto-approve, off by default, each saying what it does.
+T11 S16 S17 worker (daemon)
+T12 S16(app) S17(app) S18 worker
+L5 Batch 4 defined by the agent under L1.
