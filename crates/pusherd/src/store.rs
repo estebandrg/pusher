@@ -24,6 +24,14 @@ pub use metrics::{MeasuredPost, Snapshot};
 pub use publish::Publish;
 pub use ai::{AiJob, BoardJob, Template, UsageEntry, Variant};
 
+/// What `withdraw_slot` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawn {
+    Cancelled,
+    Disarmed,
+    Left,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -256,6 +264,16 @@ impl Store {
             self.drop_queued_render(id).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Stop a post its campaign or experiment no longer wants. One not rendered yet is cancelled; a
+    /// rendered one stays in the calendar but no longer goes out by itself. Anything further stays.
+    pub fn withdraw_slot(&self, id: i64, reason: &str) -> Withdrawn {
+        match self.get_slot(id).ok().flatten().map(|s| s.state) {
+            Some(SlotState::Planned | SlotState::Creating) if self.transition_slot(id, SlotState::Cancelled, Some(reason)).is_ok() => Withdrawn::Cancelled,
+            Some(SlotState::Ready) if self.slot_auto_publish(id).ok().flatten().is_some() && self.set_slot_auto_publish(id, None).is_ok() => Withdrawn::Disarmed,
+            _ => Withdrawn::Left,
+        }
     }
 
     /// A render still waiting for a slot that no longer wants it must not take the worker.

@@ -76,7 +76,7 @@ pub fn delete(root: &Path, item: &Path) -> io::Result<Entry> {
     }
     let dir = trash.join(&id);
     let manifest = json!({"original": original, "deleted_at": deleted_at, "kind": kind.as_str()});
-    let written = fs::write(dir.join(MANIFEST), manifest.to_string()).and_then(|_| fs::rename(item, dir.join(PAYLOAD)));
+    let written = write_synced(&dir.join(MANIFEST), &manifest.to_string()).and_then(|_| fs::rename(item, dir.join(PAYLOAD)));
     if let Err(e) = written {
         // Nothing was moved; drop only the entry scaffolding we just made.
         let _ = fs::remove_file(dir.join(MANIFEST));
@@ -84,6 +84,21 @@ pub fn delete(root: &Path, item: &Path) -> io::Result<Entry> {
         return Err(e);
     }
     Ok(Entry { id, original, deleted_at, kind })
+}
+
+/// A power cut after the item moved must not leave an empty manifest behind.
+fn write_synced(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
+}
+
+/// A trashed item whose manifest cannot be read: listed so it can be seen and emptied.
+fn damaged(trash: &Path, id: &str) -> Option<Entry> {
+    let meta = fs::symlink_metadata(trash.join(id).join(PAYLOAD)).ok()?;
+    let deleted_at = fs::metadata(trash.join(id)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let kind = if meta.is_dir() { Kind::Folder } else { Kind::File };
+    Some(Entry { id: id.to_owned(), original: format!("Damaged item {id}"), deleted_at, kind })
 }
 
 fn read_entry(trash: &Path, id: &str) -> io::Result<Entry> {
@@ -97,7 +112,7 @@ fn read_entry(trash: &Path, id: &str) -> io::Result<Entry> {
     Ok(Entry { id: id.to_owned(), original, deleted_at: value["deleted_at"].as_u64().unwrap_or(0), kind })
 }
 
-/// Trash entries, oldest first. A library without trash lists nothing; damaged entries are skipped.
+/// Trash entries, oldest first. A library without trash lists nothing; damaged entries are listed as such.
 pub fn list(root: &Path) -> io::Result<Vec<Entry>> {
     let trash = plain_trash(root)?;
     let reader = match fs::read_dir(&trash) {
@@ -111,9 +126,8 @@ pub fn list(root: &Path) -> io::Result<Vec<Entry>> {
         if !item.file_type()?.is_dir() {
             continue;
         }
-        if let Ok(entry) = read_entry(&trash, &item.file_name().to_string_lossy()) {
-            entries.push(entry);
-        }
+        let id = item.file_name().to_string_lossy().into_owned();
+        entries.extend(read_entry(&trash, &id).ok().or_else(|| damaged(&trash, &id)));
     }
     entries.sort_by(|a, b| (a.deleted_at, a.id.len(), &a.id).cmp(&(b.deleted_at, b.id.len(), &b.id)));
     Ok(entries)

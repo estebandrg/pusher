@@ -224,7 +224,7 @@ A campaign is a standing instruction in a workspace ("post a new variant of this
 | `campaign.get` | `id`, optional `limit` (1-500, default 50) | the campaign plus `occurrences` |
 | `campaign.update` | `id` and any of `name`, `accounts`, `times`, `time_mode`, `every_days` or `weekdays`, `ends_on`, `horizon_days`, `auto_publish`, `auto_generate`, `auto_approve` | `{}` |
 | `campaign.pause` / `campaign.resume` | `id` | `{}`; idempotent |
-| `campaign.remove` | `id`, optional `cancel_future` (bool, default `false`) | `{"cancelled": n}` |
+| `campaign.remove` | `id`, optional `cancel_future` (bool, default `false`) | `{"cancelled": n, "disarmed": m}`: posts not rendered yet are cancelled; rendered ones stay but no longer post by themselves |
 | `campaign.preview` | the fields of `campaign.create`, **or** only `id` | `{"occurrences":[...], "total"}`; stores nothing |
 
 **Fields.**
@@ -269,7 +269,7 @@ A controlled comparison: 2-4 **arms**, each a group of approved variants (one po
 | `experiment.create` | `name`, `arms`, `accounts`, `times`, `time_zone`, optional `starts_on`, `metric`, `auto_publish` | `{"id", "posts"}` |
 | `experiment.list` | none | `{"experiments":[summary]}` (id, name, metric, status, arms, posts, measured, verdict `{leader, lift, confidence}`) |
 | `experiment.get` | `id` | the experiment with `status`, per-arm results and `verdict` |
-| `experiment.cancel` | `id` | `{"cancelled": n}` |
+| `experiment.cancel` | `id` | `{"cancelled": n, "disarmed": m}`, as for `campaign.remove` with `cancel_future` |
 | `experiment.promote` | `id`, `count` (1-10) | `{"job"}` |
 
 **Fields.** `name`: 1-120 chars on one line. `arms`: 2-4 objects `{label, variant_ids}`; labels 1-60 chars, distinct (case-insensitive); 1-6 variant ids each, all of the workspace, `approved` and unscheduled, none in two arms. `accounts`: 1-6 distinct accounts linked to the workspace. `times`: 2-6 distinct local `HH:MM` in different hours (one hour would break "never the same hour twice in a row"). `time_zone`: IANA name. `starts_on`: local date `YYYY-MM-DD`, not in the past, default tomorrow. `metric`: `views` (default) or `engagement` = (likes+comments+shares)/views. `auto_publish`: same shape and consent as `variant.schedule`. Errors are explicit, for example `arms must list 2-4 arms.`, `arm labels must not repeat.`, `Variant 7 is listed twice; a variant can be in only one arm, once.`, `Variant "X" is draft; only an approved variant that is not scheduled can be in an experiment.`, `@x is not linked to this workspace.`, `metric must be "views" or "engagement".`.

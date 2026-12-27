@@ -181,7 +181,12 @@ pub(crate) fn removed(name: &str, cancel: bool, reply: &Value) -> String {
         "Its planned posts stay in the calendar.".to_owned()
     } else {
         let n = reply["cancelled"].as_i64().unwrap_or_default();
-        format!("{} {} cancelled.", counted(n, "planned post"), if n == 1 { "was" } else { "were" })
+        let mut text = format!("{} {} cancelled.", counted(n, "planned post"), if n == 1 { "was" } else { "were" });
+        let kept = reply["disarmed"].as_i64().unwrap_or_default();
+        if kept > 0 {
+            text.push_str(&format!(" {} already rendered {} in the calendar and will not post by {}.", counted(kept, "post"), if kept == 1 { "stays" } else { "stay" }, if kept == 1 { "itself" } else { "themselves" }));
+        }
+        text
     };
     format!("“{name}” was removed. {after}")
 }

@@ -632,20 +632,19 @@ pub fn command(store: &Shared, ws: i64, name: &str, o: &Map<String, Value>, now:
             };
             let _one_at_a_time = EXTENDING.lock().unwrap_or_else(|e| e.into_inner());
             let st = lock(store);
-            let mut cancelled = 0;
+            let (mut cancelled, mut disarmed) = (0, 0);
             if cancel {
                 for slot in st.campaign_occurrences(id).map_err(|e| e.to_string())?.iter().filter(|o| o.outcome == "scheduled").filter_map(|o| o.slot_id) {
-                    // Only a slot still planned: one already rendering or posted stays.
-                    if st.get_slot(slot).ok().flatten().is_some_and(|s| s.state == SlotState::Planned)
-                        && st.transition_slot(slot, SlotState::Cancelled, Some("Cancelled with its campaign.")).is_ok()
-                    {
-                        cancelled += 1;
+                    match st.withdraw_slot(slot, "Cancelled with its campaign.") {
+                        crate::store::Withdrawn::Cancelled => cancelled += 1,
+                        crate::store::Withdrawn::Disarmed => disarmed += 1,
+                        crate::store::Withdrawn::Left => {}
                     }
                 }
                 st.sync_variants_from_slots().map_err(|e| e.to_string())?;
             }
             st.delete_campaign(id).map_err(|e| e.to_string())?;
-            Ok(json!({"cancelled": cancelled}))
+            Ok(json!({"cancelled": cancelled, "disarmed": disarmed}))
         }
         "campaign.preview" => {
             let st_c = if o.contains_key("id") {
@@ -1163,32 +1162,26 @@ mod tests {
         run(&e, T0);
         let slot_of = |id| rows(&e, id)[0].slot_id.unwrap();
         let (kept_slot, dropped_slot) = (slot_of(keep), slot_of(drop_it));
-        // A slot that already started rendering is not cancelled.
+        // A slot still rendering has posted nothing, so it is cancelled with the rest.
         let started = create(&e, json!({"name": "Third", "time_mode": "rotate", "times": ["22:00", "23:00"]}));
         run(&e, T0 + 60);
         let started_slot = slot_of(started);
         lock(&e.s).transition_slot(started_slot, SlotState::Creating, None).unwrap();
-        assert_eq!(cmd(&e, "campaign.remove", json!({"id": keep}), T0).unwrap(), json!({"cancelled": 0}));
+        assert_eq!(cmd(&e, "campaign.remove", json!({"id": keep}), T0).unwrap(), json!({"cancelled": 0, "disarmed": 0}));
         assert_eq!(lock(&e.s).get_slot(kept_slot).unwrap().unwrap().state, SlotState::Planned, "without cancel_future the slot stays");
         assert_eq!(cmd(&e, "campaign.get", json!({"id": keep}), T0).unwrap_err(), "There is no such campaign.");
-        assert_eq!(cmd(&e, "campaign.remove", json!({"id": drop_it, "cancel_future": true}), T0).unwrap(), json!({"cancelled": 1}));
+        assert_eq!(cmd(&e, "campaign.remove", json!({"id": drop_it, "cancel_future": true}), T0).unwrap(), json!({"cancelled": 1, "disarmed": 0}));
         let st = lock(&e.s);
         assert_eq!(st.get_slot(dropped_slot).unwrap().unwrap().state, SlotState::Cancelled);
         let freed = st.get_variant(vs[1]).unwrap().unwrap();
         assert_eq!((freed.status.as_str(), freed.slot_id), ("approved", None), "the variant is free again");
         drop(st);
-        assert_eq!(cmd(&e, "campaign.remove", json!({"id": started, "cancel_future": true}), T0).unwrap(), json!({"cancelled": 0}));
-        let rendering = slot_of_removed(&e, started);
-        assert_eq!(lock(&e.s).get_slot(rendering).unwrap().unwrap().state, SlotState::Creating, "a slot already rendering stays");
+        assert_eq!(cmd(&e, "campaign.remove", json!({"id": started, "cancel_future": true}), T0).unwrap(), json!({"cancelled": 1, "disarmed": 0}));
+        assert_eq!(lock(&e.s).get_slot(started_slot).unwrap().unwrap().state, SlotState::Cancelled, "a slot still rendering is cancelled too");
         assert_eq!(cmd(&e, "campaign.remove", json!({"id": drop_it}), T0).unwrap_err(), "There is no such campaign.");
         let last = create(&e, json!({"name": "Last"}));
         assert_eq!(cmd(&e, "campaign.remove", json!({"id": last, "cancel_future": "yes"}), T0).unwrap_err(), "cancel_future must be true or false");
         assert_eq!(lock(&e.s).list_campaigns(WS).unwrap().len(), 1, "a refused remove removes nothing");
-    }
-
-    fn slot_of_removed(e: &Env, _campaign: i64) -> i64 {
-        // The slot that was rendering: the only one not planned or cancelled.
-        lock(&e.s).list_slots().unwrap().iter().find(|s| s.state == SlotState::Creating).unwrap().id
     }
 
     // S6: preview.

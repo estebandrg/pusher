@@ -8,6 +8,7 @@
 use crate::campaigns::{clean_time, local_date, parse_date};
 use crate::flow::{Runner, Shared, lock, mine, only, parse_auto_publish, schedule_variant, start_variants_with};
 use crate::planner::{local_to_utc, parse_zone};
+use crate::store::Withdrawn;
 use crate::store::{Arm, ExpPost, Experiment, Owned, Store};
 use pusher_core::slots::{NewSlot, Slot, SlotState, check_rules};
 use serde_json::{Map, Value, json};
@@ -326,17 +327,19 @@ fn preview(st: &Store, spec: &Spec, now: i64) -> Result<Value, String> {
 
 // ---------------------------------------------------------------- create --
 
-/// Cancel the planned slots among `slots` and let their variants go back to approved. Returns how many
-/// were cancelled. Only a slot still planned: one already rendering or posted stays.
-fn release_slots(st: &Store, slots: &[i64], reason: &str) -> usize {
-    let mut cancelled = 0;
+/// Withdraw `slots` and let the variants of the cancelled ones go back to approved. Returns how many
+/// were cancelled and how many rendered ones stay but no longer post by themselves.
+fn release_slots(st: &Store, slots: &[i64], reason: &str) -> (usize, usize) {
+    let (mut cancelled, mut disarmed) = (0, 0);
     for slot in slots {
-        if st.get_slot(*slot).ok().flatten().is_some_and(|s| s.state == SlotState::Planned) && st.transition_slot(*slot, SlotState::Cancelled, Some(reason)).is_ok() {
-            cancelled += 1;
+        match st.withdraw_slot(*slot, reason) {
+            Withdrawn::Cancelled => cancelled += 1,
+            Withdrawn::Disarmed => disarmed += 1,
+            Withdrawn::Left => {}
         }
     }
     let _ = st.sync_variants_from_slots();
-    cancelled
+    (cancelled, disarmed)
 }
 
 /// The slots made so far by a `create`; given back (cancelled, variants freed) unless kept, also when a panic unwinds.
@@ -460,8 +463,11 @@ fn report(st: &Store, e: &Experiment) -> Report {
                 None if st.slot_has_completed_publish(post.slot_id).unwrap_or(false) => "untracked",
                 None => "none",
             };
+            // A rendered post whose publish failed for good stays `ready`: nothing more will come of it.
+            let dead = slot.as_ref().is_some_and(|s| s.state == SlotState::Ready)
+                && st.latest_publish(post.slot_id).ok().flatten().is_some_and(|p| p.status == "failed" && !p.retry);
             PostResult {
-                state: slot.as_ref().map_or("gone".into(), |s| s.state.as_str().to_owned()),
+                state: if dead { "failed".into() } else { slot.as_ref().map_or("gone".into(), |s| s.state.as_str().to_owned()) },
                 at: slot.as_ref().map(|s| s.at),
                 local_hour: slot.as_ref().map(|s| s.local_hour),
                 visibility,
@@ -650,9 +656,9 @@ pub fn command(store: &Shared, runner: &Runner, ws: i64, name: &str, o: &Map<Str
             let e = get(id_of(o)?)?;
             let st = lock(store);
             let slots: Vec<i64> = st.experiment_posts(e.id).map_err(|e| e.to_string())?.iter().map(|p| p.slot_id).collect();
-            let cancelled = release_slots(&st, &slots, "Cancelled with its experiment.");
+            let (cancelled, disarmed) = release_slots(&st, &slots, "Cancelled with its experiment.");
             st.set_experiment_cancelled(e.id, now).map_err(|e| e.to_string())?;
-            Ok(json!({"cancelled": cancelled}))
+            Ok(json!({"cancelled": cancelled, "disarmed": disarmed}))
         }
         "experiment.promote" => {
             only(o, &["id", "count"])?;
@@ -1219,9 +1225,29 @@ mod tests {
         assert_eq!(arm(&got, "A")["measured"], 0);
     }
 
+    #[test]
+    fn a_rendered_post_stops_posting_by_itself_on_cancel_and_a_dead_publish_finishes_the_experiment() {
+        let e = env("disarm", 1);
+        let a = variants(&e, "A", 1);
+        let b = variants(&e, "B", 1);
+        let id = rpc(&e, "experiment.create", spec(&e, &a, &b, 1, json!({"auto_publish": {"privacy_level": "SELF_ONLY"}}))).unwrap()["id"].as_i64().unwrap();
+        let slots = slots_of(&e, id);
+        let account = lock(&e.s).list_accounts().unwrap()[0].id;
+        for (_, _, slot) in &slots {
+            lock(&e.s).transition_slot(*slot, SlotState::Creating, None).unwrap();
+            lock(&e.s).transition_slot(*slot, SlotState::Ready, None).unwrap();
+            let mut st = lock(&e.s);
+            let publish = st.begin_publish(*slot, account, "SELF_ONLY", "", 1).unwrap();
+            st.set_publish(publish, "failed", None, Some("refused"), false, 2).unwrap();
+        }
+        assert_eq!(rpc(&e, "experiment.get", json!({"id": id})).unwrap()["status"], "finished");
+        assert_eq!(rpc(&e, "experiment.cancel", json!({"id": id})).unwrap(), json!({"cancelled": 0, "disarmed": 2}));
+        assert!(slots.iter().all(|(_, _, slot)| lock(&e.s).slot_auto_publish(*slot).unwrap().is_none()));
+    }
+
     // ------------------------------------------------------- S6 --
 
-    // S6: cancel frees the planned slots and their variants and keeps what already has numbers or is being made.
+    // S6: cancel frees what has not rendered and their variants, and keeps what already has numbers.
     #[test]
     fn s6_cancel_releases_planned_slots_and_keeps_measured_posts() {
         let e = env("cancel", 1);
@@ -1237,13 +1263,12 @@ mod tests {
         lock(&e.s).transition_slot(slots[1].2, SlotState::Creating, None).unwrap();
         lock(&e.s).sync_variants_from_slots().unwrap();
         let out = rpc(&e, "experiment.cancel", json!({"id": id})).unwrap();
-        assert_eq!(out["cancelled"], 2);
+        assert_eq!(out["cancelled"], 3);
         for (i, (_, variant, slot)) in slots.iter().enumerate() {
             let s = lock(&e.s).get_slot(*slot).unwrap().unwrap();
             let v = lock(&e.s).get_variant(*variant).unwrap().unwrap();
             match i {
                 0 => assert_eq!((s.state, v.status.as_str()), (SlotState::Published, "published")),
-                1 => assert_eq!((s.state, v.status.as_str()), (SlotState::Creating, "rendering")),
                 _ => assert_eq!((s.state, v.status.as_str(), v.slot_id), (SlotState::Cancelled, "approved", None)),
             }
         }
@@ -1258,9 +1283,9 @@ mod tests {
         assert_eq!((kept["views"].as_i64(), kept["measured"].as_bool()), (Some(123), Some(true)), "its numbers are kept");
         // The freed variants can go into a new experiment; cancelling again changes nothing.
         assert_eq!(rpc(&e, "experiment.cancel", json!({"id": id})).unwrap()["cancelled"], 0);
-        let freed: Vec<i64> = slots.iter().skip(2).map(|s| s.1).collect();
-        assert_eq!(freed.len(), 2);
-        let ok = rpc(&e, "experiment.create", spec(&e, &freed[..1], &freed[1..], 1, json!({"starts_on": "2040-05-02"}))).unwrap();
+        let freed: Vec<i64> = slots.iter().skip(1).map(|s| s.1).collect();
+        assert_eq!(freed.len(), 3);
+        let ok = rpc(&e, "experiment.create", spec(&e, &freed[1..2], &freed[2..], 1, json!({"starts_on": "2040-06-02", "times": ["19:00", "21:00"]}))).unwrap();
         assert_eq!(ok["posts"], 2);
     }
 

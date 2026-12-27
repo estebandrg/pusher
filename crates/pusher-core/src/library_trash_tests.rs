@@ -155,3 +155,17 @@ fn restore_refuses_unknown_ids_and_symlinked_destinations() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     assert_eq!(list(&root).unwrap().len(), 2);
 }
+
+#[test]
+fn an_entry_with_a_damaged_manifest_is_still_listed_and_can_be_emptied() {
+    let t = Scratch::new();
+    let root = t.root();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let entry = delete(&root, &root.join("a.txt")).unwrap();
+    fs::write(root.join(TRASH).join(&entry.id).join(MANIFEST), "").unwrap();
+    let listed = list(&root).unwrap();
+    assert_eq!((listed.len(), listed[0].id.as_str(), listed[0].original.starts_with("Damaged")), (1, entry.id.as_str(), true));
+    assert!(restore(&root, &entry.id).is_err());
+    empty(&root).unwrap();
+    assert!(list(&root).unwrap().is_empty());
+}

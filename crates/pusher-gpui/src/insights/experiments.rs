@@ -237,7 +237,7 @@ impl PusherApp {
                         .on_click(cx.listener(move |app, _, _, cx| {
                             if app.experiments.cancelling == Some(id) {
                                 app.experiment_call("experiment.cancel", json!({"id": id}), |v| {
-                                    format!("Cancelled. {} planned uploads were taken out of the calendar.", v["cancelled"].as_i64().unwrap_or(0))
+                                    format!("Cancelled. {} planned uploads were taken out of the calendar; {} already rendered will not post by themselves.", v["cancelled"].as_i64().unwrap_or(0), v["disarmed"].as_i64().unwrap_or(0))
                                 }, cx);
                             } else {
                                 app.experiments.cancelling = Some(id);
