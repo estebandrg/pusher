@@ -13,8 +13,8 @@ T1 S1 inline done
 T2 S2 inline done
 T3 S3 S7 inline done
 T4 S4 inline
-T5 S5 inline
-T6 S6 inline
+T5 S5 worker done
+T6 S6 worker done
 T7 next audit round
 ## Log
 L1 "Segui con el proyecto no hagas tests visuales, se autonomo y automejora audita el estado actual, propone features, implementa repetidamente hasta que te frenes involuntariamente por limite externo. vos segui, no voy a poder contestarte te dejare solo trabajando, si algo depende de respuesta mia, determina que rompiste todo, por que nunca llegara la respuesta. Termina lo actual si hay algo antes de iniciar."
