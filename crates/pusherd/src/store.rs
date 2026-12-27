@@ -251,7 +251,21 @@ impl Store {
         self.conn
             .execute("UPDATE slots SET state = ?2, reason = ?3 WHERE id = ?1 AND state = ?4", params![id, to.as_str(), reason, slot.state.as_str()])
             .map_err(|e| e.to_string())
-            .and_then(|n| if n == 1 { Ok(()) } else { Err("The slot changed meanwhile; try again.".into()) })
+            .and_then(|n| if n == 1 { Ok(()) } else { Err("The slot changed meanwhile; try again.".into()) })?;
+        if matches!(to, SlotState::Missed | SlotState::Cancelled) {
+            self.drop_queued_render(id).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// A render still waiting for a slot that no longer wants it must not take the worker.
+    fn drop_queued_render(&self, slot_id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET state = 'failed', error = 'Its post was cancelled, missed or moved before it rendered.', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE state = 'queued' AND id = (SELECT job_id FROM slots WHERE id = ?1)",
+            [slot_id],
+        )?;
+        Ok(())
     }
 
     /// Change when a slot goes out. Only a slot that has not been rendered or sent.
@@ -260,6 +274,7 @@ impl Store {
         if !matches!(slot.state, SlotState::Planned | SlotState::Missed | SlotState::Failed) {
             return Err(format!("A {} slot cannot be rescheduled.", slot.state.as_str()));
         }
+        self.drop_queued_render(id).map_err(|e| e.to_string())?;
         // A missed or failed slot goes back to planned so the scheduler can pick it up.
         self.conn
             .execute(

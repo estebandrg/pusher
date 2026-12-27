@@ -77,11 +77,21 @@ impl Served {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
+            // The port is reachable from the internet through the tunnel: bound what outsiders can hold.
+            let open = Arc::new(());
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let (routes, flag) = (routes.clone(), flag.clone());
-                        std::thread::spawn(move || handle(stream, &routes, &flag));
+                    Ok((mut stream, _)) => {
+                        if Arc::strong_count(&open) > MAX_CONNECTIONS {
+                            let _ = stream.set_nonblocking(false);
+                            reply(&mut stream, "503 Service Unavailable", &[("Content-Length", "0".into())]);
+                            continue;
+                        }
+                        let (routes, flag, held) = (routes.clone(), flag.clone(), open.clone());
+                        std::thread::spawn(move || {
+                            handle(stream, &routes, &flag);
+                            drop(held);
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
@@ -104,6 +114,8 @@ impl Served {
         &self.paths
     }
 }
+
+const MAX_CONNECTIONS: usize = 16;
 
 /// `jpg` or `webp` for a photo (`jpeg` is served as `jpg`), `None` for anything else.
 fn photo_extension(path: &Path) -> Option<&'static str> {
@@ -344,6 +356,23 @@ mod tests {
         drop(served);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_clients_are_capped_and_dropped_after_the_head_deadline() {
+        let file = std::env::temp_dir().join(format!("pusher-media-cap-{}.mp4", std::process::id()));
+        std::fs::write(&file, b"video").unwrap();
+        let served = Served::start(&file, 0).unwrap();
+        let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", served.port())).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut extra = TcpStream::connect(("127.0.0.1", served.port())).unwrap();
+        let mut answer = String::new();
+        let _ = extra.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(get(served.port(), "GET", served.path(), "").0.starts_with("HTTP/1.1 200"));
+        drop(idle);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

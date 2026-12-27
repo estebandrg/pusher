@@ -253,6 +253,20 @@ fn call(e: &Env, name: &str, body: Value) -> Result<Value, String> {
 // ------------------------------------------------------------- S1 + S3 ----
 
 #[test]
+fn an_account_a_campaign_posts_to_is_not_removed() {
+    let e = env();
+    let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();
+    lock(&e.store).link_account(DEFAULT_WORKSPACE, a).unwrap();
+    let t = lock(&e.store).create_template(DEFAULT_WORKSPACE, "T", "", &[], 1).unwrap();
+    let id = call(&e, "campaign.create", json!({"name":"Daily","template_id":t,"accounts":[a],"times":["09:00"],"time_zone":"UTC","every_days":1,"starts_on":"2099-01-01"})).unwrap()["id"].as_i64().unwrap();
+    call(&e, "campaign.pause", json!({"id":id})).unwrap();
+    assert!(call(&e, "account.remove", json!({"id":a})).unwrap_err().contains("Daily"));
+    assert!(lock(&e.store).get_account(a).unwrap().is_some());
+    call(&e, "campaign.remove", json!({"id":id,"cancel_future":true})).unwrap();
+    call(&e, "account.remove", json!({"id":a})).unwrap();
+}
+
+#[test]
 fn resuming_an_automatic_campaign_waits_for_the_owner() {
     let e = env();
     let a = lock(&e.store).add_account("@mia", "", 0, 1).unwrap();

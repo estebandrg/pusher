@@ -289,6 +289,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_or_cancelled_slot_drops_its_queued_render() {
+        let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let now = 2_000_000_000;
+        let file = video("dropped");
+        let add = |hour: u8| lock(&s).add_slot(crate::store::DEFAULT_WORKSPACE, &pusher_core::slots::NewSlot { account: "@a".into(), at: now + 60, local_hour: hour, title: String::new(), project_dir: "/p".into(), output: file.clone() }).unwrap();
+        let (late, cancelled) = (add(1), add(2));
+        let jobs: Vec<i64> = [late, cancelled].iter().map(|&id| lock(&s).start_slot_render(id).unwrap()).collect();
+        lock(&s).transition_slot(cancelled, SlotState::Cancelled, None).unwrap();
+        tick(&s, now + 60 + GRACE + 1, LEAD).unwrap();
+        assert_eq!(state(&s, late), SlotState::Missed);
+        for job in jobs {
+            assert_eq!(lock(&s).state(job).unwrap().unwrap().0, JobState::Failed);
+        }
+        assert!(lock(&s).claim_next().unwrap().is_none());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
     fn a_missed_slot_never_publishes_even_with_consent() {
         let _serial = crate::tiktok::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let s = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));

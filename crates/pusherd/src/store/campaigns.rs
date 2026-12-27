@@ -212,6 +212,13 @@ impl Store {
         stmt.query_map([workspace], from_row)?.collect()
     }
 
+    /// A campaign, of any workspace, that still posts to this account or could again once resumed.
+    pub fn campaign_using_account(&self, account: i64) -> rusqlite::Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT name, accounts FROM campaigns WHERE state IN ('active','paused') ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().find(|(_, ids)| serde_json::from_str::<Vec<i64>>(ids).is_ok_and(|ids| ids.contains(&account))).map(|(name, _)| name))
+    }
+
     /// Active campaigns of every workspace that were last extended at least `every` seconds ago.
     /// A stored time in the future can only come from a clock that moved back: it counts as due.
     pub fn campaigns_due(&self, now: i64, every: i64) -> rusqlite::Result<Vec<i64>> {

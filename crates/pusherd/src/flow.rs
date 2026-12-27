@@ -995,6 +995,9 @@ pub fn command(store: &Shared, runner: &Runner, name: &str, body: &str) -> Optio
                         if open > 0 {
                             return Err(format!("{} has {open} planned slot(s). Cancel or move them first.", a.handle));
                         }
+                        if let Some(campaign) = s.campaign_using_account(id).map_err(|e| e.to_string())? {
+                            return Err(format!("{} is used by the campaign “{campaign}”. Remove the campaign or change its accounts first.", a.handle));
+                        }
                     }
                 }
                 let warning = if linked { net.unlink(store, id)? } else { crate::tiktok::link_cancel(id); None };

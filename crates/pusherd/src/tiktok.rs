@@ -371,11 +371,15 @@ pub(crate) fn page(status: &str, title: &str, body: &str) -> Vec<u8> {
     format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n{html}", html.len()).into_bytes()
 }
 
+const HEAD_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 pub(crate) fn read_head(stream: &mut TcpStream) -> Option<String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
-    while buf.len() < 8192 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    // A client feeding one byte at a time cannot hold the reader: the whole head has a deadline.
+    let deadline = std::time::Instant::now() + HEAD_DEADLINE;
+    while std::time::Instant::now() < deadline && buf.len() < 8192 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),

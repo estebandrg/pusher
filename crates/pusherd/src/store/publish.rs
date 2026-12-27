@@ -68,6 +68,11 @@ impl Store {
 
     pub fn begin_publish_mode(&mut self, slot_id: i64, account_id: i64, privacy: &str, caption: &str, mode: &str, now: i64) -> Result<i64, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        // The caller read the slot earlier: it may have been cancelled or missed since.
+        let state: Option<String> = tx.query_row("SELECT state FROM slots WHERE id = ?1", [slot_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        if matches!(state.as_deref(), None | Some("cancelled" | "missed")) {
+            return Err("This post changed meanwhile; look at it again.".into());
+        }
         let busy: i64 = tx.query_row("SELECT COUNT(*) FROM publishes WHERE slot_id = ?1 AND status IN ('preparing','uploading','processing')", [slot_id], |r| r.get(0)).map_err(|e| e.to_string())?;
         if busy > 0 {
             return Err("This video is already being published.".into());
@@ -164,6 +169,14 @@ mod tests {
         assert!(s.begin_publish_mode(slot, acc, "SELF_ONLY", "", "draft", 16).unwrap_err().contains("already published"), "a posted video is not sent as a draft either");
         let last = s.latest_publish(slot).unwrap().unwrap();
         assert_eq!((last.status.as_str(), last.publish_id.as_deref(), last.retry), ("complete", Some("v_pub~1"), false));
+    }
+
+    #[test]
+    fn a_slot_cancelled_meanwhile_is_not_published() {
+        let (mut s, acc, slot) = store_with_slot();
+        s.transition_slot(slot, pusher_core::slots::SlotState::Cancelled, None).unwrap();
+        assert!(s.begin_publish(slot, acc, "SELF_ONLY", "", 1).is_err());
+        assert!(s.latest_publish(slot).unwrap().is_none());
     }
 
     #[test]
