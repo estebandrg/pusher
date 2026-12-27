@@ -1,4 +1,5 @@
 //! Calendar and the live publishing overview shared with Posts.
+mod campaign_form_ui;
 mod planner;
 mod orbit;
 
@@ -66,12 +67,16 @@ pub(crate) struct Overview {
     campaigns: Vec<Campaign>,
     campaigns_open: bool,
     campaign: Option<OpenCampaign>,
+    form: Option<campaign_form_ui::FormView>,
+    forms_opened: u64,
 }
 
 struct OpenCampaign {
     id: i64,
     /// `None` until the daemon first answers.
     detail: Option<Result<campaign_model::Detail, String>>,
+    /// The `campaign.get` answer behind `detail`, for editing.
+    raw: Option<Value>,
     confirm_remove: bool,
     removing: bool,
 }
@@ -99,6 +104,8 @@ impl Overview {
             campaigns: Vec::new(),
             campaigns_open: false,
             campaign: None,
+            form: None,
+            forms_opened: 0,
         }
     }
 }
@@ -303,7 +310,7 @@ impl PusherApp {
     fn toggle_campaign(&mut self, id: i64, cx: &mut Context<Self>) {
         let o = &mut self.overview;
         if o.campaign.take().is_none_or(|c| c.id != id) {
-            o.campaign = Some(OpenCampaign { id, detail: None, confirm_remove: false, removing: false });
+            o.campaign = Some(OpenCampaign { id, detail: None, raw: None, confirm_remove: false, removing: false });
             self.campaign_load(id, cx);
         }
         cx.notify();
@@ -335,9 +342,11 @@ impl PusherApp {
                     return;
                 }
                 let accounts: Vec<(i64, &str)> = app.calendar_accounts().iter().map(|a| (a.id, a.handle.as_str())).collect();
+                let raw = reply.as_ref().ok().cloned();
                 let detail = reply.and_then(|v| campaign_model::detail(&v, &accounts).ok_or_else(|| "The daemon's answer could not be read.".to_owned()));
                 if let Some(open) = app.overview.campaign.as_mut().filter(|c| c.id == id) {
                     open.detail = Some(detail);
+                    open.raw = raw;
                     cx.notify();
                 }
             });
@@ -367,6 +376,7 @@ impl PusherApp {
                     Ok(v) => {
                         o.message = Some((Tone::Good, campaign_model::removed(&name, cancel, &v)));
                         o.campaigns.retain(|c| c.id != id);
+                        o.form = o.form.take().filter(|f| !f.edits(id));
                         o.campaign = o.campaign.take().filter(|c| c.id != id);
                         app.overview_reload(cx);
                     }

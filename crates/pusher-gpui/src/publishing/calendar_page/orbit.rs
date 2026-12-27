@@ -4,13 +4,13 @@ use super::*;
 use crate::social;
 use jiff::civil::Date;
 
-fn row_bar() -> Div {
+pub(super) fn row_bar() -> Div {
     div().flex().flex_none().items_center().flex_wrap().gap_2()
 }
-fn column() -> Div {
+pub(super) fn column() -> Div {
     div().flex().flex_col().flex_none().min_w_0().gap_2()
 }
-fn quiet(text: String) -> Div {
+pub(super) fn quiet(text: String) -> Div {
     div().text_size(px(12.)).text_color(muted(0.7)).child(text)
 }
 fn light(hue: u32, size: f32) -> Div {
@@ -227,7 +227,7 @@ impl PusherApp {
             .child(hero)
             .child(toolbar)
             .child(self.calendar_filters(cx))
-            .children((!o.campaigns.is_empty()).then(|| self.campaigns_card(cx)))
+            .children(o.loaded.then(|| self.campaigns_card(cx)))
             .children(o.message.as_ref().map(|(t, m)| note(*t, m)));
         // Missed uploads must remain discoverable outside the displayed period.
         let missed = om::missed(&o.slots);
@@ -280,7 +280,7 @@ impl PusherApp {
             .focus(|d| d.border_color(rgb(tokens::ACCENT)))
             .child(ui::icon("refresh-cw", 14., rgb(tokens::LILAC)))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Campaigns"))
-            .child(quiet(campaign_model::summary(&o.campaigns)))
+            .child(quiet(if o.campaigns.is_empty() { "None yet".into() } else { campaign_model::summary(&o.campaigns) }))
             .children((waiting > 0).then(|| ui::badge(&format!("{waiting} need{} you", if waiting == 1 { "s" } else { "" }), tokens::PEACH)))
             .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 14., muted(0.6)).ml_auto())
             .on_click(cx.listener(|app, _, _, cx| {
@@ -325,7 +325,7 @@ impl PusherApp {
                         })),
                 );
             column().child(summary).children(opened.map(|open| self.campaign_details(open, cx)))
-        });
+        }).collect::<Vec<_>>();
         column()
             .p_2()
             .rounded(px(12.))
@@ -333,7 +333,17 @@ impl PusherApp {
             .border_color(hex_a(tokens::LILAC, 40))
             .bg(hex_a(tokens::LILAC, 10))
             .child(header)
-            .children(open.then(|| column().children(rows)))
+            .children(open.then(|| {
+                column()
+                    .children(rows)
+                    .child(match &o.form {
+                        Some(view) => self.campaign_form_view(view, cx),
+                        None => row_bar().child(
+                            button("campaign-new", "New campaign", false)
+                                .on_click(cx.listener(|app, _, window, cx| app.new_campaign_form(window, cx))),
+                        ),
+                    })
+            }))
     }
 
     fn campaign_details(&self, open: &OpenCampaign, cx: &mut Context<Self>) -> Div {
@@ -378,7 +388,9 @@ impl PusherApp {
                 .child(self.campaign_remove_button(id, &detail.name, true, cx))
                 .child(button(SharedString::from(format!("campaign-remove-back-{id}")), "Back", false).on_click(cx.listener(move |app, _, _, cx| app.confirm_campaign_remove(id, false, cx))))
         } else {
-            row_bar().child(button(SharedString::from(format!("campaign-remove-{id}")), "Remove…", false).on_click(cx.listener(move |app, _, _, cx| app.confirm_campaign_remove(id, true, cx))))
+            row_bar()
+                .child(button(SharedString::from(format!("campaign-edit-{id}")), "Edit…", false).on_click(cx.listener(|app, _, window, cx| app.edit_campaign_form(window, cx))))
+                .child(button(SharedString::from(format!("campaign-remove-{id}")), "Remove…", false).on_click(cx.listener(move |app, _, _, cx| app.confirm_campaign_remove(id, true, cx))))
         };
         out.children(detail.settings.iter().map(|(label, value)| row(label, value.clone())))
             .child(actions)
