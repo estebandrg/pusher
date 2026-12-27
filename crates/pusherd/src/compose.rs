@@ -184,7 +184,14 @@ fn music_html(name: &str, duration: f64, volume: f64, duck_to: f64, spans: &[(f6
     format!("<audio id=\"music\" class=\"clip\" src=\"assets/{name}\" data-start=\"0\" data-duration=\"{}\" data-track-index=\"5\" data-volume=\"{}\" data-fade-in=\"0.5\" data-fade-out=\"{}\"{automation}></audio>\n", secs(duration), secs(volume), secs(fade_out))
 }
 
-const CAPTION_CSS: &str = ".caption { position: absolute; left: 70px; right: 70px; bottom: 520px; box-sizing: border-box; padding: 18px 32px; border-radius: 28px; background: rgba(8, 4, 12, 0.6); color: #fff; text-align: center; font-size: 68px; font-weight: 900; line-height: 1.1; text-shadow: 0 0 10px #f65e9f, 0 0 26px #b44cff; }\n";
+// Agent artwork supplies arbitrary SVG ids, CSS and GSAP selectors. Keep the
+// caption plane out of their ordinary namespace without changing variant HTML.
+pub enum CaptionLayer {
+    Variant,
+    Agent,
+}
+
+const CAPTION_STYLE: &str = "left: 70px; right: 70px; bottom: 520px; box-sizing: border-box; padding: 18px 32px; border-radius: 28px; background: rgba(8, 4, 12, 0.6); color: #fff; text-align: center; font-size: 68px; font-weight: 900; line-height: 1.1; text-shadow: 0 0 10px #f65e9f, 0 0 26px #b44cff;";
 
 /// The template's own soundtrack, at full volume.
 fn plain_soundtrack(name: &str, duration: f64) -> String {
@@ -199,7 +206,7 @@ pub fn marker_attr(t: &Tracks) -> String {
 /// Write the audio tags of `t` into `body`, in page order: the music (`soundtrack` stands in when the
 /// plan has none), the voice, the effects and the captions. Returns the CSS the captions need
 /// (empty without captions). Shared by the variant page and the agent's own videos.
-pub fn write_tracks(t: &Tracks, soundtrack: Option<String>, body: &mut String) -> String {
+pub fn write_tracks(t: &Tracks, soundtrack: Option<String>, body: &mut String, layer: CaptionLayer) -> String {
     if let Some(m) = &t.music {
         body.push_str(&music_html(&m.name, m.duration, m.volume, m.duck_to, &t.spans));
     } else if let Some(s) = soundtrack {
@@ -211,10 +218,15 @@ pub fn write_tracks(t: &Tracks, soundtrack: Option<String>, body: &mut String) -
     for (n, s) in t.sfx.iter().enumerate() {
         let _ = writeln!(body, "<audio id=\"sfx{n}\" class=\"clip\" src=\"assets/{}\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\" data-volume=\"{}\"></audio>", s.name, secs(s.start), secs(s.duration), 7 + n, secs(s.volume));
     }
+    if t.captions.is_empty() { return String::new(); }
+    let (id, class, selector, stacking) = match layer {
+        CaptionLayer::Variant => ("c", "caption", ".caption", ""),
+        CaptionLayer::Agent => ("pusher-caption-", "pusher-caption", "#root > .pusher-caption", "z-index: 10000; "),
+    };
     for (n, c) in t.captions.iter().enumerate() {
-        let _ = writeln!(body, "<div id=\"c{n}\" class=\"caption clip\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\">{}</div>", secs(c.start), secs(c.end - c.start), 100 + n, escape(&c.text));
+        let _ = writeln!(body, "<div id=\"{id}{n}\" class=\"{class} clip\" data-start=\"{}\" data-duration=\"{}\" data-track-index=\"{}\">{}</div>", secs(c.start), secs(c.end - c.start), 100 + n, escape(&c.text));
     }
-    if t.captions.is_empty() { String::new() } else { CAPTION_CSS.to_owned() }
+    format!("{selector} {{ position: absolute; {stacking}{CAPTION_STYLE} }}\n")
 }
 
 /// The composition. `names[i]` is the file name of media `i` inside `assets/`.
@@ -249,7 +261,7 @@ pub fn html_with(plan: &Plan, names: &[String], tracks: Option<&Tracks>) -> Stri
         } else {
             plan.soundtrack.map(|(index, dur)| plain_soundtrack(&names[index], dur.min(plan.total)))
         };
-        css = write_tracks(t, soundtrack, &mut body);
+        css = write_tracks(t, soundtrack, &mut body, CaptionLayer::Variant);
     } else if let Some((index, dur)) = plan.soundtrack {
         body.push_str(&plain_soundtrack(&names[index], dur.min(plan.total)));
     }

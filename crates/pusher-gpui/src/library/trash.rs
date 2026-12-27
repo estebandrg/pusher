@@ -37,16 +37,39 @@ impl PusherApp {
             cx.notify();
             return;
         }
+        if !self.media.busy {
+            self.media.detail = None;
+        }
         self.run_fs(cx, |root| Ok(FsOutcome::Trash { status: None, entries: list(root)? }));
     }
 
     /// Recoverable, so one press is enough.
     pub(super) fn trash_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.media.busy {
+            self.media.detail = None;
+        }
         self.media.move_menu = None;
         let showing = self.media.trash.is_some();
         self.run_fs(cx, move |root| {
-            library_trash::delete(root, &path)?;
+            let entry = library_trash::delete(root, &path)?;
             let status = format!("Moved {} to the trash.", label(&path));
+            Ok(if showing {
+                FsOutcome::Trash { status: Some(status), entries: list(root)? }
+            } else {
+                FsOutcome::Trashed { status, id: entry.id }
+            })
+        });
+    }
+
+    /// Used by the trash rows and by Undo.
+    pub(super) fn restore_trashed(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.media.busy && self.media.undo.as_ref() == Some(&id) {
+            self.media.undo = None;
+        }
+        let showing = self.media.trash.is_some();
+        self.run_fs(cx, move |root| {
+            let back = library_trash::restore(root, &id)?;
+            let status = format!("Restored {}.", label(&back));
             Ok(if showing {
                 FsOutcome::Trash { status: Some(status), entries: list(root)? }
             } else {
@@ -55,14 +78,10 @@ impl PusherApp {
         });
     }
 
-    fn restore_trashed(&mut self, id: String, cx: &mut Context<Self>) {
-        self.run_fs(cx, move |root| {
-            let back = library_trash::restore(root, &id)?;
-            Ok(FsOutcome::Trash { status: Some(format!("Restored {}.", label(&back))), entries: list(root)? })
-        });
-    }
-
     fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        if !self.media.busy {
+            self.media.undo = None;
+        }
         self.run_fs(cx, |root| {
             let n = library_trash::empty(root)?;
             let status = format!("Deleted {n} item{} for good.", if n == 1 { "" } else { "s" });

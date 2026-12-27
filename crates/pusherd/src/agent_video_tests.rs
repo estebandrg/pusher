@@ -205,8 +205,8 @@ fn library_music_effects_captions_and_a_library_voice_become_the_expected_tags()
         "data-automation='",
         "<audio id=\"voice\" class=\"clip\" src=\"assets/voice.mp3\"",
         "<audio id=\"sfx0\" class=\"clip\" src=\"assets/sfx-1.wav\" data-start=\"1\" data-duration=\"1\" data-track-index=\"7\" data-volume=\"0.8\"",
-        "<div id=\"c0\" class=\"caption clip\"",
-        ".caption { position: absolute;",
+        "<div id=\"pusher-caption-0\" class=\"pusher-caption clip\"",
+        "#root > .pusher-caption { position: absolute;",
         " data-pusher-audio-plan=\"true\">",
     ] {
         assert!(html.contains(tag), "{tag}\n{html}");
@@ -217,6 +217,28 @@ fn library_music_effects_captions_and_a_library_voice_become_the_expected_tags()
     for f in ["voice.mp3", "music.wav", "sfx-1.wav"] {
         assert!(dir.join(f).is_file(), "{f}");
     }
+}
+
+#[test]
+fn motion_targets_cannot_capture_automatic_captions() {
+    let w = world("caption-layer");
+    put(&w, "voice.mp3", b"x");
+    put(&w, "voice.words.json", SIDECAR.as_bytes());
+    let args = with(circle(), json!({
+        "html": "<svg class='clip' data-start='0' data-duration='2' data-track-index='30'><g id='c0'/></svg>",
+        "css": ".caption { opacity: 0 }",
+        "script": "tl.fromTo('#c0', {y:-900}, {y:60,duration:0.35}, 1);",
+        "audio": {"voice":{"file":"voice.mp3"}, "captions":true}
+    }));
+    let (ctx, step, _) = run_video(&w, args);
+    assert_eq!(step["status"], "done", "{step}");
+    let page = index_of(&ctx);
+    assert!(page.contains("<g id='c0'/>") && page.contains("tl.fromTo('#c0'"));
+    assert!(!page.contains("id=\"c0\"") && !page.contains("class=\"caption clip\""));
+    assert!(page.contains("id=\"pusher-caption-0\" class=\"pusher-caption clip\""));
+    assert!(page.contains("#root > .pusher-caption { position: absolute; z-index: 10000;"));
+    assert!(page.contains("data-track-index=\"100\">Hola mundo</div>"));
+    assert!(!page.contains("data-layout-allow-occlusion"));
 }
 
 #[test]
@@ -452,6 +474,9 @@ fn the_prompt_teaches_the_general_rules_not_one_case() {
         "one finished mp4",
         "voice.search",
         "2.3 words per second",
+        "data-track-index is not paint order",
+        "below all text",
+        "pusher-caption-",
         "check the measured result",
         "say exactly what is missing",
         "Never approve, schedule, publish or delete unless the owner asked",

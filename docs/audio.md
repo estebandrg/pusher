@@ -35,6 +35,11 @@ Words closer than 0.5 s are merged into one speech span. For each span the music
 
 Only when `captions` is true. Words are grouped into lines of at most 4 words and 22 characters; a pause of 0.6 s or more starts a new line. A line shows from its first word and stays 0.15 s after its last (never into the next line). Style: white 68 px extra-bold text with a pink/violet glow on a translucent dark backing, 520 px above the bottom edge so the TikTok interface does not cover it. Hook and beat text are unchanged.
 
+In chat videos, Pusher adds automatic captions above the artwork at `z-index: 10000`.
+Keep scene layers below that value. Target artwork by its own IDs, not `.clip`:
+the class includes automatic captions. Pusher reserves `.pusher-caption` and IDs
+starting with `pusher-caption-`. Track numbers control timing lanes, not paint order.
+
 ## Validation and limits
 
 Music volume, duck level and effect volumes must be within 0 to 3.98 (HyperFrames' +12 dB cap). Effects must start at 0 or later and before the video ends; the voice must fit the video; captions need a voice with words, and cover at most 2000 words (`MAX_CAPTION_WORDS`; a 60 s voice has about 200): a voice with more is refused with `Captions cover at most 2000 words, and this voiceover has N. Turn captions off or use a shorter script.` when the settings are saved (`variant.set_audio`, `variant.voiceover`) and again when the video is composed; without captions the number of words does not matter. Every audio file must be a sound file ffprobe can read.

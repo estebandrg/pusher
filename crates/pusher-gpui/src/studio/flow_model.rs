@@ -773,8 +773,6 @@ pub fn short_day(day: i64) -> String {
 
 // ------------------------------------------------------------- workflow --
 
-pub const STAGES: [&str; 5] = ["Draft", "Analysed", "Variants", "Release", "Published"];
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Queue { All, Review, Approved, Release, Discarded }
 
@@ -793,11 +791,31 @@ impl Queue {
     }
 }
 
-/// Furthest milestone actually reached by a non-discarded branch of this template.
-pub fn stage(template: &TemplateView, variants: &[VariantView]) -> usize {
-    variants.iter().filter(|v| v.template_id == template.id && v.status != "discarded")
-        .map(|v| if v.status == "published" { 4 } else if Queue::Release.accepts(v) { 3 } else { 2 })
-        .max().unwrap_or_else(|| usize::from(template.analysis.is_some() && template.status != "analyzing"))
+/// The four steps of a template, in the order the owner walks them.
+pub const STEPS: [&str; 4] = ["Brief", "Analysis", "Drafts", "Release"];
+
+/// Where a template needs the owner now, and what to do there.
+pub fn next_step(template: &TemplateView, variants: &[VariantView]) -> (usize, String) {
+    let own = || variants.iter().filter(|v| v.template_id == template.id);
+    let review = own().filter(|v| Queue::Review.accepts(v)).count();
+    let approved = own().filter(|v| Queue::Approved.accepts(v)).count();
+    let release = own().filter(|v| Queue::Release.accepts(v)).count();
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if template.status == "analyzing" {
+        (1, "Analysing the brief".into())
+    } else if review > 0 {
+        (2, format!("Review {review} draft{}", plural(review)))
+    } else if approved > 0 {
+        (3, format!("Schedule {approved} approved draft{}", plural(approved)))
+    } else if release > 0 {
+        (3, format!("Follow {release} release{}", plural(release)))
+    } else if template.status == "failed" {
+        (1, "Analysis failed, try again".into())
+    } else if template.analysis.is_some() {
+        (2, "Write drafts".into())
+    } else {
+        (0, "Analyse the brief".into())
+    }
 }
 
 /// Why the Analyse button cannot be used, or `None` when it can.
@@ -825,16 +843,6 @@ pub fn variants_blocker(online: bool, assigned: bool, analysed: bool) -> Option<
         return Some("Assign a model to Variant writer in Models.");
     }
     None
-}
-
-pub fn template_chip(status: &str) -> (&'static str, u32) {
-    use crate::tokens::{ACCENT_STRONG, MINT, PEACH, SKY_BLUE};
-    match status {
-        "analyzing" => ("analysing", PEACH),
-        "analyzed" => ("analysed", MINT),
-        "failed" => ("failed", ACCENT_STRONG),
-        _ => ("draft", SKY_BLUE),
-    }
 }
 
 // ------------------------------------------------------------ formatting --
@@ -1020,31 +1028,13 @@ mod tests {
 
     #[test]
     fn flow_desk_keeps_the_inbox_separate_from_published_work() {
-        let template = template(1, "analyzed", true);
         let mut items = vec![variant(1, "draft"), variant(1,"discarded"), variant(2, "published")];
-        assert_eq!(stage(&template, &items), 2);
         assert_eq!(Queue::Review.count(&items), 1);
         assert_eq!(Queue::Release.count(&items), 1);
         items.push(variant(1,"sent_to_inbox"));
-        assert_eq!(stage(&template, &items), 3);
         items.push(variant(1,"published"));
-        assert_eq!(stage(&template, &items), 4);
         assert_eq!(Queue::Release.count(&items), 3);
         assert_eq!(Queue::All.count(&items), 5);
-    }
-
-    #[test]
-    fn a_template_moves_through_the_stages_and_discarded_variants_do_not_count() {
-        let draft = template(1, "draft", false);
-        assert_eq!(stage(&draft, &[]), 0);
-        assert_eq!(stage(&template(1, "analyzing", true), &[]), 0, "an analysis being redone is not final");
-        let analysed = template(1, "analyzed", true);
-        assert_eq!(stage(&analysed, &[]), 1);
-        assert_eq!(stage(&analysed, &[variant(2, "draft")]), 1, "another template's variants are not ours");
-        assert_eq!(stage(&analysed, &[variant(1, "discarded")]), 1);
-        assert_eq!(stage(&analysed, &[variant(1, "discarded"), variant(1, "approved")]), 2);
-        assert_eq!(STAGES.len(), 5);
-        assert_eq!(STAGES[4], "Published");
     }
 
     #[test]
@@ -1300,4 +1290,31 @@ fn platform_filter_and_numbers_use_daemon_fields() {
     assert_eq!(variants[0].metrics["views"], 0);
     let slots = crate::overview_model::parse_overview(&serde_json::json!({"slots":[{"id":2,"at":3,"metrics":{"views":42}}]}));
     assert_eq!(slots[0].metrics["views"], 42);
+}
+
+#[cfg(test)]
+mod next_step_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn step(status: &str, analysed: bool, variants: &[(&str, i64)]) -> (usize, String) {
+        let analysis = if analysed { json!({}) } else { Value::Null };
+        let t = parse_templates(&json!({"templates":[{"id":1,"status":status,"analysis":analysis}]}));
+        let list: Vec<_> = variants.iter().enumerate()
+            .map(|(i, (s, template))| json!({"id":i,"template_id":template,"status":s})).collect();
+        next_step(&t[0], &parse_variants(&json!({"variants":list})))
+    }
+
+    #[test]
+    fn a_template_points_at_the_work_that_is_waiting() {
+        assert_eq!(step("draft", false, &[]), (0, "Analyse the brief".into()));
+        assert_eq!(step("analyzing", false, &[]).0, 1);
+        assert_eq!(step("failed", false, &[]), (1, "Analysis failed, try again".into()));
+        assert_eq!(step("analyzed", true, &[]), (2, "Write drafts".into()));
+        assert_eq!(step("analyzed", true, &[("draft", 1), ("approved", 1)]), (2, "Review 1 draft".into()));
+        assert_eq!(step("analyzed", true, &[("approved", 1), ("approved", 1)]), (3, "Schedule 2 approved drafts".into()));
+        assert_eq!(step("analyzed", true, &[("published", 1)]), (3, "Follow 1 release".into()));
+        // Discarded drafts and other templates' drafts are not work for this one.
+        assert_eq!(step("analyzed", true, &[("discarded", 1), ("draft", 2)]), (2, "Write drafts".into()));
+    }
 }

@@ -15,7 +15,9 @@ This is separate from **Settings → Studio → Motion**, which controls how muc
 
 Choose **Models → Voiceover** in each workspace. Fish Audio keeps its existing key, model and credit billing. Kokoro never calls Fish, downloads weights or needs that key. Chat, variant voiceovers and the voice commands follow the same setting. Changing a request's model cannot switch providers. Existing recordings stay in the library.
 
-For local synthesis install Python with `kokoro-onnx`, eSpeak NG and FFmpeg. Set `PUSHER_KOKORO_PYTHON` to the absolute interpreter path if not using python3. Place the Kokoro v1.0 ONNX file and matching voice bank under `PUSHER_KOKORO_DIR` (default `~/.cache/hyperframes/tts`):
+For local synthesis use FFmpeg and a Python environment with `kokoro-onnx` (tested with Python 3.12 and `kokoro-onnx==0.6.1`, which includes the eSpeak NG loader). Pusher uses `PUSHER_KOKORO_PYTHON` if set, then `~/.local/share/pusher-kokoro/venv/bin/python` if installed, otherwise `python3`. No shell activation is needed.
+
+Place the Kokoro v1.0 ONNX file and matching voice bank under `PUSHER_KOKORO_DIR` (default `~/.cache/hyperframes/tts`):
 
 - `models/kokoro-v1.0.onnx`
 - `voices/voices-v1.0.bin`

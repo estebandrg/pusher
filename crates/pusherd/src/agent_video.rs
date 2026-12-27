@@ -147,7 +147,7 @@ pub(crate) fn prepare(ctx: &Ctx, a: &Value, requested: f64, turn: &mut VideoTurn
     if let Some(m) = audio_map {
         let (tracks, files, total, report) = audio_part(ctx, &library, m, requested, turn)?;
         let mut body = String::new();
-        let mut css = compose::write_tracks(&tracks, None, &mut body);
+        let mut css = compose::write_tracks(&tracks, None, &mut body, compose::CaptionLayer::Agent);
         let (_, height) = pusher_core::creative::Profile::load(&ctx.videos_base, ctx.ws)?.dimensions();
         if height != 1920 {
             css = css.replace("bottom: 520px", &format!("bottom: {}px",height / 7)).replace("font-size: 68px", "font-size: 54px");

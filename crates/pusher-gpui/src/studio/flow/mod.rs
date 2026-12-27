@@ -1,4 +1,5 @@
-//! A project-first desk. The timeline reports jobs, never inferred completion.
+//! Flow: templates that walk from a brief to a release, and one queue for review.
+//! Progress comes from the daemon's jobs and statuses, never inferred.
 use super::*;
 use gpui::{ObjectFit, svg};
 
@@ -8,6 +9,10 @@ fn eyebrow(label: impl Into<SharedString>, hue: u32) -> Div {
 
 fn heading(label: impl Into<SharedString>) -> Div {
     div().min_w_0().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(label.into())
+}
+
+fn hint(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(12.5)).text_color(muted(0.7)).child(text.into())
 }
 
 fn signal(hue: u32, width: f32) -> gpui::Svg {
@@ -44,14 +49,9 @@ fn action(id: impl Into<SharedString>, label: &str, active: bool) -> Stateful<Di
         .child(label.to_owned())
 }
 
-fn meter(at: usize, hue: u32) -> Div {
-    div().flex().w_full().gap_1().children(STAGES.iter().enumerate().map(|(i, _)| {
-        div()
-            .flex_1()
-            .h(px(3.))
-            .rounded_full()
-            .bg(if i <= at { hex_a(hue, 0xe0) } else { hex_a(tokens::TEXT, 0x19) })
-    }))
+/// A card that holds one thing to do.
+fn card() -> Div {
+    div().flex().flex_none().flex_col().gap_3().p_4().rounded(px(16.)).bg(ui::wash(0x261b28, 0x17131d))
 }
 
 impl PusherApp {
@@ -59,13 +59,8 @@ impl PusherApp {
         self.studio.tab = tab;
         self.studio.queue = queue;
         self.studio.form_open = false;
-        if tab == Tab::Templates {
-            self.studio.selected = None;
-            self.studio_make_thumbs(cx);
-        }
-        if tab == Tab::Media {
-            self.refresh_media(cx);
-        }
+        self.studio.selected = None;
+        self.studio_make_thumbs(cx);
         cx.notify();
     }
 
@@ -77,9 +72,20 @@ impl PusherApp {
         cx.notify();
     }
 
-    pub(crate) fn studio_view(&self, frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn flow_open(&mut self, id: i64, step: Option<usize>, cx: &mut Context<Self>) {
+        self.studio.tab = Tab::Templates;
+        self.studio.form_open = false;
+        self.studio.selected = Some(id);
+        self.studio.step = step;
+        self.studio.script_open = None;
+        self.studio_make_thumbs(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn studio_view(&self, _frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
-        let tabs = [(Tab::Board, "Overview"), (Tab::Templates, "Templates"), (Tab::Variants, "Variants"), (Tab::Media, "Media")];
+        let review = Queue::Review.count(&s.variants);
+        let waiting = if review > 0 { format!("To review  {review}") } else { "To review".to_owned() };
         let header = div()
             .flex()
             .flex_none()
@@ -101,24 +107,22 @@ impl PusherApp {
         let nav = div()
             .flex()
             .flex_none()
-            .items_center()
-            .flex_wrap()
-            .gap(px(if narrow { 2. } else { 14. }))
+            .gap(px(if narrow { 4. } else { 14. }))
             .border_b_1()
             .border_color(hex_a(tokens::TEXT, 0x1d))
-            .children(tabs.map(|(tab, label)| {
-                action(format!("desk-{label}"), label, s.tab == tab)
-                    .on_click(cx.listener(move |app, _, _, cx| app.flow_to(tab, Queue::All, cx)))
-            }));
+            .child(action("desk-templates", "Templates", s.tab == Tab::Templates)
+                .on_click(cx.listener(|app, _, _, cx| app.flow_to(Tab::Templates, Queue::All, cx))))
+            .child(action("desk-review", &waiting, s.tab == Tab::Variants).on_click(cx.listener(|app, _, _, cx| {
+                let queue = if Queue::Review.count(&app.studio.variants) > 0 { Queue::Review } else { Queue::All };
+                app.flow_to(Tab::Variants, queue, cx);
+            })));
         let body = self.studio_gate(cx).unwrap_or_else(|| match s.tab {
-            Tab::Board => self.flow_overview(frame, narrow, cx),
-            Tab::Templates if s.form_open => self.studio_form(cx).flex_1().into_any_element(),
-            Tab::Templates if s.selected.is_some_and(|id| s.templates.iter().any(|t| t.id == id)) => {
-                self.studio_detail(cx).flex_1().into_any_element()
-            }
-            Tab::Templates => self.flow_templates(cx),
             Tab::Variants => self.flow_review(cx),
-            Tab::Media => self.flow_media(cx),
+            Tab::Templates if s.form_open => self.studio_form(cx).flex_1().into_any_element(),
+            Tab::Templates => match s.selected.and_then(|id| s.templates.iter().find(|t| t.id == id)) {
+                Some(t) => self.flow_template(t, narrow, cx),
+                None => self.flow_templates(narrow, cx),
+            },
         });
         div()
             .id("flow-page")
@@ -136,400 +140,323 @@ impl PusherApp {
             .into_any_element()
     }
 
-    fn flow_overview(&self, frame: &Frame, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.studio;
-        let active: usize = s.board.iter().map(|role| role.active.len()).sum();
-        let review = Queue::Review.count(&s.variants);
-        let approved = Queue::Approved.count(&s.variants);
-        let (headline, next, tab, queue) = if review > 0 {
-            ("Review your drafts", "Open review", Tab::Variants, Queue::Review)
-        } else if approved > 0 {
-            ("Plan a release", "Schedule approved work", Tab::Variants, Queue::Approved)
-        } else if s.templates.is_empty() {
-            ("Start your first cut", "Create a template", Tab::Templates, Queue::All)
-        } else {
-            ("Make a new version", "Choose a template", Tab::Templates, Queue::All)
-        };
-        let first = s.templates.is_empty() && tab == Tab::Templates;
-        let hero = div()
+    /// The first ready picture among `paths`, or the given fallback art.
+    fn flow_cover(&self, paths: &[String], hue: u32, width: f32, height: f32) -> Div {
+        let entries = self.media.entries();
+        let found = paths.iter().map(std::path::Path::new).find_map(|p| {
+            entries.iter().find(|e| e.as_path() == p && matches!(crate::drawer::kind_of(e).0, "video" | "image"))
+        });
+        div()
             .relative()
             .flex_none()
+            .w(px(width))
+            .h(px(height))
+            .rounded(px(11.))
             .overflow_hidden()
-            .rounded(px(20.))
-            .border_1()
-            .border_color(hex_a(tokens::ACCENT, 0x45))
-            .bg(ui::wash(0x39192e, 0x191122))
-            .child(signal(0xff92b9, if narrow { 350. } else { 535. }).opacity(if narrow { 0.20 } else { 0.74 }))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_3()
-                    .p(px(self.settings.density(crate::Area::Flow).pick(12.,20.,28.)))
-                    .child(eyebrow("NEXT STEP", 0xff9fc4))
-                    .child(
-                        div()
-                            .text_size(px(if narrow { 23. } else { 29. }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(headline),
-                    )
-                    .child(
-                        button("flow-next", next, false)
-                            .child(ui::icon("arrow-up-right", 15., rgb(tokens::ACCENT)))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                if first {
-                                    app.flow_new(window, cx);
-                                } else {
-                                    app.flow_to(tab, queue, cx);
-                                }
-                            })),
-                    ),
-            );
-        let lanes = [
-            ("Templates", s.templates.len(), "layout-template", tokens::PEACH, Queue::All),
-            ("To review", review, "pen-line", tokens::LILAC, Queue::Review),
-            ("Approved", approved, "circle-check", tokens::MINT, Queue::Approved),
-            ("Releases", Queue::Release.count(&s.variants), "calendar", tokens::SKY_BLUE, Queue::Release),
-        ];
-        let pipeline =
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .gap_2()
-                .children(lanes.into_iter().enumerate().map(|(i, (name, n, icon, hue, q))| {
-                    let dest = if q == Queue::All { Tab::Templates } else { Tab::Variants };
-                    let card = div()
-                        .id(("flow-lane", i))
-                        .tab_index(0)
-                        .aria_label(name)
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .flex_grow(1.)
-                        .w(px(if narrow { 124. } else { 145. }))
-                        .min_w_0()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(15.))
-                        .border_1()
-                        .border_color(hex_a(hue, 0x36))
-                        .bg(hex_a(hue, 0x0e))
-                        .hover(move |d| d.bg(hex_a(hue, 0x1c)).border_color(hex_a(hue, 0x89)))
-                        .child(div().flex().items_center().gap_2().child(ui::icon(icon, 17., rgb(hue))).child(eyebrow(name, hue)))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(25.)).child(n.to_string()))
-                                .child(ui::icon("arrow-up-right", 15., muted(0.5))),
-                        )
-                        .on_click(cx.listener(move |app, _, _, cx| app.flow_to(dest, q, cx)));
-                    crate::reveal(card, frame.t(i))
-                }));
-        let mut jobs: Vec<_> = s
-            .board
-            .iter()
-            .flat_map(|role| {
-                role.active
-                    .iter()
-                    .map(move |j| (true, &role.role, j))
-                    .chain(role.recent.iter().map(move |j| (false, &role.role, j)))
-            })
-            .collect();
-        jobs.sort_by_key(|(live, _, j)| std::cmp::Reverse((*live, j.updated_at, j.id)));
-        let now = now_secs();
-        let stream = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap_2()
-            .when(!narrow, |d| d.flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pb_2()
-                    .child(heading("Activity"))
-                    .child(ui::pulse_dot(tokens::MINT, 7., active > 0))
-                    .child(eyebrow(format!("{active} active"), tokens::MINT)),
-            )
-            .children(jobs.is_empty().then(|| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(14.))
-                    .bg(hex_a(tokens::TEXT, 0x07))
-                    .child(ui::icon("activity", 24., rgb(tokens::LILAC)))
-                    .child(div().text_size(px(13.)).child("No tasks yet"))
-                    .child(div().text_size(px(12.)).text_color(muted(0.65)).child("Analysis and generation will appear here."))
-            }))
-            .children(jobs.into_iter().map(|(live, role, j)| {
-                let (icon, hue) = if live {
-                    ("clock", tokens::PEACH)
-                } else if j.state == "done" {
-                    ("circle-check", tokens::MINT)
-                } else {
-                    ("circle-x", tokens::ACCENT_STRONG)
-                };
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(hex_a(tokens::TEXT, 0x14))
-                    .child(ui::icon(icon, 16., rgb(hue)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().text_size(px(13.)).child(j.label.clone()))
-                            .child(div().text_size(px(11.)).text_color(muted(0.64)).child(format!(
-                                "{} · {} / {} · {}",
-                                role_label(role),
-                                j.provider,
-                                j.model,
-                                j.state
-                            )))
-                            .children(j.error.as_ref().map(|e| note(Tone::Bad, e))),
-                    )
-                    .child(div().text_size(px(11.)).text_color(muted(0.65)).child(if live {
-                        format!("{} elapsed", ago(now, j.created_at))
-                    } else {
-                        format!("{} ago", ago(now, j.updated_at))
-                    }))
-            }));
-        let team =
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded(px(16.))
-                .bg(hex_a(tokens::TEXT, 0x08))
-                .when(!narrow, |d| d.w(px(self.settings.density(crate::Area::Flow).pick(202.,245.,290.))).flex_none())
-                .child(
-                    div().flex().items_center().justify_between().child(heading("Roles")).child(
-                        crate::decisions::icon_action("flow-models", "settings", "Configure models")
-                            .on_click(cx.listener(|app, _, _, cx| app.go(Page::Models, cx))),
-                    ),
-                )
-                .children(s.board.iter().map(|c| {
-                    let assigned = s.assignments.iter().find(|a| a.role == c.role);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(ui::pulse_dot(if c.active.is_empty() { tokens::LABEL } else { tokens::MINT }, 7., !c.active.is_empty()))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_size(px(13.)).child(role_label(&c.role)))
-                                .child(div().truncate().text_size(px(11.5)).text_color(muted(0.64)).child(
-                                    assigned.map(|a| format!("{} · {}", a.provider, a.model)).unwrap_or_else(|| "Unassigned".to_owned()),
-                                )),
-                        )
-                }));
-        div()
-            .id("flow-overview")
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex_col()
-            .gap_4()
-            .child(hero)
-            .child(pipeline)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_start()
-                    .gap_5()
-                    .when(narrow, |d| d.flex_col().items_stretch())
-                    .child(stream)
-                    .child(team),
-            )
-            .into_any_element()
+            .bg(hex_a(hue, 0x18))
+            .children(found.map(|p| self.media_picture(p, ObjectFit::Cover, false)))
+            .children(found.is_none().then(|| signal(hue, width * 2.2).opacity(0.7)))
     }
 
-    fn flow_templates(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn flow_templates(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
-        let library: std::collections::HashSet<_> = self.media.entries().iter().map(|p| p.as_path()).collect();
-        let tiles = s.templates.iter().enumerate().map(|(i, t)| {
+        let now = now_secs();
+        let rows = s.templates.iter().map(|t| {
             let id = t.id;
-            let (status, tone) = template_chip(&t.status);
-            let hue = [tokens::ACCENT, tokens::LILAC, tokens::SKY_BLUE, tokens::PEACH][i % 4];
-            let progress = stage(t, &s.variants);
-            let variants = s.variants.iter().filter(|v| v.template_id == id && v.status != "discarded").count();
-            let photo = t
-                .media
-                .iter()
-                .map(std::path::Path::new)
-                .find(|p| library.contains(*p) && matches!(s.thumbs.get(*p), Some(previews::Thumb::Ready(_))));
+            let (step, next) = next_step(t, &s.variants);
+            let hue = if t.status == "failed" { tokens::ACCENT_STRONG } else { [tokens::PEACH, tokens::SKY_BLUE, tokens::LILAC, tokens::MINT][step] };
+            let drafts = s.variants.iter().filter(|v| v.template_id == id && v.status != "discarded").count();
+            let meta = format!("{} reference{}, {drafts} draft{}", t.media.len(), if t.media.len() == 1 { "" } else { "s" }, if drafts == 1 { "" } else { "s" });
             div()
                 .id(SharedString::from(format!("project-{id}")))
                 .tab_index(0)
-                .aria_label(t.name.clone())
+                .aria_label(format!("{}: {next}", t.name))
                 .flex()
-                .flex_col()
+                .flex_none()
+                .items_center()
                 .gap_3()
                 .p_3()
-                .w(px(self.settings.density(crate::Area::Flow).pick(196.,248.,318.)))
-                .min_w_0()
-                .flex_grow(1.)
-                .max_w(px(370.))
-                .rounded(px(18.))
+                .rounded(px(16.))
                 .cursor_pointer()
                 .border_1()
-                .border_color(hex_a(hue, 0x38))
+                .border_color(hex_a(hue, 0x30))
                 .bg(hex_a(hue, 0x09))
-                .hover(move |d| d.bg(hex_a(hue, 0x16)).border_color(hex_a(hue, 0xb0)))
-                .child(
-                    div()
-                        .relative()
-                        .h(px(self.settings.density(crate::Area::Flow).pick(72.,106.,154.)))
-                        .w_full()
-                        .rounded(px(12.))
-                        .overflow_hidden()
-                        .bg(hex_a(hue, 0x18))
-                        .children(photo.map(|p| self.media_picture(p, ObjectFit::Cover, false)))
-                        .children(photo.is_none().then(|| signal(hue, 305.).opacity(0.73)))
-                        .child(div().absolute().top_2().left_2().rounded_full().bg(rgb(0x140f16)).child(pill(status, tone))),
-                )
+                .hover(move |d| d.bg(hex_a(hue, 0x17)).border_color(hex_a(hue, 0xa0)))
+                .focus(|d| d.border_color(rgb(tokens::TEXT)))
+                .child(self.flow_cover(&t.media, hue, if narrow { 54. } else { 84. }, if narrow { 70. } else { 84. }))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child(t.name.clone()))
-                        .child(ui::icon("arrow-up-right", 16., rgb(hue))),
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(t.name.clone()))
+                        .child(hint(meta))
+                        .child(eyebrow(next, hue))
+                        .child(div().flex().gap_1().w_full().max_w(px(220.)).children((0..STEPS.len()).map(|i| {
+                            div().flex_1().h(px(3.)).rounded_full().bg(if i <= step { hex_a(hue, 0xe0) } else { hex_a(tokens::TEXT, 0x19) })
+                        }))),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(muted(0.7))
-                        .child(format!("{} references · {variants} variants", t.media.len())),
-                )
-                .child(meter(progress, hue))
-                .child(eyebrow(STAGES[progress], hue))
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.studio.selected = Some(id);
-                    cx.notify();
+                .child(ui::icon("chevron-right", 18., rgb(hue)))
+                .on_click(cx.listener(move |app, _, _, cx| app.flow_open(id, None, cx)))
+        });
+        // What the daemon is doing now, then what recently failed or finished.
+        let mut jobs: Vec<_> = s
+            .board
+            .iter()
+            // Chat runs have their own page; this one lists work on templates.
+            .filter(|role| matches!(role.role.as_str(), "template_analyst" | "variant_writer"))
+            .flat_map(|role| role.active.iter().map(move |j| (true, &role.role, j)).chain(role.recent.iter().map(move |j| (false, &role.role, j))))
+            .collect();
+        jobs.sort_by_key(|(live, _, j)| std::cmp::Reverse((*live, j.updated_at, j.id)));
+        let activity = (!jobs.is_empty()).then(|| {
+            div().flex().flex_none().flex_col().gap_1().pt_2()
+                .child(heading("Activity"))
+                .children(jobs.into_iter().take(6).map(|(live, role, j)| {
+                    let (icon, hue) = if live {
+                        ("clock", tokens::PEACH)
+                    } else if j.state == "done" {
+                        ("circle-check", tokens::MINT)
+                    } else {
+                        ("circle-x", tokens::ACCENT_STRONG)
+                    };
+                    let when = if live { format!("running {}", ago(now, j.created_at)) } else { format!("{} ago", ago(now, j.updated_at)) };
+                    div().flex().items_start().gap_3().py_2().border_b_1().border_color(hex_a(tokens::TEXT, 0x12))
+                        .child(ui::icon(icon, 15., rgb(hue)))
+                        .child(div().flex().flex_col().flex_1().min_w_0().gap_1()
+                            .child(div().text_size(px(13.)).child(j.label.clone()))
+                            .child(div().text_size(px(11.)).text_color(muted(0.6)).child(format!("{}, {when}", role_label(role))))
+                            .children(j.error.as_ref().map(|e| note(Tone::Bad, e))))
                 }))
+        });
+        let empty = s.templates.is_empty().then(|| {
+            card()
+                .child(heading("Turn one idea into many videos"))
+                .child(hint("A template keeps a style so you can produce new versions of it."))
+                .children([
+                    "Describe the style and pick reference files.",
+                    "Let the analyst read your brief.",
+                    "Approve the drafts you like.",
+                    "Schedule the approved ones.",
+                ].iter().zip(STEPS).map(|(what, step)| {
+                    div().flex().gap_3()
+                        .child(div().w(px(70.)).flex_none().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(tokens::ACCENT)).child(step))
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(*what))
+                }))
+                .child(div().flex().child(button("project-start", "Create your first template", true)
+                    .on_click(cx.listener(|app, _, window, cx| app.flow_new(window, cx)))))
         });
         div()
             .id("flow-projects")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(s.templates.is_empty().then(|| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .py_6()
-                    .child(ui::empty_state(
-                        "layout-template",
-                        "Your first template",
-                        "Collect references and describe the style you want to reuse.",
-                    ))
-                    .child(
-                        button("project-start", "Create template", true).on_click(cx.listener(|app, _, window, cx| app.flow_new(window, cx))),
-                    )
-            }))
-            .child(div().flex().flex_wrap().gap_3().children(tiles))
+            .gap_2()
+            .children(empty)
+            .children(rows)
+            .children(activity)
             .into_any_element()
     }
 
-    pub(super) fn studio_strip(&self, t: &TemplateView) -> Div {
-        let at = stage(t, &self.studio.variants);
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .py_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(eyebrow(format!("{} / 05", at + 1), tokens::LILAC))
-                    .child(eyebrow(STAGES[at], tokens::MINT)),
-            )
-            .child(meter(at, tokens::MINT))
+    /// Why an AI step is blocked, with the way to fix it.
+    fn flow_blocked(&self, why: &'static str, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_wrap().items_center().gap_2()
+            .child(hint(why))
+            .children(why.contains("Models").then(|| button("flow-fix-models", "Open Models", false)
+                .on_click(cx.listener(|app, _, _, cx| app.go(Page::Models, cx)))))
     }
 
-    fn flow_media(&self, cx: &mut Context<Self>) -> AnyElement {
-        let filters = [(None, "All"), (Some("video"), "Video"), (Some("image"), "Images"), (Some("music"), "Audio")];
+    fn flow_template(&self, t: &TemplateView, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.studio;
+        let (current, next) = next_step(t, &s.variants);
+        let step = s.step.unwrap_or(current).min(STEPS.len() - 1);
+        let stepper = div().flex().flex_none().gap_1().children(STEPS.iter().enumerate().map(|(i, name)| {
+            let on = i == step;
+            let hue = if i < current { tokens::MINT } else if i == current { tokens::ACCENT } else { tokens::LABEL };
+            div()
+                .id(("flow-step", i))
+                .tab_index(0)
+                .aria_label(*name)
+                .aria_selected(on)
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .px_1()
+                .py_2()
+                .rounded(px(9.))
+                .when(on, |d| d.bg(hex_a(hue, 0x18)))
+                .hover(move |d| d.bg(hex_a(hue, 0x22)))
+                .focus(|d| d.bg(hex_a(tokens::LILAC, 0x30)))
+                .child(div().h(px(3.)).rounded_full().bg(if i <= current { rgb(hue) } else { hex_a(tokens::TEXT, 0x19) }))
+                .child(div().flex().items_center().gap_1()
+                    .children((i < current && !narrow).then(|| ui::icon("check", 12., rgb(tokens::MINT))))
+                    .child(div().truncate().text_size(px(if narrow { 11.5 } else { 13. }))
+                        .text_color(if on { rgb(tokens::TEXT).into() } else { muted(0.65) })
+                        .child(*name)))
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.studio.step = Some(i);
+                    cx.notify();
+                }))
+        }));
+        let content = match step {
+            0 => self.flow_brief(t, cx),
+            1 => self.flow_analysis(t, cx),
+            2 => self.flow_drafts(t, cx),
+            _ => self.flow_releases(t, cx),
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(filters.map(|(kind, label)| {
-                        action(format!("asset-{label}"), label, self.studio.asset_kind == kind).on_click(cx.listener(move |app, _, _, cx| {
-                            app.studio.asset_kind = kind;
-                            app.studio.media_selected = None;
-                            app.studio.media_shown = previews::MEDIA_PAGE;
-                            cx.notify();
-                        }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        button("flow-sound", "Create sound", false)
-                            .child(ui::icon("music", 16., rgb(tokens::MINT)))
-                            .on_click(cx.listener(|app, _, window, cx| app.open_sound_designer(window, cx))),
-                    ),
-            )
-            .child(self.studio_media(cx))
+            .child(div().flex().flex_none().items_center().gap_2()
+                .child(crate::decisions::icon_action("tpl-gallery", "chevron-left", "Back to templates")
+                    .on_click(cx.listener(|app, _, _, cx| { app.studio.selected = None; cx.notify(); })))
+                .child(div().flex().flex_col().flex_1().min_w_0()
+                    .child(div().truncate().text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).child(t.name.clone()))
+                    .child(div().truncate().text_size(px(12.)).text_color(muted(0.65)).child(format!("Next: {next}")))))
+            .child(stepper)
+            .child(div().id(("flow-step-body", step)).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap_3().child(content))
             .into_any_element()
+    }
+
+    /// The Analyse button, shared by the brief and the analysis steps.
+    fn flow_analyse(&self, t: &TemplateView, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let id = t.id;
+        let why = analyse_blocker(self.daemon_online, s.assigned("template_analyst"), &t.status);
+        let label = if t.status == "failed" { "Try again" } else if t.analysis.is_some() { "Analyse again" } else { "Analyse the brief" };
+        div().flex().flex_col().gap_2()
+            .child(div().flex().child(button("tpl-analyse", label, t.analysis.is_none())
+                .opacity(if why.is_some() { 0.5 } else { 1.0 })
+                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                    let status = app.studio.templates.iter().find(|t| t.id == id).map_or("", |t| t.status.as_str());
+                    if analyse_blocker(app.daemon_online, app.studio.assigned("template_analyst"), status).is_none() {
+                        app.studio.step = Some(1);
+                        app.studio_command("template.analyze", json!({ "id": id }), "Analysis", None, cx);
+                    }
+                }))))
+            .children(why.map(|w| self.flow_blocked(w, cx)))
+    }
+
+    fn flow_brief(&self, t: &TemplateView, cx: &mut Context<Self>) -> Div {
+        let notes = if t.notes.trim().is_empty() { "No notes were written for this template.".to_owned() } else { t.notes.clone() };
+        div().flex().flex_col().gap_3()
+            .child(card()
+                .child(heading("Brief"))
+                .child(div().text_size(px(13.)).child(notes))
+                .child(eyebrow(format!("{} reference{}", t.media.len(), if t.media.len() == 1 { "" } else { "s" }), tokens::LILAC))
+                .children((!t.media.is_empty()).then(|| div().flex().flex_wrap().gap_2().children(t.media.iter().map(|m| {
+                    div().flex().flex_col().gap_1().w(px(92.))
+                        .child(self.flow_cover(std::slice::from_ref(m), tokens::LILAC, 92., 72.))
+                        .child(div().truncate().text_size(px(11.)).text_color(muted(0.65)).child(base_name(m).to_owned()))
+                })))))
+            .child(self.flow_analyse(t, cx))
+    }
+
+    fn flow_analysis(&self, t: &TemplateView, cx: &mut Context<Self>) -> Div {
+        let pane = div().flex().flex_col().gap_3();
+        if t.status == "analyzing" {
+            return pane.child(card()
+                .child(div().flex().items_center().gap_2().child(ui::pulse_dot(tokens::PEACH, 8., true)).child(heading("Reading your brief")))
+                .child(hint("This can take a few minutes. You can leave this page; the step moves on by itself.")));
+        }
+        pane.children(t.error.clone().map(|e| note(Tone::Bad, &format!("Last attempt failed: {e}"))))
+            .children(t.analysis.as_ref().map(|a| card().child(heading("Style analysis"))
+                .children(analysis_sections(a).into_iter().map(|(title, body)| section(title, body)))))
+            .children(t.analysis.is_none().then(|| hint("Nothing analysed yet. Drafts are written from this analysis.")))
+            .children(t.analysis.is_some().then(|| {
+                div().flex().child(button("tpl-to-drafts", "Continue to drafts", true)
+                    .on_click(cx.listener(|app, _, _, cx| { app.studio.step = Some(2); cx.notify(); })))
+            }))
+            .child(self.flow_analyse(t, cx))
+    }
+
+    fn flow_drafts(&self, t: &TemplateView, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let id = t.id;
+        let why = variants_blocker(self.daemon_online, s.assigned("variant_writer"), t.analysis.is_some());
+        let count = s.count;
+        let drafts: Vec<_> = s.variants.iter().filter(|v| v.template_id == id && Queue::Review.accepts(v)).collect();
+        let discarded = s.variants.iter().filter(|v| v.template_id == id && v.status == "discarded").count();
+        let writer = card()
+            .child(heading("Write new drafts"))
+            .child(div().flex().flex_wrap().items_center().gap_2()
+                .child(button("count-less", "−", false).aria_label("Fewer drafts")
+                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = app.studio.count.saturating_sub(1).max(1); cx.notify(); })))
+                .child(div().min_w(px(20.)).text_center().text_size(px(14.)).child(format!("{count}")))
+                .child(button("count-more", "+", false).aria_label("More drafts")
+                    .on_click(cx.listener(|app, _: &ClickEvent, _, cx| { app.studio.count = (app.studio.count + 1).min(10); cx.notify(); })))
+                .child(button("tpl-generate", if count == 1 { "Write 1 draft".to_owned() } else { format!("Write {count} drafts") }, drafts.is_empty())
+                    .opacity(if why.is_some() { 0.5 } else { 1.0 })
+                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                        let analysed = app.studio.templates.iter().any(|t| t.id == id && t.analysis.is_some());
+                        if variants_blocker(app.daemon_online, app.studio.assigned("variant_writer"), analysed).is_none() {
+                            let n = app.studio.count;
+                            app.studio.step = Some(2);
+                            app.studio_command("variants.generate", json!({ "template_id": id, "count": n }), "Writing drafts", None, cx);
+                        }
+                    }))))
+            .children(why.map(|w| self.flow_blocked(w, cx)));
+        div().flex().flex_col().gap_3()
+            .children(drafts.iter().map(|v| self.studio_variant_card(v, cx)))
+            .child(writer)
+            .children((discarded > 0).then(|| div().flex().child(button("tpl-discarded", format!("Show {discarded} discarded"), false)
+                .on_click(cx.listener(|app, _, _, cx| app.flow_to(Tab::Variants, Queue::Discarded, cx))))))
+    }
+
+    fn flow_releases(&self, t: &TemplateView, cx: &mut Context<Self>) -> Div {
+        let s = &self.studio;
+        let ready: Vec<_> = s.variants.iter()
+            .filter(|v| v.template_id == t.id && (Queue::Approved.accepts(v) || Queue::Release.accepts(v)))
+            .collect();
+        let pane = div().flex().flex_col().gap_3();
+        if ready.is_empty() {
+            return pane.child(card()
+                .child(heading("Nothing to release yet"))
+                .child(hint("Approved drafts appear here, ready to schedule."))
+                .child(div().flex().child(button("release-to-drafts", "Go to drafts", true)
+                    .on_click(cx.listener(|app, _, _, cx| { app.studio.step = Some(2); cx.notify(); })))));
+        }
+        pane.children(ready.iter().map(|v| self.studio_variant_card(v, cx)))
     }
 
     fn flow_review(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.studio;
         let filters = [
-            (Queue::All, "All"),
             (Queue::Review, "To review"),
             (Queue::Approved, "Approved"),
             (Queue::Release, "Releases"),
             (Queue::Discarded, "Discarded"),
+            (Queue::All, "All"),
         ];
-        let rows = s.variants.iter().filter(|v| s.queue.accepts(v));
+        let empty = match s.queue {
+            Queue::Review => ("No drafts waiting", "Open a template and write new drafts."),
+            Queue::Approved => ("Nothing approved", "Approve a draft and it moves here."),
+            Queue::Release => ("No releases yet", "Schedule an approved draft and follow it here."),
+            Queue::Discarded => ("Nothing discarded", "Discarded drafts can be restored from here."),
+            Queue::All => ("No drafts yet", "Open a template and write new drafts."),
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap_3()
-            .child(div().flex().flex_wrap().gap_2().children(filters.map(|(q, label)| {
+            .child(div().flex().flex_none().flex_wrap().gap_2().children(filters.map(|(q, label)| {
                 let text = format!("{label}  {}", q.count(&s.variants));
-                action(format!("queue-{label}"), &text, s.queue == q).on_click(cx.listener(move |app, _, _, cx| {
-                    app.studio.queue = q;
-                    cx.notify();
-                }))
+                chip_button(format!("queue-{label}").into(), text, s.queue == q, tokens::LILAC)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.studio.queue = q;
+                        cx.notify();
+                    }))
             })))
             .child(
                 div()
@@ -547,12 +474,12 @@ impl PusherApp {
                             .items_center()
                             .gap_2()
                             .py_6()
-                            .child(ui::empty_state("inbox", "Nothing in this queue", "Switch filters or generate variants from a template."))
+                            .child(ui::empty_state("inbox", empty.0, empty.1))
                             .child(button("review-projects", "View templates", false).on_click(cx.listener(|app, _, _, cx| {
                                 app.flow_to(Tab::Templates, Queue::All, cx);
                             })))
                     }))
-                    .children(rows.map(|v| self.studio_variant_card(v, cx))),
+                    .children(s.variants.iter().filter(|v| s.queue.accepts(v)).map(|v| self.studio_variant_card(v, cx))),
             )
             .into_any_element()
     }
@@ -561,68 +488,73 @@ impl PusherApp {
         let id = v.id;
         let (phase, hue) = variant_phase(v);
         let project = self.studio.templates.iter().find(|t| t.id == v.template_id);
+        let open = self.studio.script_open == Some(id);
+        let video = v.media.iter().find_map(|m| {
+            self.media.entries().iter().find(|e| e.as_path() == std::path::Path::new(m) && crate::drawer::kind_of(e).0 == "video").cloned()
+        });
         let set = |label: &'static str, status: &'static str, primary: bool, cx: &mut Context<Self>| {
             button(SharedString::from(format!("review-{status}-{id}")), label, primary).on_click(cx.listener(move |app, _, _, cx| {
                 app.studio_command("variant.set_status", json!({"id":id,"status":status}), "Update", None, cx);
             }))
         };
+        let decide = (!Queue::Release.accepts(v)).then(|| {
+            let row = div().flex().flex_wrap().items_center().gap_2();
+            match v.status.as_str() {
+                "approved" => row.child(set("Back to review", "draft", false, cx)),
+                "discarded" => row.child(set("Restore", "draft", true, cx)),
+                _ => row.child(set("Approve", "approved", true, cx)).child(set("Discard", "discarded", false, cx)),
+            }
+        });
         div()
             .flex()
             .flex_none()
             .flex_col()
             .gap(px(self.settings.density(crate::Area::Flow).gap()))
-            .p(px(self.settings.density(crate::Area::Flow).pick(10.,16.,22.)))
+            .p(px(self.settings.density(crate::Area::Flow).pick(10.,14.,20.)))
             .rounded(px(17.))
             .border_1()
             .border_color(hex_a(hue, 0x34))
             .bg(ui::wash(0x211923, 0x110f15))
-            .child(div().flex().flex_wrap().items_center().gap_2().child(pill(phase, hue)).children(
-                project.map(|t| div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(muted(0.65)).child(t.name.clone())),
-            ))
-            .child(heading(v.title.clone()))
-            .children((!v.hook.is_empty()).then(|| {
-                div()
-                    .border_l_2()
-                    .border_color(rgb(hue))
-                    .pl_3()
-                    .text_size(px(15.))
-                    .text_color(rgb(0xffdced))
-                    .child(v.hook.clone())
+            .child(div().flex().flex_wrap().items_center().gap_2().child(pill(phase, hue)).children(project.map(|t| {
+                let template = t.id;
+                div().id(("variant-template", id as u64)).tab_index(0).cursor_pointer().flex_1().min_w_0().truncate()
+                    .text_size(px(12.)).text_color(muted(0.65)).hover(|d| d.text_color(rgb(tokens::ACCENT)))
+                    .child(t.name.clone())
+                    .on_click(cx.listener(move |app, _, _, cx| app.flow_open(template, None, cx)))
+            })))
+            .child(div().flex().items_start().gap_3()
+                .child(self.flow_cover(&v.media, hue, 72., 112.)
+                    .group("media-tile")
+                    .children(video.and_then(|p| self.preview_control(&p, "draft", true, cx))))
+                .child(div().flex().flex_col().flex_1().min_w_0().gap_2()
+                    .child(heading(v.title.clone()))
+                    .children((!v.hook.is_empty()).then(|| div().text_size(px(14.)).text_color(rgb(0xffdced)).child(v.hook.clone())))
+                    .children((!v.caption.is_empty()).then(|| div().text_size(px(12.)).text_color(muted(0.7)).line_clamp(if open { 40 } else { 2 }).child(v.caption.clone())))))
+            .children((!v.beats.is_empty() || !v.media.is_empty() || !v.audio.is_empty()).then(|| {
+                div().id(("variant-script", id as u64)).tab_index(0).cursor_pointer().flex().items_center().gap_2()
+                    .text_size(px(12.5)).text_color(rgb(tokens::LILAC))
+                    .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 15., rgb(tokens::LILAC)))
+                    .child(if open { "Hide script and files" } else { "Script and files" })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.studio.script_open = (!open).then_some(id);
+                        cx.notify();
+                    }))
             }))
-            .children(v.beats.iter().enumerate().map(|(i, beat)| {
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(eyebrow(format!("{:02}", i + 1), hue))
-                    .child(div().flex_1().text_size(px(13.)).text_color(muted(0.82)).child(beat.clone()))
-            }))
-            .children((!v.caption.is_empty()).then(|| section("Caption", v.caption.clone())))
-            .children((!v.media.is_empty()).then(|| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(v.media.iter().map(|path| pill(base_name(path), tokens::SKY_BLUE)))
-            }))
-            .children((!v.audio.is_empty()).then(|| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+            .when(open, |d| {
+                d.children(v.beats.iter().enumerate().map(|(i, beat)| {
+                    div().flex().items_start().gap_3()
+                        .child(eyebrow(format!("{:02}", i + 1), hue))
+                        // min_w_0 lets a long line wrap instead of running off the card.
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(muted(0.82)).child(beat.clone()))
+                }))
+                .children((!v.media.is_empty()).then(|| div().flex().flex_wrap().gap_1()
+                    .children(v.media.iter().map(|path| pill(base_name(path), tokens::SKY_BLUE)))))
+                .children((!v.audio.is_empty()).then(|| div().flex().items_center().gap_2()
                     .child(ui::icon("music", 15., rgb(tokens::MINT)))
-                    .child(div().flex_1().text_size(px(12.)).child(v.audio.clone()))
-            }))
-            .children((!Queue::Release.accepts(v)).then(|| {
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children((v.status != "approved").then(|| set("Approve", "approved", true, cx)))
-                    .children((v.status != "discarded").then(|| set("Discard", "discarded", false, cx)))
-            }))
-            .child(crate::metrics::numbers(&v.metrics))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(v.audio.clone()))))
+            })
+            .children(decide)
+            .children(Queue::Release.accepts(v).then(|| crate::metrics::numbers(&v.metrics)))
             .children(self.variant_publishing(v, cx))
     }
 }
