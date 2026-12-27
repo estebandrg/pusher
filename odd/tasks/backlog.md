@@ -24,6 +24,15 @@ S8 The owner can free disk by deleting the rendered files of posts published mor
 S9 Once a week the owner gets a notice with the posts published and their views in the last 7 days (nothing when there were none).
 S10 Scheduling the same video again on the same account is refused with the date it already goes out or went out.
 S11 The campaign and experiment forms suggest posting hours from the workspace's measured results, only when there is enough data, and never invent them.
-T7 S7 S8(daemon) S9 S10 worker
-T8 S8(app) S11 worker
+T7 S7 S8(daemon) S9 S10 worker done
+T8 S8(app) S11 worker done
 L3 Batch 2 defined by the agent under L1.
+
+## Batch 3
+S12 One switch pauses every automatic publish (and retry) until resumed, survives restarts, is shown in the app, and a post whose time passes meanwhile is marked missed, never posted late.
+S13 The day before an automatic post the owner is told once when it cannot go out: account not linked, keys missing, or the rendered file gone.
+S14 `pusherd restore <backup>` restores a database copy while the service is stopped, keeping the current database aside first; it refuses while the service runs or the file is not a Pusher database.
+S15 `pusherd autostart enable|disable|status` manages a systemd user unit for the service, so scheduled posts go out after a reboot; nothing is enabled without that command.
+T9 S12 S13 S14 S15 worker (daemon)
+T10 S12(app) worker
+L4 Batch 3 defined by the agent under L1.
