@@ -223,7 +223,7 @@ mod workspace_tests {
                         "chat.agent", "agent.get", "agent.stop", "agent.confirm", "agent.cancel", "metrics.post", "metrics.overview", "slots.overview", "template.list", "variants.list", "models.test", "rules.check", "music.create", "music.generate", "youtube.search", "youtube.import", "footage.analyze", "catalog.search", "catalog.fetch", "openverse.search", "openverse.import", "voice.search", "voice.get", "voice.create", "variant.get", "variant.set_audio", "variant.voiceover"] {
             assert_eq!(workspace_body(7, command, &json!({"id":11})), json!({"id":11,"workspace":7}));
         }
-        for command in ["models.get", "models.set", "fish.set_key", "fish.clear_key", "fish.set_model", "fish.status", "usage.get", "workspace.list", "account.link_start"] {
+        for command in ["models.get", "models.set", "fish.set_key", "fish.clear_key", "fish.set_model", "fish.status", "usage.get", "workspace.list", "account.link_start", "automation.get", "automation.set"] {
             assert_eq!(workspace_body(7, command, &json!({})), json!({}));
         }
     }

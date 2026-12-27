@@ -1,4 +1,5 @@
 //! Calendar and the live publishing overview shared with Posts.
+mod automation_ui;
 mod campaign_form_ui;
 mod planner;
 mod orbit;
@@ -9,6 +10,7 @@ use crate::flow_model::{
     fmt_local, parse_assignments, parse_local_datetime,
 };
 use crate::overview_model::{self as om, Kind, OvPublish, OvSlot};
+use super::automation::Automation;
 use super::campaign_model::{self, Campaign};
 use crate::posts_page::Thumb;
 use crate::studio::{Tone, chip_button, note, now_secs, pill};
@@ -69,6 +71,7 @@ pub(crate) struct Overview {
     campaign: Option<OpenCampaign>,
     form: Option<campaign_form_ui::FormView>,
     forms_opened: u64,
+    automation: Automation,
 }
 
 struct OpenCampaign {
@@ -106,6 +109,7 @@ impl Overview {
             campaign: None,
             form: None,
             forms_opened: 0,
+            automation: Automation::default(),
         }
     }
 }
@@ -206,6 +210,7 @@ impl PusherApp {
     pub(crate) fn overview_reload(&mut self, cx: &mut Context<Self>) {
         self.overview.load = Load::Loading;
         self.overview.tried_at = Some(Instant::now());
+        self.automation_load(cx);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let workspace = client.workspace;
@@ -282,7 +287,7 @@ impl PusherApp {
         }
         self.overview.announced.extend(fresh.iter().copied());
         let body = format!(
-            "{} planned post{} did not run because Pusher was not running. Open Calendar to run, reschedule or discard.",
+            "{} planned post{} did not run because Pusher was not running or publishing was paused. Open Calendar to run, reschedule or discard.",
             fresh.len(),
             if fresh.len() == 1 { "" } else { "s" }
         );

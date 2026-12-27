@@ -94,7 +94,10 @@ impl PusherApp {
             .p(px(density.padding()))
             .gap(px(density.gap()));
         if p.adding {
-            return page.child(self.calendar_upload_form(cx)).into_any_element();
+            return page
+                .children(self.paused_banner(cx))
+                .child(self.calendar_upload_form(cx))
+                .into_any_element();
         }
         if let Some(gate) = self.overview_gate("your publishing calendar", cx) {
             return page.child(gate).into_any_element();
@@ -114,6 +117,7 @@ impl PusherApp {
                         .child(social::logo(platform(self.calendar_accounts(), &slot.account), 22.))
                         .child(caption(&fmt_local(slot.at, &zone))),
                 )
+                .children(self.paused_banner(cx))
                 .children(o.message.as_ref().map(|(t, m)| note(*t, m)))
                 .child(self.slot_details(slot, &zone, cx))
                 .into_any_element();
@@ -225,6 +229,8 @@ impl PusherApp {
         let toolbar = row_bar().children(modes).child(views);
         page = page
             .child(hero)
+            .children(self.paused_banner(cx))
+            .child(self.automation_switch(cx))
             .child(toolbar)
             .child(self.calendar_filters(cx))
             .children(o.loaded.then(|| self.campaigns_card(cx)))
