@@ -2,6 +2,7 @@
 use super::orbit::{column, quiet, row_bar};
 use super::*;
 use crate::flow_model::privacy_label;
+use crate::insights::hours::{Hour, suggestions, with_hour};
 use crate::publishing::campaign_form::{Auto, Field, Form, Outcome, PRIVACY, Step, WEEKDAYS};
 
 pub(super) struct FormView {
@@ -10,6 +11,8 @@ pub(super) struct FormView {
     opened: u64,
     /// Templates and the workspace's linked accounts, as (id, name).
     choices: Option<Result<Choices, String>>,
+    /// Suggested posting hours; `None` until the daemon answers.
+    hours: Option<Result<Vec<Hour>, String>>,
     focus: [FocusHandle; 6],
 }
 
@@ -56,11 +59,13 @@ impl PusherApp {
             form,
             opened: self.overview.forms_opened,
             choices: None,
+            hours: None,
             focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         };
         window.focus(&view.focus[Field::Name as usize], cx);
         self.overview.form = Some(view);
         self.load_campaign_choices(cx);
+        self.load_campaign_hours(cx);
         cx.notify();
     }
 
@@ -96,6 +101,27 @@ impl PusherApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn load_campaign_hours(&mut self, cx: &mut Context<Self>) {
+        let Some(opened) = self.overview.form.as_ref().map(|v| v.opened) else {
+            return;
+        };
+        let client = self.client.clone();
+        let workspace = client.workspace;
+        cx.spawn(async move |this, cx| {
+            let reply = cx.background_executor().spawn(async move { client.call("metrics.overview", &json!({}), SHORT) }).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.client.workspace != workspace {
+                    return;
+                }
+                if let Some(view) = app.overview.form.as_mut().filter(|v| v.opened == opened) {
+                    view.hours = Some(reply.map(|v| suggestions(&v)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn change_campaign_form(&mut self, change: impl FnOnce(&mut Form), cx: &mut Context<Self>) {
@@ -285,6 +311,20 @@ impl PusherApp {
                 self.campaign_chip(format!("campaign-account-{id}"), handle, form.accounts.contains(&id), move |f| f.toggle_account(id), cx)
             }));
 
+        let hours = match &view.hours {
+            Some(Ok(hours)) if !hours.is_empty() => Some(row_bar().child(quiet("Suggested from your measured posts".into())).children(hours.iter().map(|h| {
+                let hour = h.hour;
+                let added = with_hour(form.text(Field::Times), hour).is_none();
+                self.campaign_chip(format!("campaign-hour-{hour}"), h.label(), added, move |f| {
+                    if let Some(times) = with_hour(f.text(Field::Times), hour) {
+                        f.set_text(Field::Times, &times);
+                    }
+                }, cx)
+            }))),
+            Some(Err(e)) => Some(column().child(note(Tone::Bad, e))),
+            _ => None,
+        };
+
         let mode = row_bar()
             .child(self.campaign_chip("campaign-each".into(), "Every time, each day".into(), !form.rotate, |f| f.set_rotate(false), cx))
             .child(self.campaign_chip("campaign-rotate".into(), "One a day, in turn".into(), form.rotate, |f| f.set_rotate(true), cx));
@@ -363,6 +403,7 @@ impl PusherApp {
             .child(template)
             .child(accounts)
             .child(self.campaign_field(view, Field::Times, "Times (at least two different hours)", "18:00, 21:00", cx))
+            .children(hours)
             .child(mode)
             .child(cadence)
             .child(dates)

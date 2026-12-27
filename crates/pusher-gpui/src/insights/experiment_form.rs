@@ -1,6 +1,7 @@
 //! The "new experiment" form, without any drawing: what was typed and chosen, the request it
 //! makes, and the preview that request must have before the experiment can be created.
 
+use super::hours::with_hour;
 use crate::flow_model::{
     AccountView, CreatorUi, consent_fields, fixed_privacy_choices, is_tiktok, parse_variants, privacy_label, publish_gate,
 };
@@ -121,6 +122,16 @@ impl Form {
             Field::Zone => change(&mut d.time_zone),
             Field::Caption => change(&mut d.caption),
         });
+    }
+    /// Add a suggested hour to the typed times, if there is room for it.
+    pub fn add_hour(&mut self, hour: u8) {
+        let typed = &self.draft.times;
+        if typed.split([',', ' ']).filter(|t| !t.is_empty()).count() >= MAX_TIMES {
+            return;
+        }
+        if let Some(times) = with_hour(typed, hour) {
+            self.edit(|d| d.times = times);
+        }
     }
     pub fn toggle_variant(&mut self, arm: usize, id: i64) {
         let taken = self.draft.arms.iter().enumerate().any(|(i, a)| i != arm && a.variants.contains(&id));
@@ -384,6 +395,20 @@ mod tests {
         }
         assert!(why(|d| d.starts_on = "tomorrow".into()).contains("YYYY-MM-DD"));
         assert!(why(|d| d.time_zone.clear()).contains("time zone"));
+    }
+
+    #[test]
+    fn a_suggested_hour_is_added_only_on_request_and_within_the_limit() {
+        let mut f = ready();
+        assert_eq!(Form::new(3, 1, "UTC".into()).draft().times, "");
+        f.add_hour(9);
+        assert_eq!(f.draft().times, "18:00, 12:30, 09:00");
+        let ticket = f.ticket();
+        f.add_hour(12);
+        assert_eq!(f.ticket(), ticket, "that hour is already there");
+        for hour in 0..24 { f.add_hour(hour); }
+        assert_eq!(f.draft().times.split(", ").count(), 6);
+        assert!(f.request(&auto()).is_ok());
     }
 
     #[test]

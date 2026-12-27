@@ -1,6 +1,7 @@
 //! Drawing the "new experiment" form and talking to the daemon for it.
 
 use super::experiment_form::{Auto, Field, Form, MAX_ARMS, Preview, approved};
+use super::hours::{Hour, suggestions, with_hour};
 use crate::decisions::button;
 use crate::flow_model::{parse_accounts, parse_creator};
 use crate::studio::chip_button;
@@ -31,6 +32,8 @@ pub(crate) struct Open {
     /// `None` until the daemon answers.
     variants: Option<Result<Vec<(i64, String)>, String>>,
     auto: Auto,
+    /// Suggested posting hours; `None` until the daemon answers.
+    hours: Option<Result<Vec<Hour>, String>>,
     accounts_loaded: bool,
     accounts_error: Option<String>,
     creator_errors: Vec<(i64, String)>,
@@ -42,7 +45,7 @@ impl PusherApp {
         let zone = jiff::tz::TimeZone::system().iana_name().unwrap_or("UTC").to_owned();
         let form = Form::new(self.client.workspace, self.experiments.forms, zone);
         let id = form.ticket().1;
-        self.experiments.form = Some(Open { form, focus: (0..FIELDS).map(|_| cx.focus_handle()).collect(), variants: None, auto: Default::default(),
+        self.experiments.form = Some(Open { form, focus: (0..FIELDS).map(|_| cx.focus_handle()).collect(), variants: None, auto: Default::default(), hours: None,
             accounts_loaded: false, accounts_error: None, creator_errors: vec![] });
         self.experiment_form_read("variants.list", json!({}), SHORT, id, |open, reply| open.variants = Some(reply.map(|v| approved(&v))), cx);
         self.experiment_form_read("account.list", json!({}), SHORT, id, |open, reply| match reply {
@@ -52,6 +55,7 @@ impl PusherApp {
             }
             Err(e) => open.accounts_error = Some(e),
         }, cx);
+        self.experiment_form_read("metrics.overview", json!({}), SHORT, id, |open, reply| open.hours = Some(reply.map(|v| suggestions(&v))), cx);
         cx.notify();
     }
 
@@ -302,6 +306,16 @@ impl PusherApp {
             }
         }
 
+        let hours = match &open.hours {
+            Some(Ok(hours)) if !hours.is_empty() => Some(row().child(quiet("Suggested from your measured posts".into())).children(hours.iter().map(|h| {
+                let hour = h.hour;
+                let added = with_hour(&draft.times, hour).is_none();
+                self.experiment_chip(format!("experiment-hour-{hour}"), h.label(), added, tokens::MINT, move |f| f.add_hour(hour), cx)
+            }))),
+            Some(Err(e)) => Some(div().child(wrong(e.clone()))),
+            _ => None,
+        };
+
         let request = open.form.request(&open.auto);
         let ready = request.is_ok() && !open.form.pending;
         let creatable = open.form.creatable().is_some() && !open.form.pending;
@@ -322,6 +336,7 @@ impl PusherApp {
             .children(open.accounts_error.clone().map(wrong))
             .children((open.accounts_loaded && open.auto.accounts.is_empty()).then(|| quiet("Link an account to this workspace in Accounts first.".into())))
             .child(self.experiment_field(open, Field::Times, "Local times (2 or more, different hours)", "12:00, 18:00", cx))
+            .children(hours)
             .child(row()
                 .child(quiet("Compare by".into()))
                 .child(self.experiment_chip("experiment-views".into(), "Views".into(), !draft.engagement, tokens::SKY_BLUE, |f| f.edit(|d| d.engagement = false), cx))
